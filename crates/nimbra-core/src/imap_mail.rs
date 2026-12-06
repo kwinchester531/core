@@ -2682,6 +2682,13 @@ impl Provider for Client {
                         0,
                     ),
                 };
+                eprintln!(
+                    "[count test] {}: server says {} unread messages, Nimbra counts {} conversations ({} messages in its index)",
+                    folder.name,
+                    status.unseen.unwrap_or(0),
+                    counted.0,
+                    self.state.lock().unwrap().folders.get(&folder.name).map_or(0, |k| k.messages.len()),
+                );
                 counts.insert(id.clone(), counted);
             }
             Ok(counts)
