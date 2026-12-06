@@ -444,7 +444,8 @@ impl Meta {
     }
 }
 
-/// The labels counted for the sidebar: the system mailboxes, then the first few labels.
+/// The labels counted for the sidebar: the system mailboxes, then every label (Gmail counts
+/// only its first few: `gmail::Client::counts`).
 pub fn count_ids<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     [
         "INBOX",
@@ -455,7 +456,7 @@ pub fn count_ids<'a>(labels: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         "CATEGORY_SOCIAL",
     ]
     .into_iter()
-    .chain(labels.into_iter().take(8))
+    .chain(labels)
     .map(String::from)
     .collect()
 }
