@@ -147,6 +147,7 @@ enum Leave {
     List,
     Item,
     Block,
+    Forward,
 }
 
 #[derive(Default)]
@@ -166,6 +167,8 @@ struct Builder {
     lists: Vec<Option<u32>>,
     /// Marker waiting for the first text of the current list item.
     marker: Option<String>,
+    /// Gmail quote blocks open around the current element that were kept (a forward).
+    forwards: u32,
 }
 
 const SKIPPED: &[&str] = &[
@@ -234,12 +237,15 @@ impl Builder {
             return;
         }
         // Gmail wraps the quoted earlier messages in these; the thread view shows them
-        // as their own messages instead.
-        if value
-            .classes()
-            .any(|c| c == "gmail_quote" || c == "gmail_extra")
-        {
-            return;
+        // as their own messages instead. A forward sits in the same block, but it is the
+        // message itself, so only a block that quotes a reply is left out, and nothing
+        // inside a forward is.
+        if is_gmail_quote(element) {
+            if self.forwards == 0 && quotes_a_reply(element) {
+                return;
+            }
+            self.forwards += 1;
+            steps.push(Step::Leave(Leave::Forward));
         }
         let leave = match name {
             "br" => {
@@ -342,6 +348,7 @@ impl Builder {
                 self.marker = None;
             }
             Leave::Block => self.flush(),
+            Leave::Forward => self.forwards -= 1,
         }
     }
 
@@ -452,6 +459,31 @@ fn push_children<'a>(steps: &mut Vec<Step<'a>>, element: ElementRef<'a>) {
         }
     }
     steps[first..].reverse();
+}
+
+fn is_gmail_quote(element: ElementRef) -> bool {
+    element
+        .value()
+        .classes()
+        .any(|c| c == "gmail_quote" || c == "gmail_extra")
+}
+
+/// Whether a Gmail quote block holds a reply's history: a `blockquote` right inside it, or
+/// inside the quote blocks right inside it (older mail nests `gmail_quote` in
+/// `gmail_extra`). A forward's block holds the forwarded message as it is, unquoted.
+fn quotes_a_reply(element: ElementRef) -> bool {
+    let mut blocks = vec![element];
+    while let Some(block) = blocks.pop() {
+        for child in block.children().filter_map(ElementRef::wrap) {
+            if child.value().name() == "blockquote" {
+                return true;
+            }
+            if is_gmail_quote(child) {
+                blocks.push(child);
+            }
+        }
+    }
+    false
 }
 
 fn is_hidden(style: Option<&str>) -> bool {
@@ -739,8 +771,41 @@ mod tests {
 
     #[test]
     fn gmail_quoted_history_is_dropped() {
-        let blocks = from_html("<div>Reply</div><div class='gmail_quote'><p>Old message</p></div>");
+        let blocks = from_html(
+            "<div>Reply</div><div class='gmail_quote gmail_quote_container'>\
+             <div class='gmail_attr'>On Fri, Ana wrote:<br></div>\
+             <blockquote class='gmail_quote'><p>Old message</p></blockquote></div>",
+        );
         assert_eq!(texts(&blocks), ["Reply"]);
+        // Older Gmail nests the quote block in another one.
+        let blocks = from_html(
+            "<div>Reply</div><div class='gmail_extra'><br><div class='gmail_quote'>\
+             On Fri, Ana wrote:<br><blockquote class='gmail_quote'>Old message</blockquote>\
+             </div></div>",
+        );
+        assert_eq!(texts(&blocks), ["Reply"]);
+    }
+
+    #[test]
+    fn a_gmail_forward_keeps_the_forwarded_message() {
+        let blocks = from_html(
+            "<div dir='ltr'>FYI</div><br><div class='gmail_quote gmail_quote_container'>\
+             <div dir='ltr' class='gmail_attr'>---------- Forwarded message ---------<br>\
+             From: <strong class='gmail_sendername'>Billing</strong><br>Subject: Receipt<br>\
+             </div><br><br><div dir='ltr'><p>Thanks for your payment.</p>\
+             <div class='gmail_quote'>On Mon, Ben wrote:<br>\
+             <blockquote class='gmail_quote'>Old reply</blockquote></div></div></div>",
+        );
+        assert_eq!(
+            texts(&blocks),
+            [
+                "FYI",
+                "---------- Forwarded message ---------\nFrom: Billing\nSubject: Receipt",
+                "Thanks for your payment.",
+                "On Mon, Ben wrote:",
+                "Old reply"
+            ]
+        );
     }
 
     #[test]
