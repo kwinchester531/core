@@ -508,6 +508,8 @@ pub struct Client {
     servers: Servers,
     credential: Credential,
     connection: Mutex<Option<Connection>>,
+    /// A second connection, for reading a message while the first is busy (`with_free`).
+    reader: Mutex<Option<Connection>>,
     /// Spare connections a search keeps, to search folders side by side, and when each
     /// was last used.
     spares: Mutex<Vec<(Connection, Instant)>>,
@@ -646,6 +648,7 @@ impl Client {
             servers,
             credential,
             connection: Mutex::new(None),
+            reader: Mutex::new(None),
             spares: Mutex::new(Vec::new()),
             search_totals: Mutex::default(),
             folders: Mutex::new(None),
@@ -662,12 +665,26 @@ impl Client {
 
     /// Runs `work` on the connection, opening it first if there is none. A connection that
     /// broke is opened again once, for work that can safely be done twice (`again`).
-    fn with<R>(
+    fn with<R>(&self, again: bool, work: impl FnMut(&mut Connection) -> Result<R>) -> Result<R> {
+        self.run_on(&mut self.connection.lock().unwrap(), again, work)
+    }
+
+    /// `with`, for reading what someone is waiting for: while the connection is busy (a
+    /// look at every folder can take seconds), on the reader connection instead.
+    fn with_free<R>(&self, work: impl FnMut(&mut Connection) -> Result<R>) -> Result<R> {
+        match self.connection.try_lock() {
+            Ok(mut slot) => self.run_on(&mut slot, true, work),
+            Err(_) => self.run_on(&mut self.reader.lock().unwrap(), true, work),
+        }
+    }
+
+    /// `with` on this connection slot.
+    fn run_on<R>(
         &self,
+        slot: &mut Option<Connection>,
         again: bool,
         mut work: impl FnMut(&mut Connection) -> Result<R>,
     ) -> Result<R> {
-        let mut slot = self.connection.lock().unwrap();
         for attempt in 0..2 {
             if slot.is_none() {
                 *slot = Some(self.open()?);
@@ -1789,7 +1806,7 @@ impl Client {
             return Ok(raw.clone());
         }
         let (folder, validity, uid) = parse_key(key)?;
-        let raw = self.with(true, |connection| {
+        let raw = self.with_free(|connection| {
             let mailbox = Self::select(connection, &folder)?;
             if mailbox.uid_validity.is_some_and(|v| v != validity) {
                 bail!(crate::mail::Answered {
@@ -2217,7 +2234,7 @@ impl Provider for Client {
         if !is_thread_id(id) {
             bail!("unexpected thread id");
         }
-        let copies = self.with(true, |connection| self.copies(connection, id))?;
+        let copies = self.with_free(|connection| self.copies(connection, id))?;
         // The account's own copies: any copy of them is in Sent or Drafts (Gmail's
         // `[Gmail]/Sent Mail` too, as a message is in every mailbox it is labelled with).
         let own: HashSet<String> = copies
@@ -5165,6 +5182,35 @@ mod live {
         assert!(rows[0].unread);
         assert_eq!(rows[0].people[0].cc[0].address, "cy@example.com");
         assert!(c.people_page(true, Some("not a uid")).is_err());
+    }
+
+    /// A message opens while the connection is busy (a look at every folder can hold it
+    /// for seconds): on the reader connection, without waiting.
+    #[test]
+    #[ignore]
+    fn live_a_message_opens_while_the_connection_is_busy() {
+        let user = format!("b{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        put(&c, "INBOX", &mail("<busy@x>", "Hi", "", "Hello."), false);
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let busy = Duration::from_secs(3);
+        std::thread::scope(|scope| {
+            let (held, holding) = std::sync::mpsc::channel();
+            let c = &c;
+            scope.spawn(move || {
+                c.with(true, |_| {
+                    held.send(()).unwrap();
+                    std::thread::sleep(busy);
+                    Ok(())
+                })
+                .unwrap();
+            });
+            holding.recv().unwrap();
+            let asked = Instant::now();
+            let messages = c.thread(&rows[0].id).unwrap();
+            assert_eq!(messages.len(), 1);
+            assert!(asked.elapsed() < busy, "waited {:?}", asked.elapsed());
+        });
     }
 
     /// Folders nest by path, whatever the server's separator: run it against the "/"
