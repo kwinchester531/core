@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+- **Read and unread changes are no longer lost on some IMAP servers.** A CONDSTORE server can raise a folder's HIGHESTMODSEQ yet leave the message that changed out of its CHANGEDSINCE answer; the index took the new HIGHESTMODSEQ and never asked about that change again, so a message read in Nimbra turned unread again, and reads made in other apps never showed. When no message in the answer reaches the new HIGHESTMODSEQ, `sync_folder` now asks for every indexed message's flags, as on a server without CONDSTORE. Servers that answer in full make no extra request. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.35] - 2026-12-06
 
 ### Added
