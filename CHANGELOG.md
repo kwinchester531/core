@@ -5,7 +5,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [Unreleased]
 
 ### Fixed
-- **Gmail forwards show the forwarded message.** The reader left out Gmail's whole quote block (`gmail_quote`), which holds a reply's earlier messages but also a forwarded message, so a forward showed only the note above it. Only a block that quotes a reply is left out now; a forward, and everything in it, is kept.
+- **Gmail forwards show the forwarded message.** The reader left out Gmail's whole quote block (`gmail_quote`), which holds a reply's earlier messages but also a forwarded message, so a forward showed only the note above it. Only a block that quotes a reply is left out now; a forward, and everything in it, is kept. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.31] - 2026-12-05
 
