@@ -3237,18 +3237,23 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
             messages.push(entry);
         }
     }
-    // Flags: a message is read or starred if any of its copies is.
+    // Flags: a message is read or starred if any of its copies is. The account's own copy
+    // in Sent or Drafts is read by nature, so it says nothing of the others: a message sent
+    // to oneself is unread while its Inbox copy is, and one only in Sent never is.
     for message in &messages {
         let copies_of = copies
             .iter()
             .filter(|(_, e)| e.message_id == message.message_id);
-        let (mut seen, mut flagged) = (false, false);
-        for (_, entry) in copies_of {
-            seen |= entry.seen;
+        let (mut received, mut seen, mut flagged) = (false, false, false);
+        for (folder, entry) in copies_of {
+            if !matches!(folder.role, Role::Sent | Role::Drafts) {
+                received = true;
+                seen |= entry.seen;
+            }
             flagged |= entry.flagged;
         }
         let labels = labels_of.entry(&message.message_id).or_default();
-        if !seen && !labels.iter().any(|l| l == "SENT" || l == "DRAFT") {
+        if received && !seen {
             labels.push("UNREAD".into());
         }
         if flagged {
@@ -4897,6 +4902,27 @@ mod tests {
     }
 
     #[test]
+    fn a_message_sent_to_oneself_is_unread_while_its_inbox_copy_is() {
+        let inbox = Folder {
+            name: "INBOX".into(),
+            role: Role::Inbox,
+        };
+        let sent = Folder {
+            name: "Sent".into(),
+            role: Role::Sent,
+        };
+        let received = entry("<a@x>", "t", 1, false);
+        let own = entry("<a@x>", "t", 1, true);
+        // The Sent copy is read; the Inbox copy is not, and that one counts.
+        assert!(summary("t", &[(&inbox, &received), (&sent, &own)], false).unread);
+        let read = entry("<a@x>", "t", 1, true);
+        assert!(!summary("t", &[(&inbox, &read), (&sent, &own)], false).unread);
+        // Only in Sent: the account's own message, never unread.
+        let unseen_own = entry("<a@x>", "t", 1, false);
+        assert!(!summary("t", &[(&sent, &unseen_own)], false).unread);
+    }
+
+    #[test]
     fn a_thread_has_files_when_any_message_does_and_none_only_once_all_were_looked_at() {
         let inbox = Folder {
             name: "INBOX".into(),
@@ -5497,6 +5523,30 @@ mod live {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// A message sent to oneself: read in Sent, unread in the Inbox. The row is unread, and
+    /// marking it read reaches the Inbox copy on the server.
+    #[test]
+    #[ignore]
+    fn live_a_message_sent_to_oneself_is_unread_until_read() {
+        let user = format!("self{}@example.org", std::process::id());
+        let c = client(&user);
+        let note = mail("<self@x>", "Note to self", "", "Hi");
+        put(&c, "INBOX", &note, false);
+        put(&c, "Sent", &note, true);
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let row = rows.iter().find(|r| r.subject == "Note to self").unwrap();
+        assert!(row.unread);
+        c.change(&row.id, Change::MarkRead).unwrap();
+        let unseen = client(&user)
+            .with(false, |conn| {
+                conn.session.examine("INBOX")?;
+                Ok(conn.session.uid_search("UNSEEN")?.len())
+            })
+            .unwrap();
+        assert_eq!(unseen, 0, "the Inbox copy is still unread on the server");
+        assert!(!c.summary(&row.id, false).unwrap().unread);
     }
 
     /// A server that keeps each message in one folder (as Zoho does), here Dovecot with the
