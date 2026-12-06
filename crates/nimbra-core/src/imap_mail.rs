@@ -1713,15 +1713,29 @@ impl Client {
                         }
                     }
                     // A move where there is one to make, copies for the rest.
+                    let mut moved_to = None;
                     if let (Some(first), Some(target)) = (leaving.first().copied(), targets.first())
                     {
                         self.move_copy(connection, first, &target.name)?;
+                        moved_to = Some(target.name.clone());
                         leaving.remove(0);
                         targets.remove(0);
                     }
                     if one_folder {
-                        // Nothing is copied there (a copy would move it, out of Sent too),
-                        // and a message is in one folder only: the move above is all.
+                        // Nothing is copied there (a copy would move it, out of Sent too).
+                        // Other copies where it leaves (the same mail twice in a folder)
+                        // go where it went, so none is left behind.
+                        let went = moved_to.or_else(|| {
+                            add_folders
+                                .iter()
+                                .find(|f| in_folder(f))
+                                .map(|f| f.name.clone())
+                        });
+                        if let Some(went) = went {
+                            for copy in leaving {
+                                self.move_copy(connection, copy, &went)?;
+                            }
+                        }
                         continue;
                     }
                     let source = copies[0];
@@ -5693,6 +5707,55 @@ mod live {
         );
         let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
         assert!(inbox.iter().any(|r| r.id == quote));
+    }
+
+    /// The same mail twice in the inbox (imported again, or delivered twice), on a server
+    /// that keeps each message in one folder: Trash takes both copies, and back again.
+    #[test]
+    #[ignore]
+    fn live_one_folder_trash_takes_every_copy() {
+        let user = format!("twice{}", std::process::id());
+        let c = client(&user);
+        let raw = mail("<twice@x>", "Renewal", "", "Hello");
+        put(&c, "INBOX", &raw, false);
+        put(&c, "INBOX", &raw, false);
+        c.state.lock().unwrap().one_folder = true;
+        let count = |folder: &str| {
+            c.with(false, |x| {
+                Ok(x.session.status(folder, "(MESSAGES)")?.exists)
+            })
+            .unwrap()
+        };
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let id = inbox[0].id.clone();
+
+        c.change(&id, Change::Trash).unwrap();
+        assert_eq!(
+            (count("INBOX"), count("Trash")),
+            (0, 2),
+            "a copy was left in the inbox"
+        );
+
+        c.change(&id, Change::Untrash).unwrap();
+        assert_eq!(
+            (count("INBOX"), count("Trash")),
+            (2, 0),
+            "a copy was left in Trash"
+        );
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert!(inbox.iter().any(|r| r.id == id));
+
+        // One copy already in Trash (left there before): Trash takes the other one too.
+        c.with(false, |x| {
+            x.selected = None;
+            x.session.select("INBOX")?;
+            x.session.mv("1", "Trash")?;
+            Ok(())
+        })
+        .unwrap();
+        c.sync_watched(true).unwrap();
+        c.change(&id, Change::Trash).unwrap();
+        assert_eq!((count("INBOX"), count("Trash")), (0, 2));
     }
 
     #[test]
