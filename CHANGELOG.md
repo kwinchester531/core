@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.33] - 2026-12-06
+
 ### Added
 - **Folders nest on every kind of account.** A label's name is its path, "Parent/Child", for IMAP and JMAP accounts as for Gmail: `create_label` with a path makes it inside its parent (made too when it is not there), and `rename_label` with a new path moves it inside another label or back to the top, the labels inside it going along. IMAP uses each server's own separator, read from its folder list ("/" on most, "." on many self-hosted servers), and the "INBOX." prefix of servers that keep every folder inside the inbox; a name holding the server's own separator is refused, as it would make a folder inside.
 
