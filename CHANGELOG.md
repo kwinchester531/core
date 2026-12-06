@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+- **A message sent to yourself is unread until you read it.** An IMAP row counted a message read if any copy was, so the Sent copy (read) hid the unread Inbox copy, and opening it never marked that copy read on the server. The account's own copies in Sent and Drafts no longer decide whether a message is read; a message only in Sent is still never unread. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.37] - 2026-12-06
 
 ### Added
