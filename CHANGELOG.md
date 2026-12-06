@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+- **An IMAP folder's unread count is of threads, not messages.** `counts` returned STATUS UNSEEN, the folder's unread messages, where Gmail, Microsoft and JMAP count unread threads, so an IMAP folder's sidebar count changed with what was open: threads while the folder was listed, messages once the server's count came in. It now groups the unread messages the index has by thread, and counts each unread message older than the index reaches as a thread of its own. STATUS is still the only request. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.38] - 2026-12-06
 
 ### Fixed
