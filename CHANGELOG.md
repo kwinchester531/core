@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.37] - 2026-12-06
+
 ### Added
 - **Senders' pictures for push notifications.** `PushItem.authenticity` says whether the sender is vouched for: Gmail's from the thread's row, Microsoft's from Graph's Authentication-Results, read as the account's IMAP server gives them. `use_shared_folder` keeps the senders' pictures store (only it) in a folder of the app's choosing, before the `Engine` is made; the iOS app gives its App Group's, and lets go of what was kept in the data folder. `PushPictures` reads the pictures kept there where no engine is open (the Notification Service Extension): only once the app has made that store and its key, never writing or making either, and never asking the network. It takes the first of the user's sources with a picture kept, at the size asked or the nearest kept, with the same rules as `sender_picture` (none for mail that failed its checks, a brand logo only for mail that passed).
 
