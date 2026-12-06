@@ -1239,6 +1239,21 @@ impl Client {
             .map(|entry| entry.thread.clone())
     }
 
+    /// The unread threads of a folder, as the other providers count: its unread messages
+    /// by thread, each one not indexed as a thread of its own. The folder is examined, so
+    /// leaving it later expunges nothing.
+    fn unread_threads(&self, connection: &mut Connection, folder: &str) -> Result<u32> {
+        let mailbox = connection.session.examine(folder)?;
+        connection.selected = Some(folder.to_string());
+        connection.validity = mailbox.uid_validity.unwrap_or(0);
+        connection.session.take_all_unsolicited().for_each(drop);
+        let uids = connection.session.uid_search("UNSEEN")?;
+        Ok(unread_threads(
+            self.state.lock().unwrap().folders.get(folder),
+            &uids,
+        ))
+    }
+
     /// All the copies of a thread's messages: folder, UID and entry.
     fn copies(
         &self,
@@ -2649,10 +2664,14 @@ impl Provider for Client {
                 else {
                     continue;
                 };
-                let counted = if folder.role == Role::Drafts {
-                    (0, status.exists)
-                } else {
-                    (status.unseen.unwrap_or(0), 0)
+                let counted = match status.unseen.unwrap_or(0) {
+                    _ if folder.role == Role::Drafts => (0, status.exists),
+                    0 => (0, 0),
+                    unseen => (
+                        self.unread_threads(connection, &folder.name)
+                            .unwrap_or(unseen),
+                        0,
+                    ),
                 };
                 counts.insert(id.clone(), counted);
             }
@@ -3118,6 +3137,22 @@ fn drop_gone(known: &mut Indexed, present: &HashSet<u32>, touched: &mut Vec<(Str
             touched.push((entry.thread, false));
         }
     }
+}
+
+/// How many threads `unseen` (UIDs) make in a folder: each indexed one counts once per
+/// thread, each one not indexed (older than the index reaches) as a thread of its own.
+fn unread_threads(known: Option<&Indexed>, unseen: &HashSet<u32>) -> u32 {
+    let mut threads = HashSet::new();
+    let mut alone = 0;
+    for uid in unseen {
+        match known.and_then(|k| k.messages.get(uid)) {
+            Some(entry) => {
+                threads.insert(entry.thread.as_str());
+            }
+            None => alone += 1,
+        }
+    }
+    (threads.len() + alone) as u32
 }
 
 /// The UIDs the server said went (VANISHED), among what it said unasked.
@@ -4219,6 +4254,34 @@ mod tests {
         let error = result.unwrap_err();
         assert!(error.is::<SignedOut>());
         assert!(!error.is::<crate::mail::NeedsAppPassword>());
+    }
+
+    #[test]
+    fn unread_messages_count_as_their_threads() {
+        let entry = |thread: &str| Entry {
+            message_id: format!("<{thread}@x>"),
+            thread: thread.into(),
+            from: Person::default(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            subject: String::new(),
+            timestamp_ms: 0,
+            snippet: String::new(),
+            seen: false,
+            flagged: false,
+            dmarc_domain: None,
+            authenticity: Default::default(),
+            has_attachments: None,
+        };
+        let mut known = Indexed::default();
+        for (uid, thread) in [(3, "a"), (4, "a"), (5, "a"), (7, "b"), (9, "c")] {
+            known.messages.insert(uid, entry(thread));
+        }
+        // Three of thread a, one of b, and two older than the index: four threads.
+        let unseen = HashSet::from([1, 2, 3, 4, 5, 7]);
+        assert_eq!(unread_threads(Some(&known), &unseen), 4);
+        assert_eq!(unread_threads(None, &unseen), 6);
+        assert_eq!(unread_threads(Some(&known), &HashSet::new()), 0);
     }
 
     #[test]
