@@ -3279,17 +3279,25 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
     }
     messages.sort_by_key(|m| m.timestamp_ms);
     let latest = messages.last().copied();
+    // A message sent to oneself has a copy in Sent besides the one received. Moving that
+    // one to Trash or Spam leaves the Sent copy where it is, so the message stays in Sent;
+    // the thread is in Trash or Spam as well.
+    let mut aside: Vec<String> = Vec::new();
     let message_labels: Vec<Vec<String>> = messages
         .iter()
         .map(|m| {
-            labels_of
+            let mut labels = labels_of
                 .get(m.message_id.as_str())
                 .cloned()
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if labels.iter().any(|l| l == "SENT") {
+                aside.extend(labels.extract_if(.., |l| l == "TRASH" || l == "SPAM"));
+            }
+            labels
         })
         .collect();
     let mut labels: Vec<String> = Vec::new();
-    for label in message_labels.iter().flatten() {
+    for label in message_labels.iter().flatten().chain(&aside) {
         if !labels.contains(label) {
             labels.push(label.clone());
         }
@@ -4940,6 +4948,27 @@ mod tests {
     }
 
     #[test]
+    fn a_message_sent_to_oneself_stays_in_sent_when_its_inbox_copy_is_trashed() {
+        let trash = Folder {
+            name: "Trash".into(),
+            role: Role::Trash,
+        };
+        let sent = Folder {
+            name: "Sent".into(),
+            role: Role::Sent,
+        };
+        let received = entry("<a@x>", "t", 1, true);
+        let own = entry("<a@x>", "t", 1, true);
+        let row = summary("t", &[(&trash, &received), (&sent, &own)], false);
+        assert!(View::Sent.takes(&row, None));
+        assert!(View::Trash.takes(&row, None));
+        // Its Sent copy trashed too: only in Trash.
+        let row = summary("t", &[(&trash, &received), (&trash, &own)], false);
+        assert!(!View::Sent.takes(&row, None));
+        assert!(View::Trash.takes(&row, None));
+    }
+
+    #[test]
     fn a_thread_has_files_when_any_message_does_and_none_only_once_all_were_looked_at() {
         let inbox = Folder {
             name: "INBOX".into(),
@@ -5593,6 +5622,28 @@ mod live {
             .unwrap();
         assert_eq!(unseen, 0, "the Inbox copy is still unread on the server");
         assert!(!c.summary(&row.id, false).unwrap().unread);
+    }
+
+    /// A message sent to oneself, deleted from the Inbox: its Sent copy stays, in Sent.
+    #[test]
+    #[ignore]
+    fn live_a_message_sent_to_oneself_stays_in_sent_when_deleted_from_the_inbox() {
+        let user = format!("trash{}@example.org", std::process::id());
+        let c = client(&user);
+        let note = mail("<self@x>", "Note to self", "", "Hi");
+        put(&c, "INBOX", &note, true);
+        put(&c, "Sent", &note, true);
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let id = rows[0].id.clone();
+        c.change(&id, Change::Trash).unwrap();
+        // The row the app keeps, from every copy.
+        let row = c.summary(&id, false).unwrap();
+        assert!(!View::Inbox.takes(&row, None));
+        assert!(View::Trash.takes(&row, None));
+        assert!(
+            View::Sent.takes(&row, None),
+            "the Sent copy is no longer in Sent"
+        );
     }
 
     /// A server that keeps each message in one folder (as Zoho does), here Dovecot with the
