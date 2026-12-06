@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.32] - 2026-12-06
+
 ### Fixed
 - **Gmail forwards show the forwarded message.** The reader left out Gmail's whole quote block (`gmail_quote`), which holds a reply's earlier messages but also a forwarded message, so a forward showed only the note above it. Only a block that quotes a reply is left out now; a forward, and everything in it, is kept. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **Every folder gets its unread count.** IMAP and JMAP accounts showed a count for only their first 8 folders in the sidebar. Every folder is counted now. Thanks, [kwinchester531](https://github.com/kwinchester531).
