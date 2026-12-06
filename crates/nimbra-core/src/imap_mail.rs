@@ -2671,10 +2671,16 @@ impl Provider for Client {
                 else {
                     continue;
                 };
-                let counted = if folder.role == Role::Drafts {
-                    (0, status.exists)
-                } else {
-                    (status.unseen.unwrap_or(0), 0)
+                let counted = match status.unseen.unwrap_or(0) {
+                    _ if folder.role == Role::Drafts => (0, status.exists),
+                    0 => (0, 0),
+                    unseen => (
+                        unread_threads(
+                            self.state.lock().unwrap().folders.get(&folder.name),
+                            unseen,
+                        ),
+                        0,
+                    ),
                 };
                 counts.insert(id.clone(), counted);
             }
@@ -3146,6 +3152,21 @@ fn drop_gone(known: &mut Indexed, present: &HashSet<u32>, touched: &mut Vec<(Str
             touched.push((entry.thread, false));
         }
     }
+}
+
+/// How many threads a folder's `unseen` (STATUS UNSEEN) unread messages make, as the other
+/// providers count: those indexed once per thread, the rest (older than the index reaches)
+/// each as a thread of its own.
+fn unread_threads(known: Option<&Indexed>, unseen: u32) -> u32 {
+    let mut threads = HashSet::new();
+    let mut indexed = 0;
+    for entry in known.into_iter().flat_map(|k| k.messages.values()) {
+        if !entry.seen {
+            threads.insert(entry.thread.as_str());
+            indexed += 1;
+        }
+    }
+    threads.len() as u32 + unseen.saturating_sub(indexed)
 }
 
 /// The UIDs the server said went (VANISHED), among what it said unasked.
@@ -4265,6 +4286,34 @@ mod tests {
         let error = result.unwrap_err();
         assert!(error.is::<SignedOut>());
         assert!(!error.is::<crate::mail::NeedsAppPassword>());
+    }
+
+    #[test]
+    fn unread_messages_count_as_their_threads() {
+        let entry = |thread: &str| Entry {
+            message_id: format!("<{thread}@x>"),
+            thread: thread.into(),
+            from: Person::default(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            subject: String::new(),
+            timestamp_ms: 0,
+            snippet: String::new(),
+            seen: false,
+            flagged: false,
+            dmarc_domain: None,
+            authenticity: Default::default(),
+            has_attachments: None,
+        };
+        let mut known = Indexed::default();
+        for (uid, thread) in [(3, "a"), (4, "a"), (5, "a"), (7, "b"), (9, "c")] {
+            known.messages.insert(uid, entry(thread));
+        }
+        known.messages.get_mut(&9).unwrap().seen = true;
+        // Indexed: three unread of thread a, one of b (c is read). Two more older than the
+        // index reaches: four threads.
+        assert_eq!(unread_threads(Some(&known), 6), 4);
+        assert_eq!(unread_threads(None, 6), 6);
     }
 
     #[test]
