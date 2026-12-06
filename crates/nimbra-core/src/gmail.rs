@@ -41,6 +41,8 @@ const API_PATH: &str = "/gmail/v1/users/me";
 const UPLOAD: &str = "https://gmail.googleapis.com/upload/gmail/v1/users/me";
 /// Sidebar unread counts stop here (20 pages of thread ids).
 const COUNT_CAP: u32 = 10_000;
+/// The user's labels counted for the sidebar (`Client::counts`), the first in the list.
+const LABELS_COUNTED: usize = 8;
 /// Read, archive and label (no permanent delete), plus the basic profile (name and photo)
 /// for the account row.
 const SCOPE: &str =
@@ -1973,9 +1975,10 @@ impl Client {
     /// still in the inbox: Gmail's own label counts include archived ("Done") threads, which
     /// the mailboxes here do not list. Total is read for Drafts only (0 elsewhere), from the
     /// Drafts list itself: the label's own `threadsTotal` still counts a draft moved to Trash.
-    /// A label that cannot be read is simply left out.
+    /// A label that cannot be read is simply left out, and so is each of the user's labels
+    /// past the first `LABELS_COUNTED`: each count is a request of its own.
     pub fn counts(&self, label_ids: &[String]) -> std::collections::HashMap<String, (u32, u32)> {
-        let ids: Vec<&String> = label_ids.iter().filter(|id| is_label_id(id)).collect();
+        let ids = counted(label_ids);
         if ids.is_empty() || self.access_token().is_err() {
             return Default::default();
         }
@@ -2385,6 +2388,23 @@ fn is_draft_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c))
+}
+
+/// The ids `Client::counts` asks about: the system mailboxes, and the user's labels (`Label_`)
+/// up to `LABELS_COUNTED`.
+fn counted(label_ids: &[String]) -> Vec<&String> {
+    let mut labels = 0;
+    label_ids
+        .iter()
+        .filter(|id| is_label_id(id))
+        .filter(|id| {
+            if !id.starts_with("Label_") {
+                return true;
+            }
+            labels += 1;
+            labels <= LABELS_COUNTED
+        })
+        .collect()
 }
 
 /// Label ids go into request queries, so only accept the characters Gmail uses.
@@ -3071,6 +3091,16 @@ fn body_blocks(payload: &Part) -> Vec<crate::rich::Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_ask_about_the_system_mailboxes_and_the_first_labels() {
+        let labels: Vec<String> = (1..=10).map(|n| format!("Label_{n}")).collect();
+        let ids = crate::listing::count_ids(labels.iter().map(String::as_str));
+        let asked: Vec<&str> = counted(&ids).into_iter().map(String::as_str).collect();
+        assert_eq!(asked.len(), 6 + LABELS_COUNTED);
+        assert!(asked.contains(&"INBOX") && asked.contains(&"Label_8"));
+        assert!(!asked.contains(&"Label_9"));
+    }
 
     #[test]
     fn send_as_lists_verified_addresses_other_than_the_accounts_own() {
