@@ -932,6 +932,11 @@ impl Client {
                                 .session
                                 .uid_fetch(&range, format!("(UID FLAGS) (CHANGEDSINCE {since})"))?;
                             take_flags(&mut known, &fetched, &mut touched);
+                            if falls_short(&fetched, highest) {
+                                let fetched =
+                                    connection.session.uid_fetch(&range, "(UID FLAGS)")?;
+                                take_flags(&mut known, &fetched, &mut touched);
+                            }
                         }
                         if may_have_gone(known.exists, came, now.exists) {
                             let present = connection.session.uid_search(format!("UID {range}"))?;
@@ -3124,6 +3129,12 @@ fn take_flags(
     present
 }
 
+/// A CHANGEDSINCE answer that does not reach HIGHESTMODSEQ: the server moved it but left
+/// the change out (some do, for one just made), so every flag is asked for instead.
+fn falls_short(fetched: &::imap::types::Fetches, highest: u64) -> bool {
+    fetched.iter().filter_map(|f| f.mod_seq()).max() < Some(highest)
+}
+
 /// Takes out of the index the messages the server no longer has, noting their threads.
 fn drop_gone(known: &mut Indexed, present: &HashSet<u32>, touched: &mut Vec<(String, bool)>) {
     let gone: Vec<u32> = known
@@ -3879,6 +3890,19 @@ mod tests {
         let fetched = session.uid_fetch("439", "BODYSTRUCTURE").unwrap();
         assert_eq!(fetched.len(), 1);
         assert!(fetched.iter().next().unwrap().bodystructure().is_some());
+    }
+
+    #[test]
+    fn a_changedsince_answer_short_of_highestmodseq_is_not_trusted() {
+        let answer = |reply: &str| {
+            scripted_session(&format!("{reply}a3 OK done\r\n"))
+                .uid_fetch("1:*", "(UID FLAGS) (CHANGEDSINCE 10)")
+                .unwrap()
+        };
+        let reaching = answer("* 1 FETCH (UID 5 FLAGS (\\Seen) MODSEQ (12))\r\n");
+        assert!(!falls_short(&reaching, 12));
+        assert!(falls_short(&reaching, 13), "a change left out");
+        assert!(falls_short(&answer(""), 12), "nothing, though it moved");
     }
 
     #[test]
