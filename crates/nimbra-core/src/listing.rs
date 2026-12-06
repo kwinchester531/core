@@ -861,7 +861,20 @@ pub fn same_labels(a: &[Label], b: &[Label]) -> bool {
 
 /// Labels as they are listed: by name, in any case.
 pub fn sort_labels(labels: &mut [Label]) {
-    labels.sort_by_key(|l| l.name.to_lowercase());
+    labels.sort_by_key(|l| label_order(&l.name));
+}
+
+/// Where a label's name sorts: alphabetically, in any case, each level of a nested name
+/// ("Finance/Taxes") on its own, and at each level a name that starts with an emoji or
+/// another symbol before those starting with a letter or digit, as the Unicode collation
+/// order (and Finder) lists them.
+pub fn label_order(name: &str) -> Vec<(bool, String)> {
+    name.split('/')
+        .map(|part| {
+            let part = part.to_lowercase();
+            (part.starts_with(char::is_alphanumeric), part)
+        })
+        .collect()
 }
 
 /// The label already called `name` (in any case): a new one by that name is that one.
@@ -906,7 +919,7 @@ pub fn labels_by_name<'a>(
             }
         }
     }
-    named.sort_by_key(|n| n.name.to_lowercase());
+    named.sort_by_key(|n| label_order(&n.name));
     named
 }
 
@@ -1827,6 +1840,38 @@ mod tests {
             id: id.into(),
             name: name.into(),
         }
+    }
+
+    #[test]
+    fn labels_starting_with_an_emoji_come_first_at_each_level() {
+        let mut labels: Vec<Label> = [
+            "Travel",
+            "📌 Pinned",
+            "Finance/Taxes",
+            "Finance Old",
+            "2026",
+            "Finance",
+            "Finance/⭐ Current",
+            "alpha",
+        ]
+        .iter()
+        .map(|name| label(name, name))
+        .collect();
+        sort_labels(&mut labels);
+        let names: Vec<&str> = labels.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "📌 Pinned",
+                "2026",
+                "alpha",
+                "Finance",
+                "Finance/⭐ Current",
+                "Finance/Taxes",
+                "Finance Old",
+                "Travel",
+            ]
+        );
     }
 
     #[test]

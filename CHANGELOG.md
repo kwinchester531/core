@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Changed
+- **Labels starting with an emoji or a symbol come first.** `sort_labels`, `labels_by_name` and each account's `labels` sorted by code point after lowercasing, so a name starting with an emoji came after every letter (and "Finance Old" between "Finance" and "Finance/Taxes"). `label_order` now sorts each level of a nested name on its own, with names starting with an emoji or other symbol before those starting with a letter or digit, as the Unicode collation order (and Finder) lists them. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ### Fixed
 - **On IMAP, Trash and Spam take the whole conversation, your own messages too.** Your replies in Sent and your drafts stayed where they were when you deleted a conversation, unlike on Gmail and JMAP, and a message you sent yourself stayed in Sent while the app showed it only in Trash. Every message now goes, and Restore and Not spam put each one back in the folders it came from, a reply back in Sent rather than into the Inbox. Where each message was is kept per message (`kept_from`); a thread trashed before still comes back as it did. On a server that copies, a message restored to more than one folder is no longer copied from where it had just moved.
 - **Moving a message on a one-folder IMAP server takes every copy of it.** Where the server keeps each message in one folder, a change that moves a message (Trash, Spam, a label, back to the Inbox) moved only its first copy, so a second copy of the same mail in that folder (imported again, delivered twice) stayed behind on the server while Nimbra showed it moved. The other copies now go where the first one went, or to the target folder when a copy is already there. Thanks, [kwinchester531](https://github.com/kwinchester531).
