@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.34] - 2026-12-06
+
 ### Fixed
 - **An IMAP account's first page no longer waits for every folder.** `threads_page` indexed the 300 newest messages of every folder (up to 66) before it gave the first page, so a large account (a Gmail one with an app password and dozens of labels) took many minutes to show its Inbox. It now waits for the folders shown, Sent and Drafts only. The other folders are indexed a few seconds' worth at each `history` call, and the threads they touch come in its changes, so rows get those labels as they are indexed. ([desktop#185](https://github.com/nimbra-mail/desktop/issues/185))
 
