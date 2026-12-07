@@ -805,9 +805,10 @@ fn ico_png(bytes: &[u8]) -> Option<&[u8]> {
         .map(|(_, image)| image)
 }
 
-/// The largest 32-bit bitmap inside an ICO file of BMPs alone (as Google's and Stripe's
-/// favicons are), drawn into a PNG. `None` for anything else, or one smaller than
-/// `MIN_SIDE`. A bitmap without any alpha (older icons) is taken as opaque.
+/// The largest bitmap inside an ICO file of BMPs alone (as Google's, Stripe's and older
+/// favicons are), drawn into a PNG: 32-bit with alpha, or 24-bit or palette colours (1, 4
+/// or 8 bits) with the mask after them for see-through pixels. `None` for anything else,
+/// or one smaller than `MIN_SIDE`. A 32-bit one without any alpha is taken as opaque.
 fn ico_bmp_png(bytes: &[u8]) -> Option<Vec<u8>> {
     use resvg::tiny_skia::{ColorU8, Pixmap};
     let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
@@ -819,7 +820,7 @@ fn ico_bmp_png(bytes: &[u8]) -> Option<Vec<u8>> {
     if count == 0 || count > 64 {
         return None;
     }
-    let (side, pixels) = (0..count)
+    let (side, bits, palette, pixels) = (0..count)
         .filter_map(|index| {
             let entry = 6 + index * 16;
             let (length, offset) = (u32_at(entry + 8)? as usize, u32_at(entry + 12)? as usize);
@@ -829,26 +830,60 @@ fn ico_bmp_png(bytes: &[u8]) -> Option<Vec<u8>> {
             // The height counts the mask under the colours.
             let height = u32_at(offset + 8)? / 2;
             let (bits, compression) = (u16_at(offset + 14)?, u32_at(offset + 16)?);
-            if header < 40 || bits != 32 || compression != 0 || width != height {
+            if header < 40 || !matches!(bits, 1 | 4 | 8 | 24 | 32) || compression != 0 {
                 return None;
             }
             let side = width as usize;
-            if !(MIN_SIDE..=256).contains(&side) {
+            if width != height || !(MIN_SIDE..=256).contains(&side) {
                 return None;
             }
-            let pixels = image.get(header..header + side * side * 4)?;
-            Some((side, pixels))
+            let colours = match (bits, u32_at(offset + 32)? as usize) {
+                (32 | 24, _) => 0,
+                (_, 0) => 1 << bits,
+                (_, used) => used.min(1 << bits),
+            };
+            let palette = image.get(header..header + colours * 4)?;
+            Some((side, bits, palette, image.get(header + colours * 4..)?))
         })
-        .max_by_key(|(side, _)| *side)?;
-    let (pixels, _) = pixels.as_chunks::<4>();
-    let opaque = pixels.iter().all(|bgra| bgra[3] == 0);
+        .max_by_key(|(side, bits, ..)| (*side, *bits))?;
+    let bits = usize::from(bits);
+    let stride = (side * bits).div_ceil(32) * 4;
+    let mask_stride = side.div_ceil(32) * 4;
+    let colours = pixels.get(..stride * side)?;
+    let mask = pixels.get(stride * side..stride * side + mask_stride * side);
+    let opaque = bits == 32 && colours.chunks_exact(4).all(|bgra| bgra[3] == 0);
     let mut pixmap = Pixmap::new(side as u32, side as u32)?;
-    for (at, bgra) in pixels.iter().enumerate() {
-        // Rows run bottom up.
-        let (row, column) = (side - 1 - at / side, at % side);
-        let alpha = if opaque { 255 } else { bgra[3] };
-        pixmap.pixels_mut()[row * side + column] =
-            ColorU8::from_rgba(bgra[2], bgra[1], bgra[0], alpha).premultiply();
+    for stored in 0..side {
+        let row = &colours[stored * stride..];
+        for column in 0..side {
+            let [blue, green, red, alpha] = match bits {
+                32 => {
+                    let p = &row[column * 4..column * 4 + 4];
+                    [p[0], p[1], p[2], if opaque { 255 } else { p[3] }]
+                }
+                24 => [
+                    row[column * 3],
+                    row[column * 3 + 1],
+                    row[column * 3 + 2],
+                    255,
+                ],
+                _ => {
+                    let at = column * bits;
+                    let index =
+                        (usize::from(row[at / 8]) >> (8 - bits - at % 8)) & ((1 << bits) - 1);
+                    let p = palette.get(index * 4..index * 4 + 4)?;
+                    [p[0], p[1], p[2], 255]
+                }
+            };
+            // The mask's set bits are see-through (32-bit ones carry it in their alpha).
+            let hidden = bits < 32
+                && mask.is_some_and(|mask| {
+                    mask[stored * mask_stride + column / 8] & (0x80 >> (column % 8)) != 0
+                });
+            // Rows run bottom up.
+            pixmap.pixels_mut()[(side - 1 - stored) * side + column] =
+                ColorU8::from_rgba(red, green, blue, if hidden { 0 } else { alpha }).premultiply();
+        }
     }
     pixmap.encode_png().ok()
 }
@@ -1782,6 +1817,64 @@ mod tests {
         let (top, bottom) = (drawn.pixel(0, 0).unwrap(), drawn.pixel(0, 47).unwrap());
         assert_eq!((top.red(), top.blue(), top.alpha()), (255, 0, 255));
         assert_eq!((bottom.red(), bottom.blue(), bottom.alpha()), (0, 255, 255));
+    }
+
+    #[test]
+    fn an_ico_of_palette_or_24_bit_bitmaps_is_drawn_with_its_mask() {
+        // 32 by 32, bottom row blue and the rest red, its top-left pixel masked out.
+        let side = 32;
+        let dib = |bits: u16| {
+            let mut dib = Vec::new();
+            for value in [40u32, side as u32, side as u32 * 2] {
+                dib.extend(value.to_le_bytes());
+            }
+            dib.extend(1u16.to_le_bytes());
+            dib.extend(bits.to_le_bytes());
+            dib.extend([0u8; 16]);
+            dib.extend((if bits == 24 { 0u32 } else { 2 }).to_le_bytes());
+            dib.extend([0u8; 4]);
+            if bits != 24 {
+                dib.extend([0, 0, 255, 0, 255, 0, 0, 0]);
+            }
+            let stride = (side * usize::from(bits)).div_ceil(32) * 4;
+            for stored in 0..side {
+                let blue = stored == 0;
+                let mut row = match bits {
+                    24 => [if blue { [255, 0, 0] } else { [0, 0, 255] }]
+                        .repeat(side)
+                        .concat(),
+                    8 => vec![u8::from(blue); side],
+                    4 => vec![if blue { 0x11 } else { 0 }; side / 2],
+                    _ => vec![if blue { 0xff } else { 0 }; side / 8],
+                };
+                row.resize(stride, 0);
+                dib.extend(row);
+            }
+            for stored in 0..side {
+                dib.extend([if stored == side - 1 { 0x80 } else { 0 }, 0, 0, 0]);
+            }
+            dib
+        };
+        for bits in [1, 4, 8, 24] {
+            let drawn = ico_bmp_png(&ico(&[(32, dib(bits))])).expect("drawn");
+            let drawn = resvg::tiny_skia::Pixmap::decode_png(&drawn).unwrap();
+            let (masked, top, bottom) = (
+                drawn.pixel(0, 0).unwrap(),
+                drawn.pixel(1, 0).unwrap(),
+                drawn.pixel(1, 31).unwrap(),
+            );
+            assert_eq!(masked.alpha(), 0, "{bits} bits");
+            assert_eq!(
+                (top.red(), top.blue(), top.alpha()),
+                (255, 0, 255),
+                "{bits} bits"
+            );
+            assert_eq!(
+                (bottom.red(), bottom.blue(), bottom.alpha()),
+                (0, 255, 255),
+                "{bits} bits"
+            );
+        }
     }
 
     #[test]
