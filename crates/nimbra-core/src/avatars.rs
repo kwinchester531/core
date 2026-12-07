@@ -337,7 +337,9 @@ pub fn clear(store: &Store) {
 }
 
 /// Whether `domain` belongs to a mail provider for everyone (Gmail, iCloud, Yahoo and the
-/// like): its addresses are people, and its logo or site icon is no one's picture.
+/// like), or to a service that sends others' mail from its own domain (Constant Contact,
+/// Mailchimp and AWeber rewrite a From address there; Medallia sends companies' surveys):
+/// its addresses are other people and companies, and its logo or site icon is none of theirs.
 pub fn is_personal(domain: &str) -> bool {
     let Some(organisation) = crate::mail::organisation(domain) else {
         return false;
@@ -367,10 +369,12 @@ const PERSONAL: &[&str] = &[
     "alice.it",
     "appleid.com",
     "att.net",
+    "aweber.com",
     "bellsouth.net",
     "bigpond.com",
     "bk.ru",
     "btinternet.com",
+    "ccsend.com",
     "charter.net",
     "comcast.net",
     "cox.net",
@@ -397,6 +401,8 @@ const PERSONAL: &[&str] = &[
     "mail.com",
     "mail.ru",
     "mailbox.org",
+    "mailchimpapp.com",
+    "medallia.com",
     "me.com",
     "msn.com",
     "naver.com",
@@ -1169,6 +1175,10 @@ mod tests {
             "proton.me",
             "qq.com",
             "privaterelay.appleid.com",
+            "shared1.ccsend.com",
+            "send.mailchimpapp.com",
+            "send.aweber.com",
+            "express.medallia.com",
         ] {
             assert!(is_personal(domain), "{domain}");
         }
