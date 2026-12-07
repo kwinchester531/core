@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+- **Website icons drawn with a palette or 24-bit colours.** A favicon kept as an ICO of bitmaps was read only when its colours were 32-bit, so a site whose only icon is an older 8-bit one (as morningbrew.com's) gave its senders initials. Bitmaps of 1, 4, 8 and 24 bits are now drawn too, their mask making the see-through pixels.
+
 ## [0.1.43] - 2026-12-07
 
 ### Fixed
