@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.42] - 2026-12-07
+
 ### Breaking
 - **`AccountRef` has a `name` field.** Code that builds an `AccountRef` adds `name: String::new()` (or the account's name). Settings files without it load as before, with no name.
 
