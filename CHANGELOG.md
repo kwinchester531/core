@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.40] - 2026-12-07
+
 ### Added
 - **`thread_summaries`: several threads' rows at once, fresh.** Each comes back as its row, or `None` when the thread is gone from the account, so an app can tell whether mail it notified about was read, archived or deleted elsewhere even when the inbox it keeps does not list it (only its newest threads are kept). Gmail asks 50 threads per batch request; IMAP, Microsoft and JMAP accounts, one thread at a time. Network.
 
