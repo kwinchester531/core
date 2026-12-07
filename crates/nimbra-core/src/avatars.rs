@@ -215,12 +215,17 @@ pub fn picture_with(
     request: &AvatarRequest,
     contacts: Option<&dyn ContactPhotos>,
 ) -> Result<Option<Picture>> {
+    let dbg = request.address.to_ascii_lowercase().contains("delta.com");
+    if dbg {
+        eprintln!("[icon-debug] asked {} {:?} sources {:?}", request.address, request.authenticity, sources);
+    }
     let Some(asked) = Asked::new(request) else {
         return Ok(None);
     };
     let mut failed = None;
     for &source in sources {
         let Some(subject) = asked.subject(source) else {
+            if dbg { eprintln!("[icon-debug] {source:?}: not asked (no subject)"); }
             continue;
         };
         if source == Source::Apple {
@@ -233,10 +238,17 @@ pub fn picture_with(
         let _busy = Busy::claim(&key.picture);
         let stale = match look(store, &key) {
             Look::Fresh(Some(found)) => return Ok(Some(picture_of(found, source))),
-            Look::Fresh(None) => continue,
+            Look::Fresh(None) => {
+                if dbg { eprintln!("[icon-debug] {source:?} {subject}: kept miss in the store, not asked"); }
+                continue;
+            }
             Look::Stale(stale) => stale,
         };
-        match download(store, source, &subject, asked.size) {
+        let got = download(store, source, &subject, asked.size);
+        if dbg {
+            eprintln!("[icon-debug] {source:?} {subject}: {:?}", got.as_ref().map(|o| o.as_ref().map(|(k, b)| (format!("{k:?}"), b.len()))));
+        }
+        match got {
             Ok(Some(found)) => {
                 keep(store, &key, Some(&found.1));
                 return Ok(Some(picture_of(found, source)));
@@ -263,6 +275,9 @@ pub fn cached_with(
     request: &AvatarRequest,
     contacts: Option<&dyn ContactPhotos>,
 ) -> Option<Picture> {
+    if request.address.to_ascii_lowercase().contains("delta.com") {
+        eprintln!("[icon-debug] store check {} {:?} sources {:?}", request.address, request.authenticity, sources);
+    }
     let asked = Asked::new(request)?;
     for &source in sources {
         let Some(subject) = asked.subject(source) else {
@@ -716,23 +731,27 @@ fn website(organisation: &str, size: u32) -> Result<Option<(ImageKind, Vec<u8>)>
 /// The icon of the site at `host`: its Apple touch icon, else the best icon its home page
 /// links to, else its favicon.
 fn site_icon(host: &str, size: u32) -> Result<Option<(ImageKind, Vec<u8>)>> {
+    let dbg = host.contains("delta.com");
     let mut failed = None;
     let touch = format!("https://{host}/apple-touch-icon.png");
-    if let Some(found) = remember_failure(icon(&touch, size), &mut failed) {
+    let got = icon(&touch, size);
+    if dbg { eprintln!("[icon-debug] {touch}: {:?}", got.as_ref().map(|o| o.as_ref().map(|(_, b)| b.len()))); }
+    if let Some(found) = remember_failure(got, &mut failed) {
         return Ok(Some(found));
     }
     let home = format!("https://{host}/");
-    let page = remember_failure(
-        get(&home, "text/html", MAX_PAGE, Oversize::Truncate).map(Some),
-        &mut failed,
-    );
+    let got = get(&home, "text/html", MAX_PAGE, Oversize::Truncate).map(Some);
+    if dbg { eprintln!("[icon-debug] {home}: {:?}", got.as_ref().map(|f| matches!(f, Some(Fetched::Body { .. })))); }
+    let page = remember_failure(got, &mut failed);
     let links = match page {
         Some(Fetched::Body { bytes, url }) => icon_links(&String::from_utf8_lossy(&bytes), &url),
         _ => Vec::new(),
     };
     let favicon = format!("https://{host}/favicon.ico");
     for url in links.iter().map(url::Url::as_str).chain([favicon.as_str()]) {
-        if let Some(found) = remember_failure(icon(url, size), &mut failed) {
+        let got = icon(url, size);
+        if dbg { eprintln!("[icon-debug] {url}: {:?}", got.as_ref().map(|o| o.as_ref().map(|(_, b)| b.len()))); }
+        if let Some(found) = remember_failure(got, &mut failed) {
             return Ok(Some(found));
         }
     }
