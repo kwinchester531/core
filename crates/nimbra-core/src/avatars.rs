@@ -233,7 +233,8 @@ pub fn picture_with(
         let _busy = Busy::claim(&key.picture);
         let stale = match look(store, &key) {
             Look::Fresh(Some(found)) => return Ok(Some(picture_of(found, source))),
-            Look::Fresh(None) => continue,
+            // Local testing only: ask again past a miss kept from before.
+            Look::Fresh(None) => None,
             Look::Stale(stale) => stale,
         };
         match download(store, source, &subject, asked.size) {
@@ -276,8 +277,7 @@ pub fn cached_with(
         }
         match look(store, &Key::new(source, &subject, asked.size)) {
             Look::Fresh(Some(found)) => return Some(picture_of(found, source)),
-            Look::Fresh(None) => continue,
-            Look::Stale(_) => return None,
+            Look::Fresh(None) | Look::Stale(_) => return None,
         }
     }
     None
