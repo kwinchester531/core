@@ -189,7 +189,7 @@ impl Mailboxes {
                 name: self.path(&m.id),
             })
             .collect();
-        labels.sort_by_key(|l| l.name.to_lowercase());
+        crate::listing::sort_labels(&mut labels);
         labels
     }
 
