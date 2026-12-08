@@ -70,6 +70,10 @@ const SPARE_IDLE: Duration = Duration::from_secs(10 * 60);
 const LOG_KEEP: usize = 5000;
 /// Folders other than the inbox, Sent and Drafts are looked at this often by the feed.
 const SLOW_SYNC: Duration = Duration::from_secs(300);
+/// After sending, Sent is looked at this often, this many times, for the copy a server
+/// files itself (some take a few seconds) before Nimbra files one.
+const SENT_LOOK_EVERY: Duration = Duration::from_secs(1);
+const SENT_LOOKS: usize = 5;
 /// How long a look for changes goes on indexing folders not indexed yet (always one at
 /// least): the rest wait for the next look, so the connection is not held for long.
 const FILL_FOR: Duration = Duration::from_secs(5);
@@ -2454,9 +2458,12 @@ impl Client {
         if self.servers.is_gmail() {
             return Ok(());
         }
-        // Sent: some servers file it themselves a moment later.
-        std::thread::sleep(Duration::from_millis(1500));
-        if !self.in_sent(message_id).unwrap_or(true) {
+        // Sent: some servers file it themselves, a few seconds later.
+        let filed = (0..SENT_LOOKS).any(|_| {
+            std::thread::sleep(SENT_LOOK_EVERY);
+            self.in_sent(message_id).unwrap_or(true)
+        });
+        if !filed {
             let _ = self.append(Role::Sent, raw, message_id, &[::imap::types::Flag::Seen]);
         }
         Ok(())
@@ -6947,6 +6954,42 @@ mod live {
         // Counts, and the index kept over a new connection.
         let counts = c.counts(&["INBOX".to_string(), "DRAFT".to_string()]);
         assert!(counts.contains_key("INBOX"));
+    }
+
+    /// A server that files what it sends in Sent itself, three seconds later: Nimbra
+    /// files no second copy.
+    #[test]
+    #[ignore]
+    fn live_a_copy_the_server_files_late_is_not_filed_twice() {
+        let user = format!("late{}@example.org", std::process::id());
+        let c = client(&user);
+        let draft = Outgoing {
+            to: "bo@example.com".into(),
+            subject: "Filed late".into(),
+            body: "Hi".into(),
+            ..Default::default()
+        };
+        let saved = c.save_draft(None, &draft).unwrap();
+        let raw = mail(&saved.message_id, "Filed late", "", "Hi");
+        let server = std::thread::spawn({
+            let user = user.clone();
+            move || {
+                std::thread::sleep(Duration::from_secs(3));
+                put(&client(&user), "Sent", &raw, true);
+            }
+        });
+        c.send_saved_draft(&saved.id).unwrap();
+        server.join().unwrap();
+        let copies = c
+            .with(false, |x| {
+                Client::select(x, "Sent")?;
+                let id = quote(&saved.message_id)?;
+                Ok(x.session
+                    .uid_search(format!("HEADER Message-ID {id}"))?
+                    .len())
+            })
+            .unwrap();
+        assert_eq!(copies, 1, "two copies in Sent");
     }
 
     /// Runs a command on `client`'s own connection, with INBOX selected: what another
