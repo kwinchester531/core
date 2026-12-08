@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.45] - 2026-12-08
+
 ### Changed
 - **IMAP shows a first page after one FETCH, however large the folder.** A folder looked at for the first time indexes its newest 100 messages (`FIRST`), not 300, so the inbox of a large account shows after one FETCH. The inbox is filled to 300 in the background, 100 each look for changes (`sync_watched`), and the list pages back 100 at a time (`MORE`). Gmail's All Mail is indexed after the other folders the first page did not wait for: only Done, Starred and search need it, and they index it when opened.
 - **IMAP finds a dropped connection in seconds.** A connection unused for a minute is asked a NOOP, given 5 seconds, before it is used: a router or a sleep can drop one without a word, and a read on it waited 60 seconds to find out. One that does not answer is opened again.
