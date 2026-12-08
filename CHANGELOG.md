@@ -6,6 +6,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ### Added
 - **Label colours.** `Label::color` is a label's colour as its server keeps it (`#rrggbb`): Gmail's labels are read with theirs. `Provider::keeps_label_colors` says whether a server keeps them, and `set_label_color` gives a Gmail label a colour, with the text colour Gmail pairs with it, or takes it off. Elsewhere the app keeps the colour on the device: `Settings::label_colors`, through `label_color`, `set_label_color`, `move_label_color` (a renamed IMAP folder is a new id) and `forget_label_colors`. `label_colors::PALETTE` is the colours the apps offer, all ones Gmail takes. `Label::new` makes one without a colour. The Swift API is unchanged.
+- **IMAP asks the server for a preview the start of the text could not make.** When the first 2048 bytes of a message make a preview under 40 characters (an HTML page that starts with styles, a text version of only links) and the server offers PREVIEW (RFC 8970), its preview is asked for once, in the background, and kept when it is longer. The vendored imap-proto reads the `PREVIEW` fetch attribute; the desktop's `imap-proto` patch moves to the release with it. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.46] - 2026-12-08
 

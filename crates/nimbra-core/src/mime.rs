@@ -295,6 +295,12 @@ fn cut_text(part: &MessagePart) -> Option<String> {
     Some(text.trim_end_matches('\u{fffd}').to_string())
 }
 
+/// A list row's preview of plain text from elsewhere (an IMAP server's PREVIEW), cleaned as
+/// a plain part is (`plain_preview`): `alternative` when the message has an HTML version.
+pub fn plain_snippet(text: &str, alternative: bool) -> String {
+    preview(&plain_preview(text, alternative))
+}
+
 /// Text that is a whole HTML page, as some senders put in their plain part too.
 fn is_html_document(text: &str) -> bool {
     let start = text.trim_start().get(..9).unwrap_or_default();

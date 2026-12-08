@@ -15,6 +15,7 @@ pub mod rfc5161;
 pub mod rfc5256;
 pub mod rfc5464;
 pub mod rfc7162;
+pub mod rfc8970;
 
 #[cfg(test)]
 mod tests;
