@@ -122,8 +122,10 @@ const RECOUNT: usize = 500;
 const ROW_TEXT_BYTES: usize = 2048;
 /// A preview shorter than this, made from text cut at `ROW_TEXT_BYTES`, says little of the
 /// message: a text version that is only links cleans down to almost nothing, and an HTML
-/// one can be all styles that far. The server is asked for its own (`preview_due`).
+/// one can be all styles that far. It is made again in the background (`preview_due`).
 const SHORT_PREVIEW: usize = 40;
+/// How much of an HTML version a short preview is made again from (`fill_previews`).
+const HTML_PREVIEW_BYTES: usize = 32 * 1024;
 /// What address suggestions need of a message: who it was from and to, and when.
 const PEOPLE_FETCH: &str = "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC DATE)])";
 /// Messages a page of `people_page` fetches.
@@ -228,6 +230,18 @@ struct PreviewDue {
     /// The message has an HTML version beside its text: link addresses in the server's
     /// preview are the text version's, not words of the message (`mime::plain_snippet`).
     alternative: bool,
+    /// Its HTML version, where it has one (`html_part`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    html: Option<HtmlPart>,
+}
+
+/// Where a message's HTML version is, and what it needs to be read.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HtmlPart {
+    /// Its section (`BODY[1.2]`).
+    section: String,
+    /// Its Content-Type and Content-Transfer-Encoding header lines.
+    head: String,
 }
 
 impl Entry {
@@ -513,21 +527,80 @@ fn is_attached(
     has_name && !(inline && part.id.is_some())
 }
 
-/// Whether to ask the server for a row's preview (`PreviewDue`): it can make one
-/// (`Abilities::preview`), and the preview made from the start of the text is short
-/// (`SHORT_PREVIEW`) though the text went on past it.
+/// Whether to make a row's preview again (`PreviewDue`): the one made from the start of
+/// the text is short (`SHORT_PREVIEW`) though the text went on past it, and the server can
+/// make one (`Abilities::preview`) or the message has an HTML version. A row fetched
+/// without its BODYSTRUCTURE is not known to have one.
 fn preview_due(
     server_can: bool,
     snippet: &str,
     text: Option<&[u8]>,
     structure: Option<&imap_proto::BodyStructure>,
 ) -> Option<PreviewDue> {
-    (server_can
-        && snippet.chars().count() < SHORT_PREVIEW
-        && text.is_some_and(|text| text.len() >= ROW_TEXT_BYTES))
-    .then(|| PreviewDue {
+    if snippet.chars().count() >= SHORT_PREVIEW
+        || text.is_none_or(|text| text.len() < ROW_TEXT_BYTES)
+    {
+        return None;
+    }
+    let html = structure.and_then(|s| html_part(s, ""));
+    (server_can || html.is_some()).then(|| PreviewDue {
         alternative: structure.is_some_and(has_alternative),
+        html,
     })
+}
+
+/// The first HTML version of the text in a message's BODYSTRUCTURE, `at` the section of
+/// `structure`: not a file, nor inside an attached message.
+fn html_part(structure: &imap_proto::BodyStructure, at: &str) -> Option<HtmlPart> {
+    use imap_proto::{BodyStructure as Part, ContentEncoding};
+    match structure {
+        Part::Multipart { bodies, .. } => bodies.iter().zip(1..).find_map(|(body, n)| {
+            let section = if at.is_empty() {
+                format!("{n}")
+            } else {
+                format!("{at}.{n}")
+            };
+            html_part(body, &section)
+        }),
+        Part::Text { common, other, .. }
+            if common.ty.subtype.eq_ignore_ascii_case("html") && !is_attached(common, other) =>
+        {
+            // Only a name's characters, to go in a header line; none says US-ASCII, which
+            // UTF-8 reads too.
+            let charset: String = common
+                .ty
+                .params
+                .iter()
+                .flatten()
+                .find(|(name, _)| name.eq_ignore_ascii_case("charset"))
+                .map_or("utf-8", |(_, value)| value)
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || "-_.:".contains(*c))
+                .collect();
+            let encoding = match &other.transfer_encoding {
+                ContentEncoding::Base64 => "base64",
+                ContentEncoding::QuotedPrintable => "quoted-printable",
+                _ => "8bit",
+            };
+            Some(HtmlPart {
+                // A message of one part: its body is part 1.
+                section: if at.is_empty() { "1".into() } else { at.into() },
+                head: format!(
+                    "Content-Type: text/html; charset=\"{charset}\"\r\n\
+                     Content-Transfer-Encoding: {encoding}\r\n"
+                ),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `BODY[1.2]`'s section, as the reply names it.
+fn section_path(section: &str) -> imap_proto::SectionPath {
+    imap_proto::SectionPath::Part(
+        section.split('.').filter_map(|n| n.parse().ok()).collect(),
+        None,
+    )
 }
 
 /// The previews in a reply to `UID FETCH … (UID PREVIEW)`, by UID.
@@ -1387,9 +1460,10 @@ impl Client {
         Ok(())
     }
 
-    /// Asks the server for the previews of the rows whose own were short (`preview_due`),
-    /// on the background connection, and puts the threads they made longer in the feed.
-    /// Each row is asked once: what fails or comes back no better is left as it was.
+    /// Makes the previews of the rows whose own were short (`preview_due`) again, on the
+    /// background connection: the server's own (PREVIEW), and where that is short too, from
+    /// the start of the HTML version (`HTML_PREVIEW_BYTES`). The threads they made longer go
+    /// in the feed. Each row is tried once: what fails or comes out no better is left.
     fn fill_previews(&self) {
         let folders: Vec<String> = {
             let state = self.state.lock().unwrap();
@@ -1424,15 +1498,29 @@ impl Client {
                         return Ok(Vec::new());
                     }
                     let mut found = Vec::new();
-                    for batch in uids.chunks(100) {
-                        let set = batch.iter().map(u32::to_string).collect::<Vec<_>>();
-                        let command = format!("UID FETCH {} (UID PREVIEW)", set.join(","));
-                        let (reply, done) = connection.session.run(command)?;
-                        for (uid, text) in previews(reply.get(..done).unwrap_or_default()) {
-                            let alternative = due.get(&uid).is_some_and(|d| d.alternative);
-                            found.push((uid, crate::mime::plain_snippet(&text, alternative)));
+                    if connection.abilities.preview {
+                        for batch in uids.chunks(100) {
+                            let set = batch.iter().map(u32::to_string).collect::<Vec<_>>();
+                            let command = format!("UID FETCH {} (UID PREVIEW)", set.join(","));
+                            let (reply, done) = connection.session.run(command)?;
+                            for (uid, text) in previews(reply.get(..done).unwrap_or_default()) {
+                                let alternative = due.get(&uid).is_some_and(|d| d.alternative);
+                                found.push((uid, crate::mime::plain_snippet(&text, alternative)));
+                            }
                         }
                     }
+                    // Still short: from the start of the HTML versions.
+                    let made: HashSet<u32> = found
+                        .iter()
+                        .filter(|(_, preview)| preview.chars().count() >= SHORT_PREVIEW)
+                        .map(|(uid, _)| *uid)
+                        .collect();
+                    let html: Vec<(u32, &HtmlPart)> = uids
+                        .iter()
+                        .filter(|uid| !made.contains(uid))
+                        .filter_map(|uid| Some((*uid, due.get(uid)?.html.as_ref()?)))
+                        .collect();
+                    found.extend(self.html_previews(connection, &folder, &html)?);
                     Ok(found)
                 })
             });
@@ -1459,6 +1547,46 @@ impl Client {
                 state.note(&thread, false);
             }
         }
+    }
+
+    /// Previews made from the start of these messages' HTML versions (`HTML_PREVIEW_BYTES`),
+    /// by UID.
+    fn html_previews(
+        &self,
+        connection: &mut Connection,
+        folder: &str,
+        parts: &[(u32, &HtmlPart)],
+    ) -> Result<Vec<(u32, String)>> {
+        let mut by_section: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+        for (uid, part) in parts {
+            by_section.entry(&part.section).or_default().push(*uid);
+        }
+        let heads: HashMap<u32, &str> = parts.iter().map(|(uid, p)| (*uid, &*p.head)).collect();
+        let mut found = Vec::new();
+        for (section, uids) in by_section {
+            let query = format!("(UID BODY.PEEK[{section}]<0.{HTML_PREVIEW_BYTES}>)");
+            let path = section_path(section);
+            self.fetch_readable(
+                connection,
+                folder,
+                &uids,
+                &query,
+                None,
+                &mut |_, fetched| {
+                    for fetch in fetched.iter() {
+                        let (Some(uid), Some(body)) = (fetch.uid, fetch.section(&path)) else {
+                            continue;
+                        };
+                        let Some(head) = heads.get(&uid) else {
+                            continue;
+                        };
+                        let part = [head.as_bytes(), b"\r\n", body].concat();
+                        found.push((uid, crate::mime::snippet(&part)));
+                    }
+                },
+            )?;
+        }
+        Ok(found)
     }
 
     /// Indexes up to `MORE` older messages of a folder. False when it has no more.
@@ -6636,21 +6764,56 @@ mod tests {
         assert_eq!(summary("t", &copies, false).has_attachments, Some(false));
     }
 
-    /// The parts' outline of one FETCH answer, as the server sends it.
+    /// Whether the parts' outline of one FETCH answer, as the server sends it, has files.
     fn attached(bodystructure: &str) -> bool {
+        has_attachment(&outline(bodystructure))
+    }
+
+    /// The parts' outline of one FETCH answer, as the server sends it.
+    fn outline(bodystructure: &str) -> imap_proto::BodyStructure<'static> {
         let line = format!("* 1 FETCH (UID 7 BODYSTRUCTURE {bodystructure})\r\n");
         let (_, response) = imap_proto::parser::parse_response(line.as_bytes()).unwrap();
         let imap_proto::Response::Fetch(_, attributes) = response else {
             panic!("not a FETCH: {response:?}");
         };
-        let structure = attributes
-            .iter()
+        attributes
+            .into_iter()
             .find_map(|a| match a {
-                imap_proto::AttributeValue::BodyStructure(s) => Some(s),
+                imap_proto::AttributeValue::BodyStructure(s) => Some(s.into_owned()),
                 _ => None,
             })
-            .expect("a BODYSTRUCTURE");
-        has_attachment(structure)
+            .expect("a BODYSTRUCTURE")
+    }
+
+    #[test]
+    fn a_short_preview_is_made_again_from_the_html_version_where_it_is() {
+        let plain =
+            r#"("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 3000 60 NIL NIL NIL NIL)"#;
+        let html = r#"("text" "html" ("charset" "UTF-8") NIL NIL "QUOTED-PRINTABLE" 9000 120 NIL NIL NIL NIL)"#;
+        let file = r#"("text" "html" ("name" "page.html") NIL NIL "base64" 900 12 NIL ("attachment" ("filename" "page.html")) NIL NIL)"#;
+        let at = |bodystructure: &str| html_part(&outline(bodystructure), "");
+        let one = at(html).unwrap();
+        assert_eq!(one.section, "1");
+        assert_eq!(
+            one.head,
+            "Content-Type: text/html; charset=\"UTF-8\"\r\n\
+             Content-Transfer-Encoding: quoted-printable\r\n"
+        );
+        let alternative = format!(r#"({plain}{html} "alternative")"#);
+        assert_eq!(at(&alternative).unwrap().section, "2");
+        let mixed = format!(r#"({file}({plain}{html} "alternative") "mixed")"#);
+        assert_eq!(at(&mixed).unwrap().section, "2.2");
+        assert!(at(plain).is_none());
+        assert!(at(file).is_none());
+
+        // Due with an HTML version, or where the server makes previews; not without
+        // the outline, where only the server can.
+        let full = vec![b'x'; ROW_TEXT_BYTES];
+        let due = preview_due(false, "", Some(&full), Some(&outline(&alternative))).unwrap();
+        assert!(due.alternative && due.html.is_some());
+        assert!(preview_due(false, "", Some(&full), Some(&outline(plain))).is_none());
+        assert!(preview_due(false, "", Some(&full), None).is_none());
+        assert!(preview_due(true, "", Some(&full), None).is_some_and(|d| d.html.is_none()));
     }
 
     #[test]
@@ -7023,7 +7186,7 @@ mod live {
 
     #[test]
     #[ignore]
-    fn live_a_preview_the_start_of_the_text_could_not_make_is_asked_of_the_server() {
+    fn live_a_preview_the_start_of_the_text_could_not_make_is_made_again() {
         let user = format!("f{}x{}@example.org", std::process::id(), line!());
         let c = client(&user);
         c.profile().unwrap();
@@ -7037,6 +7200,18 @@ mod live {
              <body><p>Last call for the winter sale.</p></body></html>\r\n"
         );
         put(&c, "INBOX", &html, true);
+        // A text version that is only links; its HTML version has the words.
+        let links = "https://click.example.com/u/?qs=4f9a8b7c6d5e4f3a2b1c0d9e8f7a6b\r\n".repeat(40);
+        let flight = format!(
+            "From: Air <air@example.com>\r\nTo: me@example.org\r\nSubject: Flight\r\n\
+             Date: Mon, 23 Nov 2026 10:00:00 +0000\r\nMessage-ID: <flight@x>\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{links}\
+             --b\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Content-Transfer-Encoding: quoted-printable\r\n\r\n\
+             <p style=3D\"color:red\">Your flight to Lisbon is confirmed.</p>\r\n--b--\r\n"
+        );
+        put(&c, "INBOX", &flight, true);
         put(&c, "INBOX", &mail("<lunch@x>", "Lunch", "", "Lunch?"), true);
         let snippet = |subject: &str| {
             let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
@@ -7046,12 +7221,14 @@ mod live {
                 .snippet
         };
         assert_eq!(snippet("Sale"), "");
+        assert_eq!(snippet("Flight"), "");
         assert_eq!(snippet("Lunch"), "Lunch?");
 
         let start = c.state.lock().unwrap().seq.to_string();
         let changes = c.history(&start).unwrap();
-        assert_eq!(changes.threads.len(), 1);
+        assert_eq!(changes.threads.len(), 2);
         assert_eq!(snippet("Sale"), "Last call for the winter sale.");
+        assert_eq!(snippet("Flight"), "Your flight to Lisbon is confirmed.");
         // Asked once.
         let state = c.state.lock().unwrap();
         let mut entries = state.folders["INBOX"].messages.values();
