@@ -25,7 +25,7 @@ use crate::{
     types::*,
 };
 
-use super::gmail;
+use super::{gmail, rfc8970};
 
 pub mod body;
 pub mod body_structure;
@@ -578,6 +578,7 @@ fn msg_att(i: &[u8]) -> IResult<&[u8], AttributeValue<'_>> {
         msg_att_rfc822_size,
         msg_att_rfc822_text,
         msg_att_uid,
+        rfc8970::msg_att_preview,
         gmail::msg_att_gmail_labels,
         gmail::msg_att_gmail_msgid,
         gmail::msg_att_gmail_thrid,
