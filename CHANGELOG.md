@@ -13,6 +13,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Fixed
 - **IMAP folders open after a message was read on another connection.** Marking a message read on one connection makes some servers (with CONDSTORE, such as iCloud) report the new flags on the others, ahead of their next reply. When that came before a SELECT's reply, the imap crate could not read it and the folder failed with `Unexpected Response: Fetch(…)`. The folder is now selected again, and that reply reads. When the report came before a message's body, the body was missed and the message was said to be gone; the reply with the body is now the one read.
 - **Errors from IMAP and JMAP servers no longer say Gmail.** What is not on the server any more was told as `Gmail error 404: That message is not here any more.` for every kind of account. It now reads `That message is not here any more.` alone; Gmail's own errors still say Gmail.
+- **Website icons drawn with a palette or 24-bit colours.** A favicon kept as an ICO of bitmaps was read only when its colours were 32-bit, so a site whose only icon is an older 8-bit one (as morningbrew.com's) gave its senders initials. Bitmaps of 1, 4, 8 and 24 bits are now drawn too, their mask making the see-through pixels. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.43] - 2026-12-07
 
