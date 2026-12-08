@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.46] - 2026-12-08
+
 ### Added
 - **The theme's colour set.** `Settings.theme_colors` (`ThemeColors`: Nimbra, Mono, One, Nord, JetBrains, Meridian; `ALL` and `name()` for the apps' pickers) keeps the colours chosen for the light and dark themes beside `theme`, so the Mac and iOS apps share it. It defaults to Nimbra, and a name from a newer version reads as Nimbra. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
