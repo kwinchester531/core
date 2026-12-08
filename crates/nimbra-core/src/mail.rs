@@ -1350,6 +1350,10 @@ impl Change {
 pub struct Label {
     pub id: String,
     pub name: String,
+    /// The colour the label has on the server, as `#rrggbb`: Gmail's background colour
+    /// for it. `None` where it has none (IMAP, JMAP and Microsoft folders have none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

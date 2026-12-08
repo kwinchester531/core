@@ -1948,6 +1948,7 @@ impl Client {
         Ok(Label {
             id: created.id,
             name: created.name,
+            color: None,
         })
     }
 
@@ -2037,6 +2038,13 @@ impl Client {
             name: String,
             #[serde(default, rename = "type")]
             kind: String,
+            #[serde(default)]
+            color: Option<RawColor>,
+        }
+        #[derive(Deserialize)]
+        struct RawColor {
+            #[serde(default, rename = "backgroundColor")]
+            background: String,
         }
         let listing: Listing = self.send(http().get(&format!("{API}/labels")), None)?;
         let mut labels: Vec<Label> = listing
@@ -2046,6 +2054,7 @@ impl Client {
             .map(|l| Label {
                 id: l.id,
                 name: l.name,
+                color: l.color.and_then(|c| hex_color(&c.background)),
             })
             .collect();
         crate::listing::sort_labels(&mut labels);
@@ -2413,6 +2422,13 @@ fn counted(label_ids: &[String]) -> Vec<&String> {
             labels <= LABELS_COUNTED
         })
         .collect()
+}
+
+/// A colour as Gmail gives it, `#rrggbb`, in lowercase; anything else is none.
+fn hex_color(color: &str) -> Option<String> {
+    let digits = color.strip_prefix('#')?;
+    (digits.len() == 6 && digits.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| color.to_ascii_lowercase())
 }
 
 /// Label ids go into request queries, so only accept the characters Gmail uses.
@@ -4238,6 +4254,10 @@ mod tests {
         assert!(!is_id("abc?x=1"));
         assert!(is_label_id("Label_12") && is_label_id("CATEGORY_UPDATES"));
         assert!(!is_label_id("a b") && !is_label_id("x&q=1") && !is_label_id(""));
+        assert_eq!(hex_color("#FB4C2F").as_deref(), Some("#fb4c2f"));
+        assert_eq!(hex_color("fb4c2f"), None);
+        assert_eq!(hex_color("#fb4c2"), None);
+        assert_eq!(hex_color(""), None);
         assert!(is_draft_id("r-8765432109876543210") && is_draft_id("r:8765432109876543210"));
         assert!(
             !is_draft_id("r/../x")

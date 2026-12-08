@@ -4,6 +4,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+- **Label and folder colours.** `Label.color` carries a Gmail label's own colour (its background colour, `#rrggbb`; `None` on other accounts). `Settings.label_colors` keeps a colour picked in the app for any account's label or folder, by account and whole name, from `LABEL_COLORS`; `label_color`, `set_label_color`, and `rename_label_colors` (a rename or move keeps the colours of the label and those inside it) read and change it, so the Mac and iOS apps share it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.46] - 2026-12-08
 
 ### Added

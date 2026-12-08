@@ -851,12 +851,14 @@ pub fn find_kept(store: &crate::store::Store, thread_id: &str) -> Option<Row> {
         .find(|row| row.id.as_deref() == Some(thread_id))
 }
 
-/// The same labels under the same names, in any order: a label made or renamed elsewhere
-/// is a change.
+/// The same labels under the same names and colours, in any order: a label made, renamed
+/// or recoloured elsewhere is a change.
 pub fn same_labels(a: &[Label], b: &[Label]) -> bool {
     a.len() == b.len()
-        && a.iter()
-            .all(|x| b.iter().any(|y| y.id == x.id && y.name == x.name))
+        && a.iter().all(|x| {
+            b.iter()
+                .any(|y| y.id == x.id && y.name == x.name && y.color == x.color)
+        })
 }
 
 /// Labels as they are listed: by name, in any case.
@@ -1204,6 +1206,7 @@ mod tests {
     #[test]
     fn the_labels_inside_move_with_their_parent_parents_first() {
         let label = |id: &str, name: &str| crate::mail::Label {
+            color: None,
             id: id.into(),
             name: name.into(),
         };
@@ -1567,6 +1570,7 @@ mod tests {
     #[test]
     fn labels_by_the_same_name_are_one() {
         let label = |id: &str, name: &str| Label {
+            color: None,
             id: id.into(),
             name: name.into(),
         };
@@ -1839,6 +1843,7 @@ mod tests {
         Label {
             id: id.into(),
             name: name.into(),
+            color: None,
         }
     }
 

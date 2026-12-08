@@ -200,6 +200,8 @@ pub enum Mailbox {
 pub struct Label {
     pub id: String,
     pub name: String,
+    /// Gmail's colour for it, `#rrggbb`; `None` elsewhere.
+    pub color: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -1182,6 +1184,7 @@ impl From<mail::Label> for Label {
         Label {
             id: label.id,
             name: label.name,
+            color: label.color,
         }
     }
 }

@@ -46,6 +46,9 @@ pub struct Settings {
     /// The sidebar's order, by section ("split", "mailbox", "labels:<account>"): mailbox
     /// names or label ids, as dragged (`keyboard::Sidebar::section`).
     pub sidebar_order: std::collections::HashMap<String, Vec<String>>,
+    /// Colours picked for labels and folders, by account id, then the label's whole name
+    /// ("Parent/Child"): one of `LABEL_COLORS`. Read it through `label_color`.
+    pub label_colors: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     /// Mailboxes hidden from the sidebar, by name (`keyboard::view_name`).
     pub sidebar_hidden: Vec<String>,
     /// The sidebar was left in auto-hide (⌘B).
@@ -495,6 +498,7 @@ impl Default for Settings {
             default_account: None,
             collapsed: Vec::new(),
             sidebar_order: Default::default(),
+            label_colors: Default::default(),
             sidebar_hidden: Vec::new(),
             sidebar_auto_hide: false,
             sidebar_width: 236.,
@@ -583,6 +587,61 @@ impl Settings {
 pub const SIGNATURE_LIMIT: usize = 2000;
 /// An account can have this many signatures.
 pub const SIGNATURES_PER_ACCOUNT: usize = 20;
+
+/// The colours a label or folder can be given, in the order they are offered. Each app
+/// draws them its own way, lighter in the dark theme.
+pub const LABEL_COLORS: [&str; 12] = [
+    "red", "orange", "amber", "yellow", "green", "teal", "sky", "blue", "violet", "pink", "brown",
+    "grey",
+];
+
+impl Settings {
+    /// The colour picked for `account`'s label `name`, if one was (and is still offered).
+    pub fn label_color(&self, account: &str, name: &str) -> Option<&'static str> {
+        let picked = self.label_colors.get(account)?.get(name)?;
+        LABEL_COLORS.into_iter().find(|c| c == picked)
+    }
+
+    /// Gives `account`'s label `name` a colour, or with `None` takes it back.
+    pub fn set_label_color(&mut self, account: &str, name: &str, color: Option<&str>) {
+        match color {
+            Some(color) => {
+                self.label_colors
+                    .entry(account.to_string())
+                    .or_default()
+                    .insert(name.to_string(), color.to_string());
+            }
+            None => {
+                if let Some(colors) = self.label_colors.get_mut(account) {
+                    colors.remove(name);
+                    if colors.is_empty() {
+                        self.label_colors.remove(account);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A label renamed (or moved) from `old` to `new` keeps its colour, and so do the
+    /// labels inside it.
+    pub fn rename_label_colors(&mut self, account: &str, old: &str, new: &str) {
+        let Some(colors) = self.label_colors.get_mut(account) else {
+            return;
+        };
+        let moved: Vec<String> = colors
+            .keys()
+            .filter(|name| {
+                *name == old || name.strip_prefix(old).is_some_and(|r| r.starts_with('/'))
+            })
+            .cloned()
+            .collect();
+        for name in moved {
+            if let Some(color) = colors.remove(&name) {
+                colors.insert(format!("{new}{}", &name[old.len()..]), color);
+            }
+        }
+    }
+}
 
 impl Settings {
     /// An account's signatures, in order: its own and the shared ones.
@@ -1274,6 +1333,32 @@ mod tests {
         // Saved and read back.
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&before).unwrap()).unwrap();
         assert_eq!(back, before);
+    }
+
+    #[test]
+    fn label_colors_are_kept_by_name_and_follow_a_rename() {
+        let mut settings = Settings::default();
+        settings.set_label_color("a", "Work", Some("teal"));
+        settings.set_label_color("a", "Work/Taxes", Some("red"));
+        settings.set_label_color("a", "Workshop", Some("pink"));
+        settings.set_label_color("b", "Work", Some("blue"));
+        assert_eq!(settings.label_color("a", "Work"), Some("teal"));
+        assert_eq!(settings.label_color("b", "Work"), Some("blue"));
+        assert_eq!(settings.label_color("a", "Home"), None);
+        // A colour from a newer version, or edited by hand: none.
+        settings.set_label_color("a", "Home", Some("chartreuse"));
+        assert_eq!(settings.label_color("a", "Home"), None);
+        settings.rename_label_colors("a", "Work", "Jobs/Work");
+        assert_eq!(settings.label_color("a", "Jobs/Work"), Some("teal"));
+        assert_eq!(settings.label_color("a", "Jobs/Work/Taxes"), Some("red"));
+        assert_eq!(settings.label_color("a", "Workshop"), Some("pink"));
+        assert_eq!(settings.label_color("a", "Work"), None);
+        assert_eq!(settings.label_color("b", "Work"), Some("blue"));
+        settings.set_label_color("b", "Work", None);
+        assert!(!settings.label_colors.contains_key("b"));
+        let back: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(back.label_color("a", "Jobs/Work"), Some("teal"));
     }
 
     #[test]
