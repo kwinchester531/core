@@ -5,6 +5,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ## [Unreleased]
 
 ### Fixed
+- **A sent message shows in Sent at once while IDLE listens.** While the IDLE connection listened, Sent was opened only every 5 minutes (`SLOW_SYNC`) and `deliver` did not index the copy it filed there, so a message just sent was missing from Sent, even after a reload, for up to 5 minutes. `deliver` now indexes Sent once the message is filed, as `save_draft` does for Drafts. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **No second copy in Sent on servers that file it late.** `deliver` looked once for the server's own copy in Sent, 1.5 s after sending, and filed its own when none was there yet, so a server that filed later ended up with two. It now looks every second, up to 5 times, and files a copy only if the server's never came. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.44] - 2026-12-08

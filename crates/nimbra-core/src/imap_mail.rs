@@ -2466,6 +2466,14 @@ impl Client {
         if !filed {
             let _ = self.append(Role::Sent, raw, message_id, &[::imap::types::Flag::Seen]);
         }
+        // Indexed now: while IDLE listens, the feed looks at Sent only every `SLOW_SYNC`.
+        let _ = self.with(true, |connection| {
+            if let Some(sent) = self.folder(connection, Role::Sent)? {
+                self.sync_folder(connection, &sent)?;
+            }
+            Ok(())
+        });
+        self.save();
         Ok(())
     }
 
@@ -6954,6 +6962,32 @@ mod live {
         // Counts, and the index kept over a new connection.
         let counts = c.counts(&["INBOX".to_string(), "DRAFT".to_string()]);
         assert!(counts.contains_key("INBOX"));
+    }
+
+    /// A message just sent comes with the next look for changes, also while IDLE listens
+    /// (when Sent is otherwise looked at only every `SLOW_SYNC`).
+    #[test]
+    #[ignore]
+    fn live_a_sent_message_comes_with_the_next_look_while_idle_listens() {
+        let user = format!("sent{}@example.org", std::process::id());
+        let c = client(&user);
+        c.threads_page(View::Sent, None, 30, None).unwrap();
+        c.sync_watched(true).unwrap();
+        c.watch.listening(true);
+        let (_, start) = c.profile().unwrap();
+        let sent = Outgoing {
+            to: "bo@example.com".into(),
+            subject: "Just sent".into(),
+            body: "Hi".into(),
+            ..Default::default()
+        };
+        c.send_message(&sent).unwrap();
+        let changes = c.history(&start).unwrap();
+        let rows = c.summaries(&changes.threads, true).unwrap();
+        assert!(
+            rows.iter().flatten().any(|r| r.subject == "Just sent"),
+            "not in the changes"
+        );
     }
 
     /// A server that files what it sends in Sent itself, three seconds later: Nimbra
