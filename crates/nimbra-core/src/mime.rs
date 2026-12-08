@@ -307,6 +307,7 @@ fn is_html_document(text: &str) -> bool {
 /// A plain part's text as it reads, for a preview. Some senders' plain text isn't plain:
 /// a second header block written into the body, HTML tags and entities left in. And a
 /// text version spells out each link's address, where its HTML version shows only words.
+/// Lines drawn with characters (`-----`, `=====`, `* *`) are no words either.
 fn plain_preview(text: &str, text_version: bool) -> String {
     let text = without_tags(without_stray_headers(text));
     let text = if text_version {
@@ -314,10 +315,21 @@ fn plain_preview(text: &str, text_version: bool) -> String {
     } else {
         text
     };
-    scraper::Html::parse_fragment(&text.replace('<', "&lt;"))
+    let text: String = scraper::Html::parse_fragment(&text.replace('<', "&lt;"))
         .root_element()
         .text()
-        .collect()
+        .collect();
+    text.split_whitespace()
+        .filter(|word| !is_rule(word))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A word that is part of a line drawn with characters: three or more of `-=_*~#`, or
+/// stars alone.
+fn is_rule(word: &str) -> bool {
+    let drawn = word.chars().all(|c| "-=_*~#".contains(c));
+    drawn && (word.chars().count() >= 3 || word.chars().all(|c| c == '*'))
 }
 
 /// `text` without web addresses, and without the brackets around one: `(https://…)`,
@@ -1168,6 +1180,14 @@ mod tests {
         assert_eq!(
             snippet(&crlf("Subject: x\n\nYou&rsquo;re in &amp; set")),
             "You’re in & set"
+        );
+        // Lines drawn with characters; a dash or a number sign in a sentence stays.
+        assert_eq!(
+            snippet(&crlf(
+                "Subject: x\n\nOrder #1991\n\n-------\nOut for delivery\n-------\n\
+                 SHOP * * Paris - Rome ====== ___ ~~~ **"
+            )),
+            "Order #1991 Out for delivery SHOP Paris - Rome"
         );
         // A text version: links' addresses left out, with their brackets.
         let text_version = |text: &str| {
