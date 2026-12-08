@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.44] - 2026-12-08
+
 ### Changed
 - **IMAP sends fewer commands, so it is faster on slow links.** Each IMAP command waits a full round trip, which on a slow or distant link is a second or more. Three of them are no longer sent when they are not needed:
   - Opening a thread no longer selects a folder the connection has open already (a thread's messages are mostly in one).
