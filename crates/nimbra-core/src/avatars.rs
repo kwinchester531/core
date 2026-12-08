@@ -720,7 +720,7 @@ fn website(organisation: &str, size: u32) -> Result<Option<(ImageKind, Vec<u8>)>
 }
 
 /// The icon of the site at `host`: its Apple touch icon, else the best icon its home page
-/// links to, else its favicon.
+/// links to, else its favicon, else a link that says it is small (`icon_links`).
 fn site_icon(host: &str, size: u32) -> Result<Option<(ImageKind, Vec<u8>)>> {
     let mut failed = None;
     let touch = format!("https://{host}/apple-touch-icon.png");
@@ -732,12 +732,13 @@ fn site_icon(host: &str, size: u32) -> Result<Option<(ImageKind, Vec<u8>)>> {
         get(&home, "text/html", MAX_PAGE, Oversize::Truncate).map(Some),
         &mut failed,
     );
-    let links = match page {
+    let (links, small) = match page {
         Some(Fetched::Body { bytes, url }) => icon_links(&String::from_utf8_lossy(&bytes), &url),
-        _ => Vec::new(),
+        _ => Default::default(),
     };
     let favicon = format!("https://{host}/favicon.ico");
-    for url in links.iter().map(url::Url::as_str).chain([favicon.as_str()]) {
+    let urls = links.iter().map(url::Url::as_str).chain([favicon.as_str()]);
+    for url in urls.chain(small.iter().map(url::Url::as_str)) {
         if let Some(found) = remember_failure(icon(url, size), &mut failed) {
             return Ok(Some(found));
         }
@@ -896,13 +897,14 @@ fn ico_bmp_png(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// The icons a home page links to (`<link rel="icon">`, `apple-touch-icon`), best first:
 /// touch icons and SVGs, then by the size they say they are. Icons that say they are under
-/// 64 pixels are left out, as `/favicon.ico` is tried after these anyway.
-fn icon_links(html: &str, page: &url::Url) -> Vec<url::Url> {
+/// 64 pixels come apart (the second list), to try only after `/favicon.ico`: the size a
+/// page gives is not always the icon's.
+fn icon_links(html: &str, page: &url::Url) -> (Vec<url::Url>, Vec<url::Url>) {
     let Ok(selector) = scraper::Selector::parse("link[rel][href]") else {
-        return Vec::new();
+        return Default::default();
     };
     let document = scraper::Html::parse_document(html);
-    let mut found: Vec<(u32, url::Url)> = Vec::new();
+    let mut found: Vec<(bool, u32, url::Url)> = Vec::new();
     for link in document.select(&selector).take(64) {
         let element = link.value();
         let rel = element.attr("rel").unwrap_or("").to_ascii_lowercase();
@@ -927,25 +929,27 @@ fn icon_links(html: &str, page: &url::Url) -> Vec<url::Url> {
             .is_some_and(|t| t.eq_ignore_ascii_case("image/svg+xml"))
             || url.path().to_ascii_lowercase().ends_with(".svg");
         let declared = element.attr("sizes").and_then(largest_size);
-        if declared.is_some_and(|side| side < 64) {
-            continue;
-        }
+        let small = declared.is_some_and(|side| side < 64);
         let score = match (declared, svg, touch) {
             (_, true, _) => 1024,
             (Some(side), ..) => side,
             (None, _, true) => 180,
             (None, ..) => 1,
         };
-        if !found.iter().any(|(_, known)| *known == url) {
-            found.push((score, url));
+        if !found.iter().any(|(_, _, known)| *known == url) {
+            found.push((small, score, url));
         }
     }
-    found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    found
-        .into_iter()
-        .take(MOST_LINKS)
-        .map(|(_, url)| url)
-        .collect()
+    found.sort_by_key(|(_, score, _)| std::cmp::Reverse(*score));
+    let ranked = |small: bool| {
+        found
+            .iter()
+            .filter(|found| found.0 == small)
+            .take(MOST_LINKS)
+            .map(|(.., url)| url.clone())
+            .collect()
+    };
+    (ranked(false), ranked(true))
 }
 
 /// The largest side in a `sizes` attribute ("16x16 32x32", "any" for an SVG's any size).
@@ -1756,11 +1760,39 @@ mod tests {
             <link rel="preload" href="/font.woff2">"#,
             &page,
         );
-        let paths: Vec<&str> = links.iter().map(|u| u.path()).collect();
-        assert_eq!(paths, ["/logo.svg", "/big.png", "/touch.png", "/en/a.png"]);
+        let paths = |links: &[url::Url]| {
+            links
+                .iter()
+                .map(|u| u.path().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paths(&links.0),
+            ["/logo.svg", "/big.png", "/touch.png", "/en/a.png"]
+        );
+        assert_eq!(paths(&links.1), ["/tiny.png"]);
         assert_eq!(largest_size("any"), Some(1024));
         assert_eq!(largest_size("32X32 bad 64x48"), Some(48));
         assert_eq!(largest_size("x"), None);
+    }
+
+    #[test]
+    fn a_link_that_says_it_is_small_is_tried_after_the_favicon() {
+        let store = Store::temp();
+        let server = Server::start(&["shop.com"]);
+        server.reply(
+            "shop.com/",
+            Reply::ok(r#"<link rel="icon" href="/brand.ico" sizes="32x32">"#),
+        );
+        server.reply("shop.com/brand.ico", Reply::ok(png(64)));
+        let request = ask("news@shop.com", Authenticity::Pass);
+        let found = picture(&store, &[Source::Website], &request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.bytes, png(64));
+        let asked = server.asked();
+        let at = |path: &str| asked.iter().position(|a| a.ends_with(path)).unwrap();
+        assert!(at("/favicon.ico") < at("/brand.ico"));
     }
 
     #[test]
