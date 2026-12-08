@@ -102,7 +102,7 @@ const INDEX: &str = "imap-index";
 /// its topmost, which on iCloud is seldom the one with DMARC's.
 /// An index kept in an older one is not taken up (`keep_rows_in`): its entries were read by
 /// code that believed what a sender wrote, so each folder is indexed afresh.
-const INDEX_FORMAT: u32 = 2;
+const INDEX_FORMAT: u32 = 7;
 /// What a list row needs: flags, date, the header, the start of the text for a snippet,
 /// and the parts' outline, to tell whether files are attached (`has_attachment`).
 const ROW_FETCH: &str =
