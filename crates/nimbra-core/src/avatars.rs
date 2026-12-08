@@ -12,9 +12,12 @@
 //!   knows or guesses) and the reader's IP address, so it learns who writes to whom.
 //! - `Website`: the icon of the sender's organisation's site, for a company domain (never a
 //!   personal mail provider's, whose icon says nothing about the person).
+//! - `Google`: the same icon as Google's favicon service keeps it, for sites that refuse or
+//!   are too slow for an app asking itself. Google learns the sender's domain and the
+//!   reader's IP address, so it learns who gets mail from whom.
 //!
 //! `Apple` and `Business` are on for a new user (`Source::on_by_default`; `Apple` gives
-//! nothing until the user turns Apple Contacts on): the other two tell a third party about
+//! nothing until the user turns Apple Contacts on): the others tell a third party about
 //! the mail, so they wait until the user turns them on.
 //!
 //! Each source says how far the sender must be vouched for (`Source::needs_pass`): a brand
@@ -55,16 +58,18 @@ pub enum Source {
     Business,
     Gravatar,
     Website,
+    Google,
 }
 
 impl Source {
     /// Every source, in the order a new user has them: the photo the user gave a contact,
     /// then a picture someone chose for themselves, before a guess from their domain.
-    pub const ALL: [Source; 4] = [
+    pub const ALL: [Source; 5] = [
         Source::Apple,
         Source::Business,
         Source::Gravatar,
         Source::Website,
+        Source::Google,
     ];
 
     pub fn id(self) -> &'static str {
@@ -73,6 +78,7 @@ impl Source {
             Source::Business => "business",
             Source::Gravatar => "gravatar",
             Source::Website => "website",
+            Source::Google => "google",
         }
     }
 
@@ -83,8 +89,8 @@ impl Source {
     /// Whether a user who never saw the source has it on: Apple Contacts (nothing leaves
     /// the device, and it gives nothing until the user turns Apple Contacts on) and the brand
     /// logo. Gravatar learns a hash of the sender's address and the reader's IP address, a
-    /// site icon tells the sender's site that its mail is read: both wait until the user
-    /// turns them on.
+    /// site icon tells the sender's site that its mail is read, and Google learns whose
+    /// mail it is: these wait until the user turns them on.
     fn on_by_default(self) -> bool {
         matches!(self, Source::Apple | Source::Business)
     }
@@ -98,7 +104,7 @@ impl Source {
     fn needs_pass(self) -> bool {
         match self {
             Source::Business => true,
-            Source::Apple | Source::Gravatar | Source::Website => false,
+            Source::Apple | Source::Gravatar | Source::Website | Source::Google => false,
         }
     }
 }
@@ -499,7 +505,7 @@ impl Asked {
             Source::Business => crate::mail::organisation(&self.domain)
                 .filter(|organisation| !is_personal(organisation) && under_icann(organisation))
                 .map(|_| self.domain.clone()),
-            Source::Website => crate::mail::organisation(&self.domain)
+            Source::Website | Source::Google => crate::mail::organisation(&self.domain)
                 .filter(|organisation| !is_personal(organisation) && under_icann(organisation)),
         }
     }
@@ -686,6 +692,7 @@ fn download(
             .map(|png| (ImageKind::Png, png))),
         Source::Gravatar => icon(&gravatar_url(subject, size), size),
         Source::Website => website(subject, size),
+        Source::Google => icon(&google_url(subject, size), size),
     }
 }
 
@@ -711,6 +718,15 @@ fn gravatar_url(address: &str, size: u32) -> String {
         .map(|b| format!("{b:02x}"))
         .collect();
     format!("https://gravatar.com/avatar/{hash}?s={size}&d=404&r=g")
+}
+
+/// Google's copy of the icon of an organisation's site, at `size` or the largest it has
+/// under it. A 404 (with a stand-in globe) when it has none.
+fn google_url(organisation: &str, size: u32) -> String {
+    format!(
+        "https://www.google.com/s2/favicons?domain={organisation}&sz={}",
+        size.min(256)
+    )
 }
 
 /// The icon of the organisation's site, at its own domain or, when that cannot be reached
@@ -1028,7 +1044,8 @@ mod tests {
                 ("apple", true),
                 ("business", true),
                 ("gravatar", false),
-                ("website", false)
+                ("website", false),
+                ("google", false)
             ]
         );
         assert_eq!(
@@ -1051,6 +1068,7 @@ mod tests {
                 ("apple", true),
                 ("gravatar", true),
                 ("website", true),
+                ("google", false),
                 ("business", false)
             ]
         );
@@ -1061,6 +1079,7 @@ mod tests {
                 ("business", true),
                 ("gravatar", false),
                 ("website", false),
+                ("google", false),
                 ("apple", false)
             ]
         );
@@ -1081,6 +1100,7 @@ mod tests {
             [
                 ("apple", true),
                 ("website", false),
+                ("google", false),
                 ("gravatar", true),
                 ("business", false)
             ]
@@ -1099,6 +1119,7 @@ mod tests {
             [
                 ("apple", true),
                 ("website", true),
+                ("google", false),
                 ("business", false),
                 ("gravatar", false)
             ]
@@ -1112,7 +1133,8 @@ mod tests {
                 ("apple", true),
                 ("business", true),
                 ("gravatar", false),
-                ("website", true)
+                ("website", true),
+                ("google", false)
             ]
         );
     }
@@ -1129,7 +1151,8 @@ mod tests {
                 ("apple", true),
                 ("business", true),
                 ("gravatar", false),
-                ("website", false)
+                ("website", false),
+                ("google", false)
             ]
         );
         let old: crate::settings::Settings = serde_json::from_str("{}").unwrap();
@@ -1478,6 +1501,28 @@ mod tests {
             None
         );
         assert_eq!(server.requests(), 0);
+    }
+
+    #[test]
+    fn google_is_asked_for_the_organisations_icon_and_its_404_is_a_miss() {
+        let store = Store::temp();
+        let server = Server::start(&["www.google.com"]);
+        server.reply("/s2/favicons?domain=shop.co.uk&sz=128", Reply::ok(png(128)));
+        let found = picture(
+            &store,
+            &[Source::Google],
+            &ask("orders@news.shop.co.uk", Authenticity::Unknown),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((found.bytes, found.source), (png(128), Source::Google));
+        let none = ask("ana@nothing.com", Authenticity::Unknown);
+        assert_eq!(picture(&store, &[Source::Google], &none).unwrap(), None);
+        for address in ["ana@gmail.com", "a@tracker-123.github.io"] {
+            let request = ask(address, Authenticity::Unknown);
+            assert_eq!(picture(&store, &[Source::Google], &request).unwrap(), None);
+        }
+        assert_eq!(server.requests(), 2);
     }
 
     // ---------------------------------------------------------- gravatar
