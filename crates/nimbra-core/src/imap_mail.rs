@@ -118,6 +118,12 @@ const GMAIL_ROW_FETCH_PLAIN: &str =
 /// Most messages indexed before their attachments were looked at (by an older version) that
 /// one look checks, newest first: an index kept then catches up over a few looks.
 const RECOUNT: usize = 500;
+/// How much of a message's text `ROW_FETCH` asks for.
+const ROW_TEXT_BYTES: usize = 2048;
+/// A preview shorter than this, made from text cut at `ROW_TEXT_BYTES`, says little of the
+/// message: a text version that is only links cleans down to almost nothing, and an HTML
+/// one can be all styles that far. The server is asked for its own (`preview_due`).
+const SHORT_PREVIEW: usize = 40;
 /// What address suggestions need of a message: who it was from and to, and when.
 const PEOPLE_FETCH: &str = "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC DATE)])";
 /// Messages a page of `people_page` fetches.
@@ -210,6 +216,18 @@ struct Entry {
     /// every label need not be looked at. `None` elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     labels: Option<Vec<String>>,
+    /// A preview the start of the text could not make (`preview_due`), to be asked of the
+    /// server (`fill_previews`). Taken off once asked, whatever came back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview_due: Option<PreviewDue>,
+}
+
+/// What `fill_previews` needs of a row it asks the server's preview of.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PreviewDue {
+    /// The message has an HTML version beside its text: link addresses in the server's
+    /// preview are the text version's, not words of the message (`mime::plain_snippet`).
+    alternative: bool,
 }
 
 impl Entry {
@@ -378,6 +396,8 @@ struct Abilities {
     /// QRESYNC (RFC 7162), turned on: a look at a folder learns what went (VANISHED) in
     /// the same round trip as the flags that changed.
     qresync: bool,
+    /// PREVIEW (RFC 8970): the server makes a message's preview from all of it.
+    preview: bool,
 }
 
 /// What SELECT said of a folder, as the feed compares it with what is known.
@@ -491,6 +511,59 @@ fn is_attached(
         || named(&common.ty.params, "name");
     let inline = disposition.is_some_and(|d| d.ty.eq_ignore_ascii_case("inline"));
     has_name && !(inline && part.id.is_some())
+}
+
+/// Whether to ask the server for a row's preview (`PreviewDue`): it can make one
+/// (`Abilities::preview`), and the preview made from the start of the text is short
+/// (`SHORT_PREVIEW`) though the text went on past it.
+fn preview_due(
+    server_can: bool,
+    snippet: &str,
+    text: Option<&[u8]>,
+    structure: Option<&imap_proto::BodyStructure>,
+) -> Option<PreviewDue> {
+    (server_can
+        && snippet.chars().count() < SHORT_PREVIEW
+        && text.is_some_and(|text| text.len() >= ROW_TEXT_BYTES))
+    .then(|| PreviewDue {
+        alternative: structure.is_some_and(has_alternative),
+    })
+}
+
+/// The previews in a reply to `UID FETCH … (UID PREVIEW)`, by UID.
+fn previews(reply: &[u8]) -> Vec<(u32, String)> {
+    use imap_proto::{AttributeValue, Response};
+    let mut found = Vec::new();
+    let mut rest = reply;
+    while let Ok((next, response)) = imap_proto::parser::parse_response(rest) {
+        rest = next;
+        let Response::Fetch(_, attributes) = response else {
+            continue;
+        };
+        let uid = attributes.iter().find_map(|a| match a {
+            AttributeValue::Uid(uid) => Some(*uid),
+            _ => None,
+        });
+        let text = attributes.iter().find_map(|a| match a {
+            AttributeValue::Preview(Some(text)) => Some(String::from_utf8_lossy(text)),
+            _ => None,
+        });
+        if let (Some(uid), Some(text)) = (uid, text) {
+            found.push((uid, text.into_owned()));
+        }
+    }
+    found
+}
+
+/// Whether a message has versions of its text side by side (multipart/alternative).
+fn has_alternative(structure: &imap_proto::BodyStructure) -> bool {
+    match structure {
+        imap_proto::BodyStructure::Multipart { common, bodies, .. } => {
+            common.ty.subtype.eq_ignore_ascii_case("alternative")
+                || bodies.iter().any(has_alternative)
+        }
+        _ => false,
+    }
 }
 
 fn unchanged(known: &Indexed, now: Seen) -> bool {
@@ -1046,6 +1119,7 @@ impl Client {
                 uidplus: c("UIDPLUS"),
                 condstore: c("CONDSTORE") || c("QRESYNC"),
                 qresync: false,
+                preview: c("PREVIEW"),
             },
             c("IDLE"),
             c("ENABLE"),
@@ -1313,6 +1387,80 @@ impl Client {
         Ok(())
     }
 
+    /// Asks the server for the previews of the rows whose own were short (`preview_due`),
+    /// on the background connection, and puts the threads they made longer in the feed.
+    /// Each row is asked once: what fails or comes back no better is left as it was.
+    fn fill_previews(&self) {
+        let folders: Vec<String> = {
+            let state = self.state.lock().unwrap();
+            state
+                .folders
+                .iter()
+                .filter(|(_, known)| known.messages.values().any(|e| e.preview_due.is_some()))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        for folder in folders {
+            let lock = self.folder_lock(&folder);
+            let (validity, due) = {
+                let _indexing = lock.lock().unwrap();
+                let mut state = self.state.lock().unwrap();
+                let Some(known) = state.folders.get_mut(&folder) else {
+                    continue;
+                };
+                let due: HashMap<u32, PreviewDue> = known
+                    .messages
+                    .iter_mut()
+                    .filter_map(|(uid, entry)| Some((*uid, entry.preview_due.take()?)))
+                    .collect();
+                (known.uid_validity, due)
+            };
+            let mut uids: Vec<u32> = due.keys().copied().collect();
+            uids.sort_unstable();
+            let found = crate::quota::background(|| {
+                self.with(true, |connection| {
+                    let mailbox = Self::select(connection, &folder)?;
+                    if mailbox.uid_validity.unwrap_or(0) != validity {
+                        return Ok(Vec::new());
+                    }
+                    let mut found = Vec::new();
+                    for batch in uids.chunks(100) {
+                        let set = batch.iter().map(u32::to_string).collect::<Vec<_>>();
+                        let command = format!("UID FETCH {} (UID PREVIEW)", set.join(","));
+                        let (reply, done) = connection.session.run(command)?;
+                        for (uid, text) in previews(reply.get(..done).unwrap_or_default()) {
+                            let alternative = due.get(&uid).is_some_and(|d| d.alternative);
+                            found.push((uid, crate::mime::plain_snippet(&text, alternative)));
+                        }
+                    }
+                    Ok(found)
+                })
+            });
+            let Ok(found) = found else { continue };
+            let _indexing = lock.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            let Some(known) = state.folders.get_mut(&folder) else {
+                continue;
+            };
+            if known.uid_validity != validity {
+                continue;
+            }
+            let mut touched = Vec::new();
+            for (uid, preview) in found {
+                let Some(entry) = known.messages.get_mut(&uid) else {
+                    continue;
+                };
+                if preview.chars().count() > entry.snippet.chars().count() {
+                    entry.snippet = preview;
+                    touched.push(entry.thread.clone());
+                }
+            }
+            for thread in touched {
+                state.note(&thread, false);
+            }
+        }
+    }
+
     /// Indexes up to `MORE` older messages of a folder. False when it has no more.
     fn extend_folder(&self, connection: &mut Connection, folder: &Folder) -> Result<bool> {
         let known = self
@@ -1373,6 +1521,7 @@ impl Client {
         }
         let mut rows = Vec::new();
         let receiver = self.receiver();
+        let preview = connection.abilities.preview;
         let take = &mut |validity: u32, fetched: &::imap::types::Fetches| {
             for fetch in fetched.iter() {
                 let Some(uid) = fetch.uid else { continue };
@@ -1383,6 +1532,7 @@ impl Client {
                 let mut partial = header.to_vec();
                 partial.extend_from_slice(fetch.text().unwrap_or_default());
                 let (seen, flagged) = flags_of(fetch.flags());
+                let snippet = crate::mime::snippet(&partial);
                 let key = message_key(folder, validity, uid);
                 let message_id = if crate::mail::is_message_id(&headers.message_id) {
                     headers.message_id.clone()
@@ -1411,12 +1561,18 @@ impl Client {
                         authenticity,
                         has_attachments: fetch.bodystructure().map(has_attachment),
                         labels: fetch.gmail_labels().map(gmail_labels),
+                        preview_due: preview_due(
+                            preview,
+                            &snippet,
+                            fetch.text(),
+                            fetch.bodystructure(),
+                        ),
                         from: headers.from,
                         to: headers.to,
                         cc: headers.cc,
                         subject: headers.subject,
                         timestamp_ms,
-                        snippet: crate::mime::snippet(&partial),
+                        snippet,
                         seen,
                         flagged,
                     },
@@ -2662,6 +2818,7 @@ impl Provider for Client {
             }
         }
         self.sync_watched(false)?;
+        self.fill_previews();
         self.save();
         let state = self.state.lock().unwrap();
         let mut changes = Changes {
@@ -3169,6 +3326,7 @@ impl Provider for Client {
                 authenticity: Default::default(),
                 has_attachments: None,
                 labels: None,
+                preview_due: None,
             };
             self.delete_copy(
                 connection,
@@ -5576,6 +5734,7 @@ mod tests {
             authenticity: Default::default(),
             has_attachments: None,
             labels: None,
+            preview_due: None,
         };
         let mut known = Indexed::default();
         for (uid, thread) in [(3, "a"), (4, "a"), (5, "a"), (7, "b"), (9, "c")] {
@@ -5606,6 +5765,7 @@ mod tests {
             authenticity: Default::default(),
             has_attachments: None,
             labels: None,
+            preview_due: None,
         };
         let mut known = Indexed::default();
         for (uid, thread) in [(3, "a"), (7, "b"), (12, "c"), (40, "d")] {
@@ -6236,6 +6396,7 @@ mod tests {
             authenticity: Default::default(),
             has_attachments: Some(false),
             labels: None,
+            preview_due: None,
         }
     }
 
@@ -6622,6 +6783,33 @@ mod tests {
     fn the_row_fetch_asks_for_the_parts_outline() {
         assert!(ROW_FETCH.contains("BODYSTRUCTURE"));
         assert!(ROW_FETCH.starts_with('(') && ROW_FETCH.ends_with(')'));
+        assert!(ROW_FETCH.contains(&format!("<0.{ROW_TEXT_BYTES}>")));
+    }
+
+    #[test]
+    fn the_servers_previews_are_read_quoted_literal_or_nil() {
+        let reply = b"* 1 FETCH (UID 4 PREVIEW \"Lunch at \\\"noon\\\"?\")\r\n\
+                      * 2 FETCH (UID 7 PREVIEW {10}\r\nCaf\xc3\xa9 open)\r\n\
+                      * 3 FETCH (UID 9 PREVIEW NIL)\r\n\
+                      * 4 FETCH (FLAGS (\\Seen) UID 12)\r\n\
+                      * 5 EXISTS\r\n";
+        assert_eq!(
+            previews(reply),
+            vec![(4, "Lunch at \"noon\"?".into()), (7, "Café open".into())]
+        );
+    }
+
+    #[test]
+    fn the_server_is_asked_for_a_preview_only_when_the_start_said_little() {
+        let full = vec![b'x'; ROW_TEXT_BYTES];
+        let short = b"Hi".as_slice();
+        assert!(preview_due(true, "", Some(&full), None).is_some());
+        assert!(preview_due(true, "Delta", Some(&full), None).is_some());
+        // The whole text was there, or the preview says enough, or the server can't.
+        assert!(preview_due(true, "Hi", Some(short), None).is_none());
+        let long = "Your flight to Lisbon is confirmed, see the details below";
+        assert!(preview_due(true, long, Some(&full), None).is_none());
+        assert!(preview_due(false, "", Some(&full), None).is_none());
     }
 }
 
@@ -6831,6 +7019,43 @@ mod live {
         c.sync_watched(true).unwrap();
         c.sync_watched(true).unwrap();
         assert_eq!(count(&c), WINDOW);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_preview_the_start_of_the_text_could_not_make_is_asked_of_the_server() {
+        let user = format!("f{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        c.profile().unwrap();
+        // HTML alone, its first bytes all styles.
+        let styles = ".a{color:#123456}\r\n".repeat(150);
+        let html = format!(
+            "From: Shop <shop@example.com>\r\nTo: me@example.org\r\nSubject: Sale\r\n\
+             Date: Mon, 23 Nov 2026 10:00:00 +0000\r\nMessage-ID: <sale@x>\r\n\
+             MIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n\
+             <html><head><style>{styles}</style></head>\
+             <body><p>Last call for the winter sale.</p></body></html>\r\n"
+        );
+        put(&c, "INBOX", &html, true);
+        put(&c, "INBOX", &mail("<lunch@x>", "Lunch", "", "Lunch?"), true);
+        let snippet = |subject: &str| {
+            let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+            rows.into_iter()
+                .find(|r| r.subject == subject)
+                .unwrap()
+                .snippet
+        };
+        assert_eq!(snippet("Sale"), "");
+        assert_eq!(snippet("Lunch"), "Lunch?");
+
+        let start = c.state.lock().unwrap().seq.to_string();
+        let changes = c.history(&start).unwrap();
+        assert_eq!(changes.threads.len(), 1);
+        assert_eq!(snippet("Sale"), "Last call for the winter sale.");
+        // Asked once.
+        let state = c.state.lock().unwrap();
+        let mut entries = state.folders["INBOX"].messages.values();
+        assert!(entries.all(|e| e.preview_due.is_none()));
     }
 
     #[test]

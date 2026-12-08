@@ -359,6 +359,8 @@ pub enum AttributeValue<'a> {
     GmailLabels(Vec<Cow<'a, str>>),
     GmailMsgId(u64),
     GmailThrId(u64),
+    /// https://tools.ietf.org/html/rfc8970
+    Preview(Option<Cow<'a, [u8]>>),
 }
 
 impl<'a> AttributeValue<'a> {
@@ -390,6 +392,7 @@ impl<'a> AttributeValue<'a> {
             }
             AttributeValue::GmailMsgId(v) => AttributeValue::GmailMsgId(v),
             AttributeValue::GmailThrId(v) => AttributeValue::GmailThrId(v),
+            AttributeValue::Preview(v) => AttributeValue::Preview(v.map(to_owned_cow)),
         }
     }
 }
