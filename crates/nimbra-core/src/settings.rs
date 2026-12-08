@@ -31,6 +31,8 @@ pub struct Settings {
     pub dark_emails: bool,
     /// Light, dark, or follow the system.
     pub theme: ThemeChoice,
+    /// The colours of the light and dark themes.
+    pub theme_colors: ThemeColors,
     /// The Gmail accounts signed in on this Mac (ids and addresses; the sign-ins themselves
     /// are in the keychain).
     pub accounts: Vec<AccountRef>,
@@ -437,6 +439,45 @@ pub enum ThemeChoice {
     Dark,
 }
 
+/// A set of colours, each with a light and a dark version. Unknown names (a set from a
+/// newer version) read as Nimbra's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeColors {
+    Mono,
+    One,
+    Nord,
+    JetBrains,
+    Meridian,
+    // Last, for `serde(other)`.
+    #[default]
+    #[serde(other)]
+    Nimbra,
+}
+
+impl ThemeColors {
+    /// Every set, in the order they are offered.
+    pub const ALL: [ThemeColors; 6] = [
+        ThemeColors::Nimbra,
+        ThemeColors::Mono,
+        ThemeColors::One,
+        ThemeColors::Nord,
+        ThemeColors::JetBrains,
+        ThemeColors::Meridian,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ThemeColors::Nimbra => "Nimbra",
+            ThemeColors::Mono => "Mono",
+            ThemeColors::One => "One",
+            ThemeColors::Nord => "Nord",
+            ThemeColors::JetBrains => "JetBrains",
+            ThemeColors::Meridian => "Meridian",
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -448,6 +489,7 @@ impl Default for Settings {
             load_images: true,
             dark_emails: true,
             theme: ThemeChoice::System,
+            theme_colors: ThemeColors::Nimbra,
             accounts: Vec::new(),
             active: String::new(),
             default_account: None,
@@ -1137,6 +1179,11 @@ mod tests {
         let off: Settings = serde_json::from_str(r#"{"dark_emails":false}"#).unwrap();
         assert!(!off.dark_emails);
         assert_eq!(settings.theme, ThemeChoice::System);
+        assert_eq!(settings.theme_colors, ThemeColors::Nimbra);
+        let nord: Settings = serde_json::from_str(r#"{"theme_colors":"nord"}"#).unwrap();
+        assert_eq!(nord.theme_colors, ThemeColors::Nord);
+        let newer: Settings = serde_json::from_str(r#"{"theme_colors":"later"}"#).unwrap();
+        assert_eq!(newer.theme_colors, ThemeColors::Nimbra);
         assert_eq!(settings.default_account, None);
     }
 
