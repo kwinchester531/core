@@ -211,10 +211,18 @@ pub fn snippet(partial_raw: &[u8]) -> String {
         let Some(text) = cut_text(part) else {
             continue;
         };
-        if matches!(part.body, PartType::Html(_)) || part.is_content_type("text", "html") {
+        if matches!(part.body, PartType::Html(_))
+            || part.is_content_type("text", "html")
+            || is_html_document(&text)
+        {
             html.get_or_insert(text);
         } else if part.content_type().is_none() || part.is_content_type("text", "plain") {
-            return preview(&text);
+            // Beside an HTML version, the plain one is a text version of it.
+            let text_version = parsed
+                .parts
+                .iter()
+                .any(|p| p.is_content_type("multipart", "alternative"));
+            return preview(&plain_preview(&text, text_version));
         }
     }
     html.map(|html| {
@@ -285,6 +293,142 @@ fn cut_text(part: &MessagePart) -> Option<String> {
     };
     // A character cut in half at the end.
     Some(text.trim_end_matches('\u{fffd}').to_string())
+}
+
+/// Text that is a whole HTML page, as some senders put in their plain part too.
+fn is_html_document(text: &str) -> bool {
+    let start = text.trim_start().get(..9).unwrap_or_default();
+    start.eq_ignore_ascii_case("<!doctype")
+        || start
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("<html"))
+}
+
+/// A plain part's text as it reads, for a preview. Some senders' plain text isn't plain:
+/// a second header block written into the body, HTML tags and entities left in. And a
+/// text version spells out each link's address, where its HTML version shows only words.
+fn plain_preview(text: &str, text_version: bool) -> String {
+    let text = without_tags(without_stray_headers(text));
+    let text = if text_version {
+        without_links(&text)
+    } else {
+        text
+    };
+    scraper::Html::parse_fragment(&text.replace('<', "&lt;"))
+        .root_element()
+        .text()
+        .collect()
+}
+
+/// `text` without web addresses, and without the brackets around one: `(https://…)`,
+/// `[https://…]`, `<https://…>`, spaces inside them too.
+fn without_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(rest) = text.get(at..)
+        && let Some(c) = rest.chars().next()
+    {
+        let word_start = !out.ends_with(|c: char| c.is_alphanumeric());
+        match link_len(rest).filter(|_| word_start) {
+            Some(len) => {
+                out.push(' ');
+                at += len;
+            }
+            None => {
+                out.push(c);
+                at += c.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// The length of the web address `text` starts with, with its brackets; else `None`.
+fn link_len(text: &str) -> Option<usize> {
+    let is_link = |s: &str| {
+        ["https://", "http://"].iter().any(|scheme| {
+            s.get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        })
+    };
+    let close = match text.chars().next()? {
+        '(' => ')',
+        '[' => ']',
+        '<' => '>',
+        _ => {
+            let word = text.find(char::is_whitespace).unwrap_or(text.len());
+            // The rest of an address a sender broke with a space ("…&name=Ana Lee&id=1").
+            let query = text
+                .get(..word)
+                .is_some_and(|word| word.contains('&') && word.contains('='));
+            return (is_link(text) || query).then_some(word);
+        }
+    };
+    let inner = text.get(1..)?.trim_start();
+    let inner = inner.strip_prefix('/').unwrap_or(inner);
+    match text.find(close) {
+        Some(end) => is_link(inner).then_some(end + 1),
+        // Cut off at the end of the fetched text, maybe inside the scheme ("[h").
+        None => (is_link(inner)
+            || !inner.is_empty()
+                && ["https://", "http://"].iter().any(|scheme| {
+                    scheme
+                        .get(..inner.len())
+                        .is_some_and(|start| start.eq_ignore_ascii_case(inner))
+                }))
+        .then_some(text.len()),
+    }
+}
+
+/// A plain part's text without a header block at its top: some senders write a second
+/// one (`Content-Type: …`, a blank line) into the body itself.
+fn without_stray_headers(text: &str) -> &str {
+    let mut rest = text;
+    while let Some((line, after)) = rest.split_once('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            return if rest.len() < text.len() { after } else { text };
+        }
+        let name = line
+            .split_once(':')
+            .map(|(name, _)| name.to_ascii_lowercase());
+        if !name.is_some_and(|name| name.starts_with("content-") || name == "mime-version") {
+            return text;
+        }
+        rest = after;
+    }
+    text
+}
+
+/// A plain part's text without the HTML tags some senders leave in it (a link around a
+/// tracking image after the preview line, say).
+fn without_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        out.push_str(rest.get(..at).unwrap_or_default());
+        let tail = rest.get(at..).unwrap_or_default();
+        let len = tag_len(tail);
+        out.push(if len > 0 { ' ' } else { '<' });
+        rest = tail.get(len.max(1)..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The length of the HTML tag that `text` starts with (`<a href="…">`, `</a>`, `<br/>`, or
+/// one cut off at the end), else 0: a link or address in angle brackets is text.
+fn tag_len(text: &str) -> usize {
+    let name = text.strip_prefix('<').unwrap_or_default();
+    let name = name.strip_prefix('/').unwrap_or(name);
+    let after = name.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+    let is_tag = name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && (after.is_empty()
+            || after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/'));
+    if !is_tag {
+        return 0;
+    }
+    text.find('>').map_or(text.len(), |end| end + 1)
 }
 
 // ------------------------------------------------------------------ parsing
@@ -986,6 +1130,79 @@ mod tests {
         assert_eq!(snippet(b"From: a@example.com\r\nSubj"), "");
         let long = format!("Subject: x\r\n\r\n{}", "word ".repeat(500));
         assert_eq!(snippet(long.as_bytes()).chars().count(), SNIPPET_CHARS - 1);
+    }
+
+    #[test]
+    fn snippet_leaves_out_headers_and_tags_a_sender_left_in_the_text() {
+        let raw = crlf(
+            "Content-Type: multipart/alternative; boundary=\"zz\"\n\
+             \n\
+             --zz\n\
+             Content-Type: text/plain; charset=utf-8\n\
+             \n\
+             Content-Type: text/plain; charset=UTF-8\n\
+             Content-Transfer-Encoding: 7bit\n\
+             \n\
+             Today's news...<a href=\"http://example.com\"><img src=\"http://example.com/t.gif\" /></a>\n\
+             <b>Read</b> it at <https://example.com> or write to <news@example.com>, 1 < 2\n\
+             --zz--\n",
+        );
+        assert_eq!(
+            snippet(&raw),
+            "Today's news... Read it at or write to <news@example.com>, 1 < 2"
+        );
+        // A plain message that starts like a header but isn't one keeps its first line.
+        assert_eq!(
+            snippet(&crlf("Subject: x\n\nNote: call me\n\nThanks")),
+            "Note: call me Thanks"
+        );
+        // Entities.
+        assert_eq!(
+            snippet(&crlf("Subject: x\n\nYou&rsquo;re in &amp; set")),
+            "You’re in & set"
+        );
+        // A text version: links' addresses left out, with their brackets.
+        let text_version = |text: &str| {
+            crlf(&format!(
+                "Content-Type: multipart/alternative; boundary=\"zz\"\n\n--zz\n\
+                 Content-Type: text/plain\n\n{text}\n--zz--\n"
+            ))
+        };
+        assert_eq!(
+            snippet(&text_version(
+                "Acme (https://acme.example/)\nhttps://click.example.com/u/?qs=abc\n\
+                 Shop now [https://x.example/a] or [/https://x.example/b], \
+                 see <https://x.example/c> ( https://x.example/d?a=1 b=2 ) at example.com"
+            )),
+            "Acme Shop now or , see at example.com"
+        );
+        // An address broken by a space leaves no query behind.
+        assert_eq!(
+            snippet(&text_version(
+                "Hi https://x.example/?a=1&name=Ana Lee&id=7&b=2 there"
+            )),
+            "Hi there"
+        );
+        // A link cut off at the end of the fetched text, even inside its scheme.
+        assert_eq!(snippet(&text_version("Last call. [/h")), "Last call.");
+        // A plain part that is a whole HTML page is read as HTML.
+        assert_eq!(
+            snippet(&text_version(
+                "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"x\">\
+                 <html><head><style>p{color:red}</style></head><body><p>Hello there</p>"
+            )),
+            "Hello there"
+        );
+        // A plain message shows its links as written.
+        assert_eq!(
+            snippet(&crlf("Subject: x\n\nSee https://example.com/video (fun)")),
+            "See https://example.com/video (fun)"
+        );
+        // A tag cut off at the end of the fetched text.
+        assert_eq!(
+            snippet(&crlf("Subject: x\n\nHello <img src=\"http://ex")),
+            "Hello"
+        );
     }
 
     #[test]
