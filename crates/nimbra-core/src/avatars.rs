@@ -723,8 +723,10 @@ fn gravatar_url(address: &str, size: u32) -> String {
 /// Google's copy of the icon of an organisation's site, at `size` or the largest it has
 /// under it. A 404 (with a stand-in globe) when it has none.
 fn google_url(organisation: &str, size: u32) -> String {
+    // A host name may hold `&` and `=`: encoded, it can only ever be the domain asked.
+    let domain: String = url::form_urlencoded::byte_serialize(organisation.as_bytes()).collect();
     format!(
-        "https://www.google.com/s2/favicons?domain={organisation}&sz={}",
+        "https://www.google.com/s2/favicons?domain={domain}&sz={}",
         size.min(256)
     )
 }
