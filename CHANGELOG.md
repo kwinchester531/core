@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.51] - 2026-12-09
+
 ### Breaking
 - **`mail::Message` has a new field, `unread`.** A struct literal needs it.
 
