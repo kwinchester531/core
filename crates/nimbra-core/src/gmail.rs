@@ -2054,8 +2054,8 @@ impl Client {
         Ok(user_labels(listing))
     }
 
-    /// The other addresses the account may send from: Gmail's "Send mail as" list
-    /// (`settings/sendAs`, allowed by `gmail.modify`), verified ones only, without the
+    /// The addresses the account may send from: Gmail's "Send mail as" list
+    /// (`settings/sendAs`, allowed by `gmail.modify`), verified ones only, with the
     /// account's own (`send_as_aliases`). Blocking (network): one request, 1 quota unit.
     pub fn send_as(&self) -> Result<Vec<Alias>> {
         let listing: SendAsListing =
@@ -2083,20 +2083,46 @@ struct SendAs {
     /// "accepted" or "pending"; Gmail leaves it out for the primary address.
     #[serde(default)]
     verification_status: String,
+    /// Where replies to mail from it go; empty for none.
+    #[serde(default)]
+    reply_to_address: String,
+    /// Its signature, as HTML.
+    #[serde(default)]
+    signature: String,
+    /// Gmail starts new mail from it.
+    #[serde(default)]
+    is_default: bool,
+    /// The SMTP server Gmail hands its mail to; absent when Gmail sends it itself.
+    #[serde(default)]
+    smtp_msa: Option<SmtpMsa>,
 }
 
-/// The aliases a `settings/sendAs` answer lists: every verified address but the primary
-/// (the account's own), with its name, in Gmail's order. Pending ones are left out: Gmail
+#[derive(Deserialize)]
+struct SmtpMsa {
+    #[serde(default)]
+    host: String,
+}
+
+/// The addresses a `settings/sendAs` answer lists: every verified one, with its name, in
+/// Gmail's order, and the primary (the account's own: `AccountRef::set_gmail_aliases`
+/// keeps what Gmail has for it apart from the aliases). Pending ones are left out: Gmail
 /// would send from the account's own address instead.
 fn send_as_aliases(listing: SendAsListing) -> Vec<Alias> {
     listing
         .send_as
         .into_iter()
-        .filter(|entry| !entry.is_primary && entry.verification_status == "accepted")
+        .filter(|entry| entry.is_primary || entry.verification_status == "accepted")
         .map(|entry| Alias {
             address: entry.send_as_email.trim().to_string(),
             name: entry.display_name.trim().to_string(),
             source: AliasSource::Gmail,
+            relay: entry
+                .smtp_msa
+                .map(|msa| msa.host.trim().to_string())
+                .unwrap_or_default(),
+            reply_to: entry.reply_to_address.trim().to_string(),
+            gmail_default: entry.is_default,
+            gmail_signature: crate::signature::clean(&entry.signature),
         })
         .filter(|alias| is_address(&alias.address))
         .collect()
@@ -3239,17 +3265,19 @@ mod tests {
     }
 
     #[test]
-    fn send_as_lists_verified_addresses_other_than_the_accounts_own() {
+    fn send_as_lists_verified_addresses_and_the_accounts_own() {
         let listing: SendAsListing = serde_json::from_str(
             r#"{"sendAs":[
-                {"sendAsEmail":"luan@gmail.com","displayName":"","replyToAddress":"",
-                 "signature":"","isPrimary":true,"isDefault":true},
+                {"sendAsEmail":"luan@gmail.com","displayName":"","replyToAddress":"me@example.com",
+                 "signature":"<b>Luan</b>","isPrimary":true,"isDefault":false},
                 {"sendAsEmail":"hello@work.example","displayName":" Luan at Work ",
                  "isDefault":false,"treatAsAlias":true,"verificationStatus":"accepted",
                  "smtpMsa":{"host":"smtp.work.example","port":587}},
                 {"sendAsEmail":"waiting@example.com","displayName":"Waiting",
                  "verificationStatus":"pending"},
-                {"sendAsEmail":"no-name@example.com","verificationStatus":"accepted"},
+                {"sendAsEmail":"no-name@example.com","verificationStatus":"accepted",
+                 "replyToAddress":" replies@example.com ","isDefault":true,
+                 "signature":"<div>Best,<script>x()</script> No Name</div>"},
                 {"sendAsEmail":"not an address","verificationStatus":"accepted"}
             ]}"#,
         )
@@ -3258,17 +3286,41 @@ mod tests {
             send_as_aliases(listing),
             [
                 Alias {
+                    address: "luan@gmail.com".into(),
+                    source: AliasSource::Gmail,
+                    reply_to: "me@example.com".into(),
+                    gmail_signature: crate::signature::clean("<b>Luan</b>"),
+                    ..Alias::default()
+                },
+                Alias {
                     address: "hello@work.example".into(),
                     name: "Luan at Work".into(),
                     source: AliasSource::Gmail,
+                    relay: "smtp.work.example".into(),
+                    ..Alias::default()
                 },
                 Alias {
                     address: "no-name@example.com".into(),
                     name: String::new(),
                     source: AliasSource::Gmail,
+                    reply_to: "replies@example.com".into(),
+                    gmail_default: true,
+                    gmail_signature: crate::signature::clean(
+                        "<div>Best,<script>x()</script> No Name</div>"
+                    ),
+                    ..Alias::default()
                 },
             ]
         );
+        let signature = &send_as_aliases(
+            serde_json::from_str(
+                r#"{"sendAs":[{"sendAsEmail":"a@example.com","verificationStatus":"accepted",
+                "signature":"<div>Best,<script>x()</script> A</div>"}]}"#,
+            )
+            .unwrap(),
+        )[0]
+        .gmail_signature;
+        assert!(signature.contains("Best,") && !signature.contains("script"));
         let empty: SendAsListing = serde_json::from_str("{}").unwrap();
         assert!(send_as_aliases(empty).is_empty());
     }
