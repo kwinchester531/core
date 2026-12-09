@@ -1462,6 +1462,9 @@ pub struct Message {
     /// to self as received, and anything not known is false, so the account's picture shows
     /// on it only as `accounts::Held::Received` allows.
     pub own_copy: bool,
+    /// Not read yet: no copy of it that arrived is (the account's own Sent or Drafts copy never counts).
+    /// Set by the backend; a thread opens on these (`listing::Earlier::expanded`).
+    pub unread: bool,
 }
 
 /// `"Mira Kovač" <mira@example.com>` becomes `Mira Kovač`; a bare address stays as is.

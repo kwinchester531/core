@@ -4,6 +4,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- **`mail::Message` has a new field, `unread`.** A struct literal needs it.
+
+### Added
+- **A thread's unread messages open.** `mail::Message::unread` says a message is not read yet (no copy of it that arrived is seen: the account's own sent copy doesn't count, so mail to oneself is unread until read), from Gmail's UNREAD label, IMAP's \Seen flag or JMAP's `$seen`, and `Row::fill` comes with those `Earlier` messages `expanded`, so a conversation opens on what is new.
+
 ## [0.1.50] - 2026-12-09
 
 ### Added

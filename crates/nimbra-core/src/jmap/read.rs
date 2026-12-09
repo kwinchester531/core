@@ -88,6 +88,11 @@ impl Client {
                     message.timestamp_ms = email.received_ms;
                 }
                 message.own_copy = copies.iter().any(|copy| mailboxes.own_copy(copy));
+                // Unread: it arrived (a copy not the user's own, as mail to oneself has) and
+                // no such copy is seen.
+                let mut arrived = copies.iter().filter(|copy| !mailboxes.own_copy(copy));
+                message.unread = arrived.clone().next().is_some()
+                    && arrived.all(|copy| !copy.has(super::mapping::SEEN));
                 messages.push(message);
             }
         }
