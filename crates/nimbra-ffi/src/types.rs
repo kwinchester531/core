@@ -780,6 +780,9 @@ pub enum AvatarSourceId {
     /// The icon of the sender's organisation's website (not a personal mail provider's).
     /// The site sees the reader's IP address. Off by default.
     Website,
+    /// The same icon as Google's favicon service keeps it, for sites an app cannot reach
+    /// itself. Google sees the sender's domain and the reader's IP address. Off by default.
+    Google,
 }
 
 /// One source of sender pictures and whether it is asked (`Engine::avatar_sources`).
@@ -844,6 +847,7 @@ impl From<avatars::Source> for AvatarSourceId {
             avatars::Source::Business => AvatarSourceId::Business,
             avatars::Source::Gravatar => AvatarSourceId::Gravatar,
             avatars::Source::Website => AvatarSourceId::Website,
+            avatars::Source::Google => AvatarSourceId::Google,
         }
     }
 }
@@ -855,6 +859,7 @@ impl From<AvatarSourceId> for avatars::Source {
             AvatarSourceId::Business => avatars::Source::Business,
             AvatarSourceId::Gravatar => avatars::Source::Gravatar,
             AvatarSourceId::Website => avatars::Source::Website,
+            AvatarSourceId::Google => avatars::Source::Google,
         }
     }
 }

@@ -9405,6 +9405,11 @@ public enum AvatarSourceId: Equatable, Hashable {
      * The site sees the reader's IP address. Off by default.
      */
     case website
+    /**
+     * The same icon as Google's favicon service keeps it, for sites an app cannot reach
+     * itself. Google sees the sender's domain and the reader's IP address. Off by default.
+     */
+    case google
 
 
 
@@ -9434,6 +9439,8 @@ public struct FfiConverterTypeAvatarSourceId: FfiConverterRustBuffer {
         
         case 4: return .website
         
+        case 5: return .google
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -9456,6 +9463,10 @@ public struct FfiConverterTypeAvatarSourceId: FfiConverterRustBuffer {
         
         case .website:
             writeInt(&buf, Int32(4))
+        
+        
+        case .google:
+            writeInt(&buf, Int32(5))
         
         }
     }

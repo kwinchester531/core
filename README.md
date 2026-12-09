@@ -7,7 +7,7 @@
 Nimbra's mail engine, without any UI: Gmail, Microsoft and IMAP/SMTP accounts, MIME, server discovery, the
 encrypted on-device store, sending (undo send and send later), snooze and reminders, blocked senders, address
 suggestions, people search and the `with:` search word, Apple Contacts (handed over by the app), sender and
-account pictures (Apple Contacts, BIMI, Gravatar and website icons), signatures and preferences. Both Nimbra apps run it: the macOS app ([desktop](https://github.com/nimbra-mail/desktop))
+account pictures (Apple Contacts, BIMI, Gravatar, website icons and Google's copy of them), signatures and preferences. Both Nimbra apps run it: the macOS app ([desktop](https://github.com/nimbra-mail/desktop))
 as a Rust crate, and the iOS app ([ios](https://github.com/nimbra-mail/ios)) as a Swift package.
 
 Private by default: mail and sign-ins stay on the device. Secrets live only in the Keychain, the store is encrypted

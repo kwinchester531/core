@@ -2776,6 +2776,7 @@ pub(crate) mod tests {
                 source(AvatarSourceId::Business, true),
                 source(AvatarSourceId::Gravatar, false),
                 source(AvatarSourceId::Website, false),
+                source(AvatarSourceId::Google, false),
             ]
         );
         engine
@@ -2792,6 +2793,7 @@ pub(crate) mod tests {
                 source(AvatarSourceId::Apple, true),
                 source(AvatarSourceId::Business, true),
                 source(AvatarSourceId::Website, false),
+                source(AvatarSourceId::Google, false),
                 source(AvatarSourceId::Gravatar, true),
             ]
         );
@@ -2803,7 +2805,7 @@ pub(crate) mod tests {
             }
         );
         engine.set_avatar_sources(Vec::new()).unwrap();
-        assert_eq!(engine.avatar_sources().len(), 4);
+        assert_eq!(engine.avatar_sources().len(), 5);
     }
 
     #[test]
