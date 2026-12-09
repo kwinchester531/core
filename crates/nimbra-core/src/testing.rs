@@ -269,6 +269,7 @@ impl Provider for Fake {
             html: None,
             authenticity: Default::default(),
             own_copy: summary.labels.iter().any(|l| l == "SENT" || l == "DRAFT"),
+            unread: false,
             delivered_to: Vec::new(),
         }])
     }

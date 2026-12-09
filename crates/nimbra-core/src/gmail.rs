@@ -3019,6 +3019,7 @@ fn message_of(m: &RawMessage) -> Message {
             &crate::mail::Receiver::Gmail,
         ),
         own_copy: is_own_copy(&m.label_ids),
+        unread: m.label_ids.iter().any(|l| l == "UNREAD"),
         delivered_to: crate::mail::delivered_to(
             &m.headers("Delivered-To"),
             &m.headers("X-Original-To"),
@@ -3746,7 +3747,7 @@ mod tests {
     }
 
     #[test]
-    fn a_message_labelled_sent_or_draft_is_the_accounts_own_copy() {
+    fn a_message_s_labels_say_whether_it_is_the_accounts_own_copy_and_unread() {
         let message = |labels: &[&str]| {
             let raw: RawMessage = serde_json::from_value(serde_json::json!({
                 "id": "18c",
@@ -3766,6 +3767,11 @@ mod tests {
         assert!(!message(&["INBOX"]).own_copy);
         assert!(!message(&["INBOX", "UNREAD", "CATEGORY_PERSONAL"]).own_copy);
         assert!(!message(&[]).own_copy);
+        // Unread as Gmail labels it, mail to oneself too.
+        assert!(message(&["INBOX", "UNREAD"]).unread);
+        assert!(message(&["INBOX", "SENT", "UNREAD"]).unread);
+        assert!(!message(&["INBOX"]).unread);
+        assert!(!message(&["SENT"]).unread);
     }
 
     #[test]

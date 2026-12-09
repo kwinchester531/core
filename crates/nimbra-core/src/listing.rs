@@ -288,7 +288,8 @@ impl Row {
                 snippet: message.snippet,
                 blocks: message.blocks,
                 html: message.html,
-                expanded: false,
+                // Unread ones open, to be read at once.
+                expanded: message.unread,
             })
             .collect::<Vec<_>>()
             .into();
@@ -1386,6 +1387,7 @@ mod tests {
             html: html.map(str::to_string),
             authenticity: Default::default(),
             own_copy: false,
+            unread: sender == "Ben",
             delivered_to: Vec::new(),
         };
         let mut row = Row::default();
@@ -1398,6 +1400,9 @@ mod tests {
         // Newest first.
         assert_eq!(row.earlier[0].html, None);
         assert_eq!(row.earlier[1].html.as_deref(), Some("<p>first</p>"));
+        // An unread one comes open, a read one folded.
+        assert!(row.earlier[0].expanded);
+        assert!(!row.earlier[1].expanded);
         // And it stays fetched, with its HTML, once kept.
         let kept: Row = serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
         assert!(kept.loaded);
