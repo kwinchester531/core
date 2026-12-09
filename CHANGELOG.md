@@ -9,6 +9,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **IMAP asks the server for a preview the start of the text could not make.** When the first 2048 bytes of a message make a preview under 40 characters (an HTML page that starts with styles, a text version of only links) and the server offers PREVIEW (RFC 8970), its preview is asked for once, in the background, and kept when it is longer. The vendored imap-proto reads the `PREVIEW` fetch attribute; the desktop's `imap-proto` patch moves to the release with it. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **IMAP makes a short preview again from the start of the HTML version.** Where a message's preview is still under 40 characters (the server has no PREVIEW, or its preview is the same text version, as Dovecot's is) and its BODYSTRUCTURE has an HTML version, the first 32 KB of that version are fetched once, in the background, and the preview made from them is kept when it is longer. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
+### Fixed
+- **Lines drawn with characters stay out of plain-text previews.** Dividers and underlines a sender draws (`-----`, `=====`, `* *`) showed in list previews, sometimes filling them. `plain_preview` now leaves out words made only of `-=_*~#` three or more long, or of stars alone; a dash or number sign in a sentence (`Paris - Rome`, `#1991`) stays. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.46] - 2026-12-08
 
 ### Added
