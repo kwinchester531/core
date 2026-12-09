@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.49] - 2026-12-09
+
 ### Breaking
 - **`settings::Alias`, `settings::AccountRef` and `mail::Outgoing` have new fields.** A struct literal needs them: `own: Default::default()` for `AccountRef`, or `..Default::default()` for the others (`Alias` is `Default` now, as `Outgoing` was). The Swift API only gains fields, each with a default.
 
