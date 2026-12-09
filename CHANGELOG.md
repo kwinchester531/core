@@ -11,6 +11,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ### Fixed
 - **Lines drawn with characters stay out of plain-text previews.** Dividers and underlines a sender draws (`-----`, `=====`, `* *`) showed in list previews, sometimes filling them. `plain_preview` now leaves out words made only of `-=_*~#` three or more long, or of stars alone; a dash or number sign in a sentence (`Paris - Rome`, `#1991`) stays. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A site icon its page says is small is still tried.** A home page's icon link that says it is under 64 pixels was left out, but the size a page gives is not always the icon's (one says 32x32 for a 64-pixel icon), so a site whose `/favicon.ico` is missing showed no icon. Such links are now tried after `/favicon.ico`, and the icon itself must still be at least 32 pixels. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.46] - 2026-12-08
 
