@@ -3168,6 +3168,14 @@ impl Provider for Client {
             .filter(|(folder, ..)| matches!(folder.role, Role::Sent | Role::Drafts))
             .map(|(_, _, entry)| entry.message_id.clone())
             .collect();
+        // Whether each message that arrived (a copy outside Sent and Drafts, as mail to
+        // oneself has) was read: any of those copies seen, as `summary` has it.
+        let mut read: HashMap<String, bool> = HashMap::new();
+        for (folder, _, entry) in &copies {
+            if !matches!(folder.role, Role::Sent | Role::Drafts) {
+                *read.entry(entry.message_id.clone()).or_default() |= entry.seen;
+            }
+        }
         // One copy of each message: not the one in Trash when there is another.
         let mut chosen: BTreeMap<String, (Folder, u32, Entry)> = BTreeMap::new();
         for copy in copies {
@@ -3194,6 +3202,7 @@ impl Provider for Client {
                     message.timestamp_ms = entry.timestamp_ms;
                 }
                 message.own_copy = own.contains(&entry.message_id);
+                message.unread = read.get(&entry.message_id) == Some(&false);
                 messages.push(message);
             }
         }
@@ -7681,6 +7690,50 @@ mod live {
             .unwrap();
         assert_eq!(unseen, 0, "the Inbox copy is still unread on the server");
         assert!(!c.summary(&row.id, false).unwrap().unread);
+    }
+
+    /// A thread's messages say which are unread: by the \Seen flag of the copies that
+    /// arrived, so the user's own are unread only when sent to themselves.
+    #[test]
+    #[ignore]
+    fn live_a_threads_unread_messages_say_so() {
+        let user = format!("unread{}@example.org", std::process::id());
+        let c = client(&user);
+        put(&c, "INBOX", &mail("<u1@x>", "Plans", "", "First"), true);
+        let reply = "In-Reply-To: <u1@x>\r\nReferences: <u1@x>\r\n";
+        put(
+            &c,
+            "INBOX",
+            &mail("<u2@x>", "Re: Plans", reply, "Second"),
+            false,
+        );
+        put(
+            &c,
+            "Sent",
+            &mail("<u3@x>", "Re: Plans", reply, "Mine"),
+            false,
+        );
+        // Mail to oneself: read in Sent, unread in the Inbox.
+        let note = mail("<u4@x>", "Re: Plans", reply, "Note");
+        put(&c, "INBOX", &note, false);
+        put(&c, "Sent", &note, true);
+        let (rows, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let row = rows.iter().find(|r| r.subject.ends_with("Plans")).unwrap();
+        let unread: Vec<(String, bool)> = c
+            .thread(&row.id)
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.message_id, m.unread))
+            .collect();
+        assert_eq!(
+            unread,
+            [
+                ("<u1@x>".to_string(), false),
+                ("<u2@x>".to_string(), true),
+                ("<u3@x>".to_string(), false),
+                ("<u4@x>".to_string(), true)
+            ]
+        );
     }
 
     /// A server that keeps each message in one folder (as Zoho does), here Dovecot with the
