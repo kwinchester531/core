@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.52] - 2026-12-09
+
 ### Breaking
 - **`mail::Message` has a new field, `bin`.** A struct literal needs it.
 - **`MailThread` from a kept row has every message.** Those its mailbox sets aside are included, oldest first, each with its `bin`.
