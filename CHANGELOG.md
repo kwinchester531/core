@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.56] - 2026-12-10
+
 ### Added
 - **Forward as an attachment: `composing::Answer::ForwardAsAttachment`, `Message::key`, `Header::key` and `mail::ORIGINAL`.** A forward that carries the message exactly as it arrived, as a `message/rfc822` attachment named after its subject (`Attachment::original`, "Message.eml" without one), its own files inside it and nothing quoted; a message without a key is forwarded as before. `Message::key` and `Header::key` are the provider's id of the message (Gmail's message id, the IMAP or JMAP key), kept in the mail store and empty for a message kept before. `Provider::download` with the attachment id `mail::ORIGINAL` gives the raw message (Gmail asks for `format=raw`; IMAP and JMAP read it as they do for attachments), so a draft and a sent forward fetch it as they fetch kept files. A message attached goes as it is (`7bit`, or `8bit` for UTF-8, line ends made CRLF), never base64 as RFC 2046 asks; one that cannot (bytes that are not UTF-8, a line over 998 octets) goes as an `application/octet-stream` file. In the Swift API: `AnswerKind.forwardAsAttachment` and `MailMessage.key`.
 
