@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.54] - 2026-12-10
+
 ### Added
 - **`Provider::empty_bin`.** Empties Trash or Spam (`mail::Bin`): deletes everything in it for good, every page of it, and says how many it deleted. Gmail lists the folder's messages and deletes them 1000 a request (`messages.batchDelete`, which needs full mail access); IMAP flags each Trash or Junk folder's messages deleted and expunges them; JMAP destroys the mailbox's messages a read's worth at a time; other providers delete each conversation listed. At most `mail::MOST_EMPTIED` (100,000) at once. Thanks, [krzysztof-grobelny](https://github.com/krzysztof-grobelny), for the suggestion.
 - **`Provider::draft_exists`.** Whether Drafts still has a draft, for a composer to find out that it was sent or discarded elsewhere. Gmail asks with a light request; other providers read the draft.
