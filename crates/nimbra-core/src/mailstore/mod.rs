@@ -1373,6 +1373,7 @@ fn read_row(
         && snippet == kept.summary.snippet
         && count as usize == kept.summary.message_count
         && let Ok(content) = serde_json::from_slice::<Content>(&data)
+        && content.binned_as(&kept.summary.message_labels)
     {
         let listed_in = listed.listed_in;
         content.fill(&mut listed);
@@ -1629,6 +1630,27 @@ impl Content {
         row.latest_sender = self.latest_sender;
         row.latest_snippet = self.latest_snippet;
         row.loaded = true;
+    }
+
+    /// Whether its messages are in Trash and Spam as the row's labels have them now: a
+    /// message moved in or out since they were kept (a reply trashed after the rest) would
+    /// be set aside where it is not. True when the labels do not say (`message_labels`).
+    fn binned_as(&self, message_labels: &[Vec<String>]) -> bool {
+        let key = |bin: Option<mail::Bin>| bin.map_or(0, |bin| bin as u8 + 1);
+        let mut kept: Vec<u8> = self
+            .earlier
+            .iter()
+            .chain(&self.aside)
+            .map(|m| key(m.header.bin))
+            .chain([key(self.header.bin)])
+            .collect();
+        let mut now: Vec<u8> = message_labels
+            .iter()
+            .map(|labels| key(mail::Bin::of_labels(labels)))
+            .collect();
+        kept.sort_unstable();
+        now.sort_unstable();
+        kept.len() != now.len() || kept == now
     }
 
     /// Its people and text, for the search index.
