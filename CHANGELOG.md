@@ -4,6 +4,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.55] - 2026-12-10
+
 ### Added
 - **`Provider::unread_elsewhere` and `listing::unread_elsewhere`.** Unread conversations in the user's own folders and labels that are not also in the inbox, never Spam, Trash, Sent, Drafts, Archive, All Mail or the Blocked label: for a Dock badge that counts mail a filter files away. Gmail counts a search of the user's labels (`is:unread has:userlabels -in:inbox -in:sent -in:drafts`), a request per 500; IMAP adds up its own folders' unread (STATUS), and on Gmail's IMAP servers runs the same search in All Mail; JMAP asks the server for the total in one query. Thanks, [KSDaemon](https://github.com/KSDaemon), for the suggestion.
 - **`settings::BadgeCount` and `Settings::badge_count`.** Whether the badge counts the inboxes (the default, also for settings kept before) or every folder; kept in settings backups.
