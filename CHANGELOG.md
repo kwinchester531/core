@@ -10,6 +10,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **`notifying::badge`.** The badge's number for a `BadgeCount`: `inbox_badge`, plus each connected account's `unread_elsewhere` for `AllFolders`.
 - **`Changes::new_unread_elsewhere`, `settings::NotifyAbout` and `Provider::watch_elsewhere`.** New unread mail a filter or rule files into the user's own folders and labels, not in the inbox, for notifications about every folder: never Spam, Trash, Sent, Drafts, Archive or Blocked, and a thread new in the inbox too is only the inbox's. Gmail reads it from the labels of each message added; IMAP from its own folders' new mail, and while `watch_elsewhere` is on it asks each of them for new mail (STATUS UIDNEXT) on every look instead of every five minutes; JMAP from the mailboxes of each message created. The IMAP index kept before reads as it was. `Settings::notify_about` is `Inbox` by default and kept in backups. Thanks, [KSDaemon](https://github.com/KSDaemon), for the suggestion.
 
+### Fixed
+- **A conversation opened from Trash or Spam no longer hides a message moved there later.** `mailstore::page` reused a conversation's kept messages while its snippet and count were unchanged, so a reply trashed after the rest still said it was not in Trash and was set aside as "1 message not in Trash". Kept messages are now used only while their Trash and Spam places agree with the row's labels; otherwise the conversation is read again. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ### Breaking
 - `mail::Provider` has a new required method, `unread_elsewhere`. Nothing outside the crate implements the trait.
 

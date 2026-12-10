@@ -351,6 +351,42 @@ fn a_kept_conversation_shows_in_each_mailbox_what_that_mailbox_shows() {
 }
 
 #[test]
+fn a_conversation_whose_reply_is_trashed_too_is_read_again() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX", "TRASH"], 1_000)]);
+    {
+        let mut threads = fake.threads.lock().unwrap();
+        threads[0].message_count = 2;
+        threads[0].message_labels = vec![vec!["TRASH".into()], vec!["INBOX".into()]];
+    }
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    page(&*fake, &db, View::Trash, None, None, 10).unwrap();
+    let mut old = fake.thread("a").unwrap().remove(0);
+    old.timestamp_ms = 500;
+    old.bin = Some(crate::mail::Bin::Trash);
+    let mut reply = fake.thread("a").unwrap().remove(0);
+    reply.bin = None;
+    assert!(db.keep_thread("a", vec![old, reply]).unwrap());
+    // The reply goes to Trash too: the kept messages, made while it was in the inbox, would
+    // say it is not in Trash.
+    db.relabel("a", &["TRASH"], &["INBOX"]).unwrap();
+    assert!(!db.thread("a").unwrap().unwrap().loaded);
+    // A change that moves nothing in or out of Trash keeps them.
+    let mut old = fake.thread("a").unwrap().remove(0);
+    old.timestamp_ms = 500;
+    old.bin = Some(crate::mail::Bin::Trash);
+    let mut reply = fake.thread("a").unwrap().remove(0);
+    reply.bin = Some(crate::mail::Bin::Trash);
+    assert!(db.keep_thread("a", vec![old, reply]).unwrap());
+    db.relabel("a", &["STARRED"], &[]).unwrap();
+    let trash = db.page(View::Trash, None, None, 10).unwrap().rows.remove(0);
+    assert!(trash.loaded);
+    assert!(trash.aside.is_empty());
+    assert_eq!(trash.thread.as_deref(), Some("2"));
+    remove_db(&db);
+}
+
+#[test]
 fn a_thread_kept_with_its_messages_opens_from_the_store_until_it_changes() {
     let db = MailStore::temp();
     let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
