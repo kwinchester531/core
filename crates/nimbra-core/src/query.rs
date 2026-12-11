@@ -535,11 +535,13 @@ impl Query {
                 What::To(who) => found(people(row, Field::To, who)),
                 What::Cc(who) => found(people(row, Field::Cc, who)),
                 What::Bcc(who) => found(people(row, Field::Bcc, who)),
-                What::With(who) => found(
-                    [Field::From, Field::To, Field::Cc]
-                        .iter()
-                        .any(|f| people(row, *f, who)),
-                ),
+                // A whole address, as the servers find it.
+                What::With(who) => found(headers(row).any(|h| {
+                    std::iter::once(&h.from)
+                        .chain(&h.to)
+                        .chain(&h.cc)
+                        .any(|p| p.address.eq_ignore_ascii_case(who))
+                })),
                 What::Subject(words) => {
                     Some(row.subject.to_lowercase().contains(&words.to_lowercase()))
                 }
