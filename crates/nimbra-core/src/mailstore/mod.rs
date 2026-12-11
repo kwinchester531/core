@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::listing::{self, Earlier, Header, Row};
 use crate::mail::{self, Summary, View};
+use crate::query::{Query, Term, What};
 use crate::rich::Block;
 use crate::store::{DbKey, Store};
 
@@ -443,26 +444,44 @@ impl MailStore {
         Ok(found.map(|(_, row)| row))
     }
 
-    /// The kept threads that have every word of `query` (in the subject, the people or
-    /// the text, any case and accents, words starting so), newest first. Blocking (disk).
-    pub fn search(&self, query: &str, count: usize) -> Result<Vec<Row>> {
-        let Some(matching) = fts_query(query) else {
+    /// The kept threads a search surely finds (`Query::matches`), newest first: its words
+    /// from the index (in the subject, the people or the text, any case and accents, words
+    /// starting so), the rest from each row. `label` is the id of a label (`in:`) by its
+    /// name. Nothing when the kept mail cannot answer it (`can_search`). Blocking (disk).
+    pub fn search(
+        &self,
+        query: &Query,
+        count: usize,
+        label: impl Fn(&str) -> Option<String>,
+    ) -> Result<Vec<Row>> {
+        let Some((matching, rest)) = fts_query(query) else {
             return Ok(Vec::new());
         };
-        self.read(move |db| {
+        // More than asked for: some may not be found in the end.
+        let asked = count.saturating_mul(4);
+        let rows = self.read(move |db| {
             let mut statement = db.prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM search s JOIN threads t ON t.rowid = s.rowid
                  LEFT JOIN contents c ON c.thread = t.rowid
                  WHERE search MATCH ?1 ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2"
             ))?;
             let rows = statement
-                .query_map(params![matching, count as i64], |row| {
+                .query_map(params![matching, asked as i64], |row| {
                     read_row(row, false, None)
                 })?
                 .map(|row| row.map(|(_, row)| row))
                 .collect::<rusqlite::Result<Vec<Row>>>()?;
             Ok(rows)
-        })
+        })?;
+        let today = crate::query::today();
+        Ok(rows
+            .into_iter()
+            .filter(|row| {
+                rest.is_empty()
+                    || rest.matches(row, &crate::query::haystack(row), today, &label) == Some(true)
+            })
+            .take(count)
+            .collect())
     }
 
     /// How many threads are kept, and how many with their messages. Blocking (disk).
@@ -1681,20 +1700,70 @@ impl Content {
     }
 }
 
-/// Builds an FTS5 query from the words typed: each a quoted string (quotes doubled), any
-/// word starting so, all of them; a `with:` word (`mail::people_search_query`), its
-/// address among the thread's people. Never the words as syntax.
-fn fts_query(query: &str) -> Option<String> {
+/// Whether the kept mail can answer a search (`MailStore::search`): it has words to look up
+/// in the index (a word, a phrase, `with:`, `from:`, `to:`, `cc:` or `subject:`), and none
+/// it could only guess at (a word in an `OR` with other kinds of words).
+pub fn can_search(query: &Query) -> bool {
+    fts_query(query).is_some()
+}
+
+/// An FTS5 query for a search's words, and the rest of the search, for each row found: each
+/// word a quoted string (quotes doubled), any word starting so, all of them (`OR` between
+/// words as typed, `NOT` before those left out); the people and subject words as words in
+/// those columns, to narrow it. Never the words as syntax. `None` when nothing narrows it
+/// (it would read every row) or a word sits in an `OR` with other kinds.
+fn fts_query(query: &Query) -> Option<(String, Query)> {
     let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
-    let words: Vec<String> = query
-        .split_whitespace()
-        .take(SEARCH_WORDS)
-        .map(|word| match mail::with_address(word) {
-            Some(Ok(address)) => format!("people : {}", quoted(address)),
-            _ => format!("{}*", quoted(word)),
-        })
-        .collect();
-    (!words.is_empty()).then(|| words.join(" "))
+    let word = |term: &Term| match &term.what {
+        What::Text(text) if !term.not => Some(format!("{}*", quoted(text))),
+        What::With(address) if !term.not => Some(format!("people : {}", quoted(address))),
+        _ => None,
+    };
+    let mut all = Vec::new();
+    let mut left_out = Vec::new();
+    let mut rest = Query::default();
+    if query.groups.len() > SEARCH_WORDS {
+        return None;
+    }
+    for group in &query.groups {
+        let words: Vec<String> = group.0.iter().filter_map(word).collect();
+        if words.len() == group.0.len() {
+            all.push(match words.as_slice() {
+                [one] => one.clone(),
+                _ => format!("({})", words.join(" OR ")),
+            });
+            continue;
+        }
+        match group.0.as_slice() {
+            [
+                Term {
+                    not: true,
+                    what: What::Text(text),
+                },
+            ] => {
+                left_out.push(format!("{}*", quoted(text)));
+                continue;
+            }
+            [Term { not: false, what }] => match what {
+                What::From(v) | What::To(v) | What::Cc(v) => {
+                    all.push(format!("people : {}*", quoted(v)));
+                }
+                What::Subject(v) => all.push(format!("subject : {}*", quoted(v))),
+                _ => {}
+            },
+            terms if terms.iter().any(|t| matches!(t.what, What::Text(_))) => return None,
+            _ => {}
+        }
+        rest.groups.push(group.clone());
+    }
+    if all.is_empty() {
+        return None;
+    }
+    let mut matching = all.join(" ");
+    for word in left_out {
+        matching = format!("{matching} NOT {word}");
+    }
+    Some((matching, rest))
 }
 
 #[cfg(test)]

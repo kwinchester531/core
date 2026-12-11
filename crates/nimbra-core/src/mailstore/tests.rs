@@ -33,6 +33,16 @@ fn inbox(count: usize) -> Arc<Fake> {
     fake
 }
 
+impl MailStore {
+    /// `search` for what was typed: nothing when it is no search.
+    fn typed(&self, text: &str, count: usize) -> Result<Vec<Row>> {
+        match Query::parse(text) {
+            Ok(query) => self.search(&query, count, |_| None),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+}
+
 fn ids(rows: &[Row]) -> Vec<String> {
     rows.iter().filter_map(|r| r.id.clone()).collect()
 }
@@ -425,11 +435,11 @@ fn search_finds_words_in_the_subject_people_and_text() {
     fake.threads.lock().unwrap()[0].subject = "Invoice for März".into();
     page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
     db.keep_thread("b", fake.thread("b").unwrap()).unwrap();
-    assert_eq!(ids(&db.search("invoice marz", 10).unwrap()), ["a"]);
-    assert_eq!(ids(&db.search("Inv", 10).unwrap()), ["a"]);
-    assert_eq!(ids(&db.search("body", 10).unwrap()), ["b"]);
-    assert_eq!(ids(&db.search("b@example.com", 10).unwrap()), ["b"]);
-    assert_eq!(db.search("Sender", 10).unwrap().len(), 2);
+    assert_eq!(ids(&db.typed("invoice marz", 10).unwrap()), ["a"]);
+    assert_eq!(ids(&db.typed("Inv", 10).unwrap()), ["a"]);
+    assert_eq!(ids(&db.typed("body", 10).unwrap()), ["b"]);
+    assert_eq!(ids(&db.typed("b@example.com", 10).unwrap()), ["b"]);
+    assert_eq!(db.typed("Sender", 10).unwrap().len(), 2);
     // Words are words, never the index's syntax.
     for odd in [
         "\"",
@@ -439,26 +449,32 @@ fn search_finds_words_in_the_subject_people_and_text() {
         "NEAR(",
         "'); DROP TABLE threads; --",
     ] {
-        db.search(odd, 10).unwrap();
+        db.typed(odd, 10).unwrap();
     }
-    assert!(db.search("   ", 10).unwrap().is_empty());
+    assert!(db.typed("   ", 10).unwrap().is_empty());
     // A `with:` word finds the threads its address was in, as a whole address.
-    assert_eq!(ids(&db.search("with:a@example.com", 10).unwrap()), ["a"]);
+    assert_eq!(ids(&db.typed("with:a@example.com", 10).unwrap()), ["a"]);
+    assert_eq!(ids(&db.typed("WITH:\"B@Example.com\"", 10).unwrap()), ["b"]);
     assert_eq!(
-        ids(&db.search("WITH:\"B@Example.com\"", 10).unwrap()),
-        ["b"]
-    );
-    assert_eq!(
-        ids(&db.search("with:a@example.com invoice", 10).unwrap()),
+        ids(&db.typed("with:a@example.com invoice", 10).unwrap()),
         ["a"]
     );
-    assert!(db.search("with:a@example.com body", 10).unwrap().is_empty());
-    assert!(db.search("with:example.com", 10).unwrap().is_empty());
+    assert!(db.typed("with:a@example.com body", 10).unwrap().is_empty());
+    assert!(db.typed("with:example.com", 10).unwrap().is_empty());
+    // Search words: OR, a word left out, and the rest from each row.
+    assert_eq!(ids(&db.typed("invoice OR body", 10).unwrap()), ["a", "b"]);
+    assert_eq!(ids(&db.typed("sender -invoice", 10).unwrap()), ["b"]);
+    assert_eq!(ids(&db.typed("subject:invoice", 10).unwrap()), ["a"]);
+    assert!(db.typed("invoice is:starred", 10).unwrap().is_empty());
+    assert!(db.typed("invoice in:trash", 10).unwrap().is_empty());
+    // What the index cannot narrow is not guessed at.
+    assert!(!can_search(&Query::parse("is:unread").unwrap()));
+    assert!(!can_search(&Query::parse("invoice OR is:unread").unwrap()));
     // A deleted thread is not found.
     fake.threads.lock().unwrap().retain(|t| t.id != "a");
     changed(&fake, &["a"]);
     sync(&*fake, &db, &[]).unwrap();
-    assert!(db.search("invoice", 10).unwrap().is_empty());
+    assert!(db.typed("invoice", 10).unwrap().is_empty());
     remove_db(&db);
 }
 
@@ -470,7 +486,7 @@ fn a_with_search_finds_who_wrote_before_the_last_message() {
         .senders
         .insert(0, "ana@example.org".into());
     page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
-    assert_eq!(ids(&db.search("with:ana@example.org", 10).unwrap()), ["a"]);
+    assert_eq!(ids(&db.typed("with:ana@example.org", 10).unwrap()), ["a"]);
     remove_db(&db);
 }
 
@@ -689,7 +705,7 @@ fn a_shorter_window_prunes_rows_messages_and_search_but_never_drafts() {
     db.set_window(Window::OneYear).unwrap();
     assert_eq!(db.counts().unwrap(), (2, 0));
     assert!(db.thread("old").unwrap().is_none());
-    assert!(db.search("old", 10).unwrap().is_empty());
+    assert!(db.typed("old", 10).unwrap().is_empty());
     assert_eq!(
         ids(&db.page(View::Drafts, None, None, 10).unwrap().rows),
         ["draft"]
@@ -728,7 +744,7 @@ fn drafts_are_never_pruned_by_the_window_or_the_budget() {
     let drafts = db.page(View::Drafts, None, None, 10).unwrap();
     assert_eq!(ids(&drafts.rows), ["draft"]);
     assert!(drafts.rows[0].loaded);
-    assert_eq!(ids(&db.search("Body", 10).unwrap()), ["draft"]);
+    assert_eq!(ids(&db.typed("Body", 10).unwrap()), ["draft"]);
     assert!(db.thread("mail").unwrap().is_none());
     // A sync naming an old draft keeps it too.
     fake.change("draft", Change::Star).unwrap();
@@ -1044,7 +1060,7 @@ fn a_threads_authenticity_is_kept_and_read_back() {
         read(&db.page(View::Inbox, None, None, 10).unwrap().rows),
         want
     );
-    assert_eq!(read(&db.search("Subject", 10).unwrap()), want);
+    assert_eq!(read(&db.typed("Subject", 10).unwrap()), want);
     // A row changed through the feed keeps what the server now says.
     fake.offline.store(false, Ordering::SeqCst);
     fake.threads.lock().unwrap()[1].authenticity = Authenticity::Pass;

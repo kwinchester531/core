@@ -44,6 +44,7 @@ use crate::mail::{
     Offline, Outgoing, OutgoingFile, Person, Provider, RateLimited, SavedDraft, SearchCount,
     SignedOut, Summary, View,
 };
+use crate::query::{Flag, Place, Query, Term, What};
 use crate::servers::{Secret, Security, Servers};
 use crate::store::Store;
 use crate::tls::{self, TlsStream};
@@ -2109,19 +2110,19 @@ impl Client {
         }
     }
 
-    /// Search with IMAP SEARCH: words in the text, and from:, to:, with:, subject:,
-    /// is:unread, is:starred as Gmail has them. Gmail's own words (`label:`, `category:`)
-    /// are left out; a search of nothing else finds nothing here. Gmail's servers (an app
-    /// password) are given the words as typed, all of its search with them (`gmail_search`).
+    /// Search with IMAP SEARCH (`imap_criteria`) in the folders its `in:` words name, or
+    /// every folder but Trash, Spam and Drafts (`search_places`). Gmail's servers (an app
+    /// password) are asked in Gmail's own words, all of its search with them.
     fn search(&self, connection: &mut Connection, query: &str) -> Result<Vec<Summary>> {
-        let Some(criteria) = self.criteria(query)? else {
+        let query = Query::parse(query)?;
+        let Some(criteria) = self.criteria(&query)? else {
             return Ok(Vec::new());
         };
-        let folders = self.view_folders(connection, View::Search, None)?;
+        let folders = self.search_places(connection, &query)?;
         let all = self.label_folders(connection)?;
         self.ensure_indexed(connection, &all)?;
         let (threads, matches) = self.search_folders(connection, &folders, &criteria)?;
-        self.remember_total(criteria, matches);
+        self.remember_total(query.to_string(), matches);
         Ok(self
             .rows(&all, false)
             .into_iter()
@@ -2129,15 +2130,104 @@ impl Client {
             .collect())
     }
 
-    /// The SEARCH criteria for the words typed: Gmail's own servers take its search words
-    /// as they are typed (`gmail_search`), others what IMAP has of them
-    /// (`search_criteria`). `None` when nothing IMAP can search for was typed.
-    fn criteria(&self, query: &str) -> Result<Option<String>> {
-        if self.servers.is_gmail() {
-            Ok(Some(gmail_search(query)?))
-        } else {
-            search_criteria(query)
+    /// The SEARCH criteria for a search: Gmail's own servers take its search words
+    /// (`Query::gmail`), others what IMAP has of them (`imap_criteria`). `None` when
+    /// nothing IMAP can search for was typed.
+    fn criteria(&self, query: &Query) -> Result<Option<String>> {
+        if query.is_empty() {
+            return Ok(None);
         }
+        if self.servers.is_gmail() {
+            let today = crate::query::today();
+            Ok(Some(gmail_search(
+                &query.gmail(today, crate::query::midnight),
+            )?))
+        } else {
+            imap_criteria(query, crate::query::today())
+        }
+    }
+
+    /// The folders a search looks in: those its `in:` words name (a word of several joined
+    /// by OR: any of them; several words: those all name), less those `-in:` leaves out.
+    /// Without any, every folder but Trash, Spam and Drafts, as Gmail searches (Gmail's
+    /// servers: All Mail). A name is a folder's path ("Work/Clients"), any case.
+    fn search_places(&self, connection: &mut Connection, query: &Query) -> Result<Vec<Folder>> {
+        let folders = self.folders(connection)?;
+        let gmail = self.gmail_way(&folders).is_some();
+        let hierarchy = self.hierarchy.lock().unwrap().clone();
+        let of = |place: &Place| -> Vec<Folder> {
+            let role = match place {
+                Place::Inbox => Role::Inbox,
+                Place::Sent => Role::Sent,
+                Place::Drafts => Role::Drafts,
+                Place::Trash => Role::Trash,
+                Place::Spam => Role::Junk,
+                // Gmail's: All Mail, less the inbox (in its words).
+                Place::Done if gmail => Role::All,
+                Place::Done => Role::Archive,
+                Place::Anywhere => {
+                    return folders
+                        .iter()
+                        .filter(|f| {
+                            !gmail || matches!(f.role, Role::All | Role::Trash | Role::Junk)
+                        })
+                        .cloned()
+                        .collect();
+                }
+                Place::Named(name) => {
+                    return folders
+                        .iter()
+                        .filter(|f| {
+                            f.role == Role::Label
+                                && hierarchy.path(&f.name).eq_ignore_ascii_case(name)
+                        })
+                        .cloned()
+                        .collect();
+                }
+            };
+            folders.iter().filter(|f| f.role == role).cloned().collect()
+        };
+        let mut chosen: Option<Vec<Folder>> = None;
+        let mut left_out = Vec::new();
+        for group in &query.groups {
+            match group.0.as_slice() {
+                [
+                    Term {
+                        not: true,
+                        what: What::In(place),
+                    },
+                ] => left_out.extend(of(place)),
+                terms
+                    if terms
+                        .iter()
+                        .all(|t| !t.not && matches!(t.what, What::In(_))) =>
+                {
+                    let these: Vec<Folder> = terms
+                        .iter()
+                        .filter_map(|t| match &t.what {
+                            What::In(place) => Some(of(place)),
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect();
+                    chosen = Some(match chosen {
+                        None => these,
+                        Some(before) => before
+                            .into_iter()
+                            .filter(|f| these.iter().any(|t| t.name == f.name))
+                            .collect(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let mut found = match chosen {
+            Some(chosen) => chosen,
+            None => self.view_folders(connection, View::Search, None)?,
+        };
+        found.retain(|f| !left_out.iter().any(|out: &Folder| out.name == f.name));
+        found.dedup_by(|a, b| a.name == b.name);
+        Ok(found)
     }
 
     /// How many messages match `criteria` in the folders a search looks in, as `search`
@@ -2145,13 +2235,13 @@ impl Client {
     /// and the number of UIDs found. Nothing is fetched or indexed. Not ESEARCH's
     /// `RETURN (COUNT)`: the IMAP library cannot read an ESEARCH answer and gives up
     /// before the command's end, which leaves the connection out of step.
-    fn count(&self, connection: &mut Connection, criteria: &str) -> Result<usize> {
-        let folders = self.view_folders(connection, View::Search, None)?;
+    fn count(&self, connection: &mut Connection, query: &Query, criteria: &str) -> Result<usize> {
+        let folders = self.search_places(connection, query)?;
         let counts = self.each_folder(connection, &folders, |connection, folder| {
             Ok(Self::search_uids(connection, folder, criteria)?.len())
         })?;
         let matches = counts.into_iter().sum();
-        self.remember_total(criteria.to_string(), matches);
+        self.remember_total(query.to_string(), matches);
         Ok(matches)
     }
 
@@ -3138,12 +3228,13 @@ impl Provider for Client {
         if query.trim().is_empty() {
             return Ok(Some(SearchCount::NONE));
         }
-        let Some(criteria) = self.criteria(query)? else {
+        let query = Query::parse(query)?;
+        let Some(criteria) = self.criteria(&query)? else {
             return Ok(Some(SearchCount::NONE));
         };
-        let results = match self.kept_total(&criteria) {
+        let results = match self.kept_total(&query.to_string()) {
             Some(total) => total,
-            None => self.with(true, |connection| self.count(connection, &criteria))?,
+            None => self.with(true, |connection| self.count(connection, &query, &criteria))?,
         };
         Ok(Some(SearchCount {
             results,
@@ -5168,104 +5259,84 @@ fn quote(text: &str) -> Result<String> {
     ))
 }
 
-/// IMAP SEARCH criteria from the words typed, all of which must match: from:, to:, cc:,
-/// bcc:, with: (From, To or Cc), subject:, is:unread, is:read, is:starred, has:attachment,
-/// newer_than: and older_than: (as Gmail's: 7d, 2w, 3m, 1y), and plain words (in the
-/// text). Words only Gmail has (`gmail_only`) are left out; `None` when nothing else was
-/// typed.
-fn search_criteria(query: &str) -> Result<Option<String>> {
-    search_criteria_on(query, chrono::Local::now().date_naive())
-}
-
-/// How far back `newer_than:` and `older_than:` reach: a count of days (d), weeks (w),
-/// months (m) or years (y) before `today`.
-fn days_back(value: &str, today: chrono::NaiveDate) -> Option<chrono::NaiveDate> {
-    let unit = value.chars().last()?.to_ascii_lowercase();
-    let count: u32 = value[..value.len() - 1].parse().ok()?;
-    match unit {
-        'd' => today.checked_sub_days(chrono::Days::new(count.into())),
-        'w' => today.checked_sub_days(chrono::Days::new(u64::from(count) * 7)),
-        'm' => today.checked_sub_months(chrono::Months::new(count)),
-        'y' => today.checked_sub_months(chrono::Months::new(count.checked_mul(12)?)),
-        _ => None,
+/// IMAP SEARCH criteria for a search (`query`): from:, to:, cc:, bcc:, with: (From, To or
+/// Cc), subject:, is:unread, is:read, is:starred, has:attachment, filename: (a message with
+/// files that has the name in it), dates (the day it arrived), words and phrases (in the
+/// text), each of them left out with NOT, either of two with OR. `in:` is where it looks
+/// (`search_places`). A group with a word IMAP has nothing for (Gmail's own) is left out,
+/// so more is found, never less; `None` when nothing is left and no folder was named
+/// (`ALL` when one was: everything there).
+fn imap_criteria(query: &Query, today: chrono::NaiveDate) -> Result<Option<String>> {
+    let key = |what: &What| -> Result<Option<String>> {
+        let date = |key: &str, when: &crate::query::When| {
+            when.day(today)
+                .map(|day| format!("{key} {}", day.format("%-d-%b-%Y")))
+        };
+        Ok(Some(match what {
+            What::Text(text) => format!("TEXT {}", quote(text)?),
+            What::From(v) => format!("FROM {}", quote(v)?),
+            What::To(v) => format!("TO {}", quote(v)?),
+            What::Cc(v) => format!("CC {}", quote(v)?),
+            What::Bcc(v) => format!("BCC {}", quote(v)?),
+            What::Subject(v) => format!("SUBJECT {}", quote(v)?),
+            // From, To or Cc: IMAP's OR takes two keys, so two of them nest.
+            What::With(address) => {
+                let address = quote(address)?;
+                format!("OR OR FROM {address} TO {address} CC {address}")
+            }
+            What::Is(Flag::Unread) => "UNSEEN".to_string(),
+            What::Is(Flag::Read) => "SEEN".to_string(),
+            What::Is(Flag::Starred) => "FLAGGED".to_string(),
+            // IMAP has no criterion for it: a message with files is multipart/mixed.
+            What::Attachment => ATTACHED.to_string(),
+            What::Filename(name) => format!("({ATTACHED} TEXT {})", quote(name)?),
+            // As IMAP writes dates (1-Feb-2026).
+            What::Since(when) => return Ok(date("SINCE", when)),
+            What::Before(when) => return Ok(date("BEFORE", when)),
+            What::In(_) | What::Gmail(_) => return Ok(None),
+        }))
+    };
+    let mut parts = Vec::new();
+    'groups: for group in &query.groups {
+        let mut keys = Vec::new();
+        for term in &group.0 {
+            let Some(found) = key(&term.what)? else {
+                continue 'groups;
+            };
+            keys.push(if term.not {
+                format!("NOT {found}")
+            } else {
+                found
+            });
+        }
+        // Either of several: OR takes two, so they nest.
+        if let Some(either) = keys
+            .into_iter()
+            .rev()
+            .reduce(|right, left| format!("OR {left} {right}"))
+        {
+            parts.push(either);
+        }
     }
+    Ok(if !parts.is_empty() {
+        Some(parts.join(" "))
+    } else {
+        query.has_place().then(|| "ALL".to_string())
+    })
 }
 
-/// A search on Gmail's own IMAP servers: the words as typed, Gmail's whole search syntax,
-/// through its X-GM-RAW criterion. Each run of spaces or line breaks is one space, so no
-/// line break reaches the command.
+/// What tells a message with files attached (`imap_criteria`).
+const ATTACHED: &str = "HEADER Content-Type \"multipart/mixed\"";
+
+/// A search on Gmail's own IMAP servers: Gmail's search words (`Query::gmail`, or the
+/// app's own), through its X-GM-RAW criterion. Each run of spaces or line breaks is one
+/// space, so no line break reaches the command.
 fn gmail_search(query: &str) -> Result<String> {
     let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
-    if query.is_empty() || query.len() > 500 {
+    if query.is_empty() || query.len() > 2 * crate::query::MAX_LEN {
         bail!("Type something to search for.");
     }
-    Ok(format!(
-        "X-GM-RAW {}",
-        quote(&crate::mail::gmail_query(&query)?)?
-    ))
-}
-
-/// Gmail's search words that IMAP has nothing for: its labels, categories and mailboxes,
-/// sizes, file names, and the `is:` and `has:` other than those IMAP can answer.
-fn gmail_only(key: &str, value: &str) -> bool {
-    match key {
-        "in" | "label" | "category" | "filename" | "larger" | "smaller" | "size" | "after"
-        | "before" | "older" | "newer" | "deliveredto" | "list" | "rfc822msgid" | "around" => true,
-        "is" => !["unread", "read", "starred"]
-            .iter()
-            .any(|known| value.eq_ignore_ascii_case(known)),
-        "has" => !value.eq_ignore_ascii_case("attachment"),
-        _ => false,
-    }
-}
-
-fn search_criteria_on(query: &str, today: chrono::NaiveDate) -> Result<Option<String>> {
-    let query = query.trim();
-    if query.is_empty() || query.len() > 500 {
-        bail!("Type something to search for.");
-    }
-    let mut parts = Vec::new();
-    for word in query.split_whitespace() {
-        // From, To or Cc: IMAP's OR takes two keys, so two of them nest.
-        if let Some(address) = crate::mail::with_address(word) {
-            let address = quote(address?)?;
-            parts.push(format!("OR OR FROM {address} TO {address} CC {address}"));
-            continue;
-        }
-        let (key, value) = word.split_once(':').unwrap_or(("", word));
-        let value = value.trim_matches('"');
-        let key = key.to_ascii_lowercase();
-        if gmail_only(&key, value) {
-            continue;
-        }
-        let part = match key.as_str() {
-            "from" => format!("FROM {}", quote(value)?),
-            "to" => format!("TO {}", quote(value)?),
-            "cc" => format!("CC {}", quote(value)?),
-            "bcc" => format!("BCC {}", quote(value)?),
-            // IMAP has no criterion for it: a message with files is multipart/mixed.
-            "has" if value.eq_ignore_ascii_case("attachment") => {
-                "HEADER Content-Type \"multipart/mixed\"".to_string()
-            }
-            // Dates as IMAP writes them (1-Feb-2026); a date it cannot read is plain text.
-            "newer_than" | "older_than" if days_back(value, today).is_some() => {
-                let date = days_back(value, today).unwrap_or(today);
-                let since = key.eq_ignore_ascii_case("newer_than");
-                format!(
-                    "{} {}",
-                    if since { "SINCE" } else { "BEFORE" },
-                    date.format("%-d-%b-%Y")
-                )
-            }
-            "subject" => format!("SUBJECT {}", quote(value)?),
-            "is" if value.eq_ignore_ascii_case("unread") => "UNSEEN".to_string(),
-            "is" if value.eq_ignore_ascii_case("read") => "SEEN".to_string(),
-            "is" if value.eq_ignore_ascii_case("starred") => "FLAGGED".to_string(),
-            _ => format!("TEXT {}", quote(word.trim_matches('"'))?),
-        };
-        parts.push(part);
-    }
-    Ok((!parts.is_empty()).then(|| parts.join(" ")))
+    Ok(format!("X-GM-RAW {}", quote(&query)?))
 }
 
 /// The Message-ID header of a raw message.
@@ -5764,7 +5835,7 @@ mod tests {
     fn an_empty_search_counts_nothing_without_a_command() {
         // The client cannot connect: any command would fail.
         let c = offline_client();
-        for query in ["", "   ", "label:work"] {
+        for query in ["", "   ", "from:", "category:social"] {
             assert_eq!(c.search_count(query).unwrap(), Some(SearchCount::NONE));
         }
     }
@@ -6257,6 +6328,21 @@ mod tests {
         assert!(!is_thread_id("../../etc"));
     }
 
+    /// The criteria for what was typed (`imap_criteria`).
+    fn search_criteria_on(text: &str, today: chrono::NaiveDate) -> Result<Option<String>> {
+        imap_criteria(&Query::parse(text)?, today)
+    }
+
+    fn search_criteria(text: &str) -> Result<Option<String>> {
+        search_criteria_on(text, crate::query::today())
+    }
+
+    /// X-GM-RAW for what was typed.
+    fn gmail_typed(text: &str) -> Result<String> {
+        let query = Query::parse(text)?;
+        gmail_search(&query.gmail(crate::query::today(), crate::query::midnight))
+    }
+
     #[test]
     fn search_words_cannot_carry_a_command() {
         assert_eq!(
@@ -6316,12 +6402,12 @@ mod tests {
     #[test]
     fn gmail_is_searched_as_typed() {
         assert_eq!(
-            gmail_search("label:work  category:promotions \"big sale\"").unwrap(),
+            gmail_typed("label:work  category:promotions \"big sale\"").unwrap(),
             "X-GM-RAW \"label:work category:promotions \\\"big sale\\\"\""
         );
-        let typed = gmail_search("x\r\nA1 DELETE INBOX").unwrap();
+        let typed = gmail_typed("x\r\nA1 DELETE INBOX").unwrap();
         assert!(!typed.contains(['\r', '\n']));
-        assert!(gmail_search(" \n ").is_err());
+        assert!(gmail_typed(" \n ").is_err());
     }
 
     #[test]
@@ -6375,10 +6461,10 @@ mod tests {
     #[test]
     fn gmail_over_imap_turns_with_into_gmail_words() {
         assert_eq!(
-            gmail_search("with:ana@example.com label:work").unwrap(),
+            gmail_typed("with:ana@example.com label:work").unwrap(),
             "X-GM-RAW \"{from:ana@example.com to:ana@example.com cc:ana@example.com} label:work\""
         );
-        assert!(gmail_search("with:a}OR{@example.com").is_err());
+        assert!(gmail_typed("with:a}OR{@example.com").is_err());
     }
 
     #[test]
@@ -6403,7 +6489,8 @@ mod tests {
         );
         // Nothing IMAP can search for: no criteria at all, rather than every message.
         assert_eq!(criteria("category:promotions"), None);
-        assert_eq!(criteria("label:a larger:5M"), None);
+        // A folder named: everything in it (`search_places`).
+        assert_eq!(criteria("label:a larger:5M").as_deref(), Some("ALL"));
         // Other words with a colon are still words.
         assert_eq!(criteria("re:").as_deref(), Some("TEXT \"re:\""));
         assert_eq!(
