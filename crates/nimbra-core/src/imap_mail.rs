@@ -2119,7 +2119,13 @@ impl Client {
             return Ok(Vec::new());
         };
         let folders = self.search_places(connection, &query)?;
-        let all = self.label_folders(connection)?;
+        // Trash and Spam too, when the search looks there.
+        let mut all = self.label_folders(connection)?;
+        for folder in &folders {
+            if !all.iter().any(|f| f.name == folder.name) {
+                all.push(folder.clone());
+            }
+        }
         self.ensure_indexed(connection, &all)?;
         let (threads, matches) = self.search_folders(connection, &folders, &criteria)?;
         self.remember_total(query.to_string(), matches);
@@ -8536,6 +8542,68 @@ mod live {
 
     /// The IMAP commands one search costs, with the index warm and cold: a SELECT and a
     /// SEARCH for each folder searched that has mail, and a FETCH only for what is new.
+    /// Search words on a real server: where to look (`in:`), what to leave out, either of
+    /// two, a phrase, flags and dates, each finding what it says.
+    #[test]
+    #[ignore]
+    fn live_search_words_find_what_they_say() {
+        let user = format!("w{}@example.org", std::process::id());
+        let c = client(&user);
+        c.with(false, |c| {
+            c.session.create("Work")?;
+            c.session.create("Work/Clients")?;
+            Ok(())
+        })
+        .unwrap();
+        let from_ben = |m: String| m.replace("Ana <ana@example.com>", "Ben <ben@example.com>");
+        put(
+            &c,
+            "INBOX",
+            &mail("<w1@x>", "Invoice March", "", "Please pay the big invoice."),
+            false,
+        );
+        put(
+            &c,
+            "INBOX",
+            &from_ben(mail("<w2@x>", "Lunch", "", "A big lunch.")),
+            true,
+        );
+        put(
+            &c,
+            "Work/Clients",
+            &mail("<w3@x>", "Contract", "", "Invoice attached."),
+            true,
+        );
+        put(
+            &c,
+            "Trash",
+            &mail("<w4@x>", "Old invoice", "", "Gone."),
+            true,
+        );
+        let found = |query: &str| {
+            let (rows, _) = c.threads_page(View::Search, Some(query), 20, None).unwrap();
+            let mut subjects: Vec<String> = rows.into_iter().map(|r| r.subject).collect();
+            subjects.sort();
+            subjects
+        };
+        assert_eq!(found("invoice"), ["Contract", "Invoice March"]);
+        assert_eq!(found("in:\"work/clients\" invoice"), ["Contract"]);
+        assert_eq!(found("in:inbox"), ["Invoice March", "Lunch"]);
+        assert_eq!(found("big -from:ana"), ["Lunch"]);
+        assert_eq!(found("\"big invoice\""), ["Invoice March"]);
+        assert_eq!(found("from:ana OR from:ben subject:lunch"), ["Lunch"]);
+        assert_eq!(found("is:unread"), ["Invoice March"]);
+        assert_eq!(found("in:trash invoice"), ["Old invoice"]);
+        assert_eq!(
+            found("in:anywhere invoice"),
+            ["Contract", "Invoice March", "Old invoice"]
+        );
+        assert_eq!(found("invoice -in:inbox"), ["Contract"]);
+        assert!(found("in:nowhere").is_empty());
+        assert!(found("before:2020 invoice").is_empty());
+        assert_eq!(found("after:2020 in:inbox"), ["Invoice March", "Lunch"]);
+    }
+
     #[test]
     #[ignore]
     fn live_search_round_trips() {
@@ -8647,7 +8715,7 @@ mod live {
         // Nothing IMAP can search for, or nothing at all: none, exactly, with no command.
         let before = commands_sent(&c);
         assert_eq!(
-            c.search_count("label:work").unwrap(),
+            c.search_count("category:work").unwrap(),
             Some(SearchCount::NONE)
         );
         assert_eq!(c.search_count("  ").unwrap(), Some(SearchCount::NONE));
