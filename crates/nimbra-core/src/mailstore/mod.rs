@@ -353,13 +353,13 @@ impl MailStore {
     }
 
     /// Forgets every thread kept (Settings › clear kept mail), after the writes handed over
-    /// before. The database and its key stay.
+    /// before. The database, its key and its window stay.
     pub fn clear_soon(&self) {
         self.write_soon(|tx| {
             tx.execute_batch(
                 "DELETE FROM search; DELETE FROM members; DELETE FROM contents;
                  DELETE FROM threads; DELETE FROM mailboxes; DELETE FROM listed;
-                 DELETE FROM state WHERE key <> 'imported';",
+                 DELETE FROM state WHERE key NOT IN ('imported', 'window');",
             )?;
             Ok(())
         });

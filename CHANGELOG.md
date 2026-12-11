@@ -10,6 +10,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **The window is the only limit on what is kept.** Messages no longer have a cap of 1 GB per account (`CONTENT_BUDGET` is gone): inside "Keep mail on this Mac for", everything stays. `MailStore::size_on_disk` says how much room an account's mail takes.
 
 ### Fixed
+- **Clearing the mail kept on the device keeps its window.** `MailStore::clear_soon` forgot it too, so the fill went back a year (the default) until the next launch.
 - **On an IMAP server without All Mail, the fill keeps mail in every folder.** All Mail read only the first 66 folders, so mail in the others was never kept on the device, opened offline or found by search there.
 
 ## [0.1.59] - 2026-12-11

@@ -516,8 +516,11 @@ fn listed_rows_go_with_the_window_and_when_kept_mail_is_cleared() {
     // Older than the window: not kept in the first place.
     db.keep_listed_soon(vec![listed("older", now - 500 * DAY, &["INBOX"])]);
     assert_eq!(found(&db, &["older"]), [false]);
+    db.set_window(Window::TwoYears).unwrap();
     db.clear_soon();
     assert_eq!(found(&db, &["new", "draft"]), [false, false]);
+    // The window stays: what comes down again is kept to it.
+    assert_eq!(db.window().unwrap(), Window::TwoYears);
     remove_db(&db);
 }
 
