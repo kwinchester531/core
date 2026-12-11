@@ -1908,7 +1908,14 @@ impl Client {
                 .filter(|f| Some(f.label().as_str()) == label_id)
                 .cloned()
                 .collect(),
-            View::Starred | View::AllMail | View::Search => capped(
+            // A search looks in every folder, however many: one left out would hide what
+            // it holds. Only those with a match are indexed (`search_folder`).
+            View::Search => folders
+                .iter()
+                .filter(|f| !matches!(f.role, Role::Trash | Role::Junk | Role::Drafts))
+                .cloned()
+                .collect(),
+            View::Starred | View::AllMail => capped(
                 &folders
                     .iter()
                     .filter(|f| !matches!(f.role, Role::Trash | Role::Junk | Role::Drafts))
@@ -2119,14 +2126,21 @@ impl Client {
             return Ok(Vec::new());
         };
         let folders = self.search_places(connection, &query)?;
-        // Trash and Spam too, when the search looks there.
-        let mut all = self.label_folders(connection)?;
+        // A row's labels: every folder indexed so far but Trash and Junk (Gmail's servers:
+        // its own few), and Trash and Spam too when the search looks there. None is indexed
+        // for this: a large account's folders would take minutes the first time.
+        let every = self.folders(connection)?;
+        let mut all = self.gmail_way(&every).unwrap_or_else(|| {
+            every
+                .into_iter()
+                .filter(|f| !matches!(f.role, Role::Trash | Role::Junk))
+                .collect()
+        });
         for folder in &folders {
             if !all.iter().any(|f| f.name == folder.name) {
                 all.push(folder.clone());
             }
         }
-        self.ensure_indexed(connection, &all)?;
         let (threads, matches) = self.search_folders(connection, &folders, &criteria)?;
         self.remember_total(query.to_string(), matches);
         Ok(self
@@ -2411,6 +2425,12 @@ impl Client {
     ) -> Result<(Vec<String>, usize)> {
         let found = Self::search_uids(connection, folder, criteria)?;
         let matches = found.len();
+        // Indexed first when something is found there (its index is all or nothing), and
+        // left as it is when nothing is.
+        if matches == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        self.ensure_indexed(connection, std::slice::from_ref(folder))?;
         let mut found: Vec<u32> = found.into_iter().collect();
         found.sort_unstable();
         let found = &found[found.len().saturating_sub(SEARCH_MATCHES)..];
@@ -8552,9 +8572,15 @@ mod live {
         c.with(false, |c| {
             c.session.create("Work")?;
             c.session.create("Work/Clients")?;
+            // More folders than the rows ever look in (`capped`): a search still looks.
+            for n in 0..MAX_LABEL_FOLDERS + 10 {
+                c.session.create(format!("Pile {n:02}"))?;
+            }
             Ok(())
         })
         .unwrap();
+        let last = format!("Pile {:02}", MAX_LABEL_FOLDERS + 9);
+        put(&c, &last, &mail("<w5@x>", "Needle", "", "Found it."), true);
         let from_ben = |m: String| m.replace("Ana <ana@example.com>", "Ben <ben@example.com>");
         put(
             &c,
@@ -8586,6 +8612,16 @@ mod live {
             subjects.sort();
             subjects
         };
+        assert_eq!(found("needle"), ["Needle"]);
+        // Only the folder with a match was indexed for it.
+        let indexed = |name: &str| c.state.lock().unwrap().folders.contains_key(name);
+        assert!(indexed(&last), "the folder with a match");
+        assert!(!indexed("Pile 00"), "a folder without one");
+        // And what it found opens.
+        let (rows, _) = c
+            .threads_page(View::Search, Some("needle"), 20, None)
+            .unwrap();
+        assert_eq!(c.thread(&rows[0].id).unwrap()[0].message_id, "<w5@x>");
         assert_eq!(found("invoice"), ["Contract", "Invoice March"]);
         assert_eq!(found("in:\"work/clients\" invoice"), ["Contract"]);
         assert_eq!(found("in:inbox"), ["Invoice March", "Lunch"]);
