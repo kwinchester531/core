@@ -314,16 +314,18 @@ answered "too many requests". `quota.rs` keeps the limit on this side:
   is done.
 - **Controls**: `Backfill::start(client, db, pace)` (a thread of its own),
   `pause`/`resume`, `stop` (ends the thread; the cursor stays), `progress()` (threads
-  kept, oldest date reached, whether the rows are all kept, how many threads are still
-  without their messages, done, paused, the last error), `backfill_step(client, db)` (one
-  step, for an app that schedules it itself) and `backfill_progress(db)`.
+  kept, oldest date reached, whether the rows are all kept, how many threads are kept
+  with their messages and how many still without, done, paused, the last error),
+  `backfill_step(client, db)` (one step, for an app that schedules it itself) and
+  `backfill_progress(db)`.
 
 ## Retention and disk use
 
 **The window** (`Window`, the setting "Keep mail on this Mac for"): `ThreeMonths`,
 `SixMonths`, `OneYear` (the default), `TwoYears`, `FiveYears`, `Everything`.
 `MailStore::window()` and `set_window(window)` read and change it. It is kept in the
-database. `Window::ALL` lists the choices in order for the Settings row.
+database. `Window::ALL` lists the choices in order for the Settings row. Each account
+has its own (`Settings::keep_mail_of`): the one chosen for it, else `Settings::keep_mail`.
 
 - A thread is kept when its latest message is inside the window, so a thread with any
   message inside it is kept whole. Drafts are kept whatever their age. The outbox,

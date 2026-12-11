@@ -107,7 +107,8 @@ pub struct Progress {
     pub oldest_ms: Option<i64>,
     /// All Mail's rows are kept back to the window or the account's oldest mail.
     pub listed: bool,
-    /// Threads kept without their messages yet.
+    /// Threads kept with their messages, and without them yet.
+    pub with_messages: u64,
     pub without_messages: u64,
     /// Both: every thread back to the window is kept with its messages.
     pub done: bool,
@@ -156,7 +157,7 @@ fn step(
                     Extended::More => Step::More,
                     // The messages next, if any thread is without them.
                     Extended::End | Extended::AtWindow(_) => {
-                        if without_messages(db)? > 0 {
+                        if message_counts(db)?.1 > 0 {
                             Step::More
                         } else {
                             Step::Done
@@ -240,17 +241,10 @@ fn waits(error: &anyhow::Error) -> bool {
         || rate_limited(error)
 }
 
-/// Threads kept without their messages. Blocking (disk).
-fn without_messages(db: &MailStore) -> Result<u64> {
-    db.read(|db| {
-        let count: i64 = db.query_row(
-            "SELECT count(*) FROM threads t
-             WHERE NOT EXISTS (SELECT 1 FROM contents c WHERE c.thread = t.rowid)",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(count.max(0) as u64)
-    })
+/// Threads kept with their messages, and without them. Blocking (disk).
+fn message_counts(db: &MailStore) -> Result<(u64, u64)> {
+    let (threads, with) = db.counts()?;
+    Ok((with, threads.saturating_sub(with)))
 }
 
 /// How far the fill is, from the store (also when no job runs). Blocking (disk).
@@ -279,11 +273,12 @@ pub fn progress(db: &MailStore) -> Result<Progress> {
         return Ok(Progress::default());
     };
     let (threads, oldest_ms, listed) = listed;
-    let without_messages = without_messages(db)?;
+    let (with_messages, without_messages) = message_counts(db)?;
     Ok(Progress {
         threads: threads.max(0) as u64,
         oldest_ms,
         listed,
+        with_messages,
         without_messages,
         done: listed && without_messages == 0,
         ..Default::default()
@@ -394,6 +389,7 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
             control.progress.threads = now.threads;
             control.progress.oldest_ms = now.oldest_ms;
             control.progress.listed = now.listed;
+            control.progress.with_messages = now.with_messages;
             control.progress.without_messages = now.without_messages;
             control.progress.done = now.done;
         }
