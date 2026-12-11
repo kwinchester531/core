@@ -543,7 +543,7 @@ fn a_change_made_here_shows_in_every_kept_mailbox_at_once() {
 }
 
 #[test]
-fn a_mailbox_listed_later_has_the_threads_already_kept() {
+fn a_mailbox_never_listed_opens_from_the_store_once_all_mail_is_filled() {
     let db = MailStore::temp();
     let now = now_ms();
     let fake = Fake::new("me@example.com");
@@ -555,14 +555,22 @@ fn a_mailbox_listed_later_has_the_threads_already_kept() {
         };
         fake.add(Fake::thread(&format!("t{n}"), labels, now - n * 60_000));
     }
-    // All Mail filled all the way.
+    // Before the fill has All Mail, a label never listed is the server's to list.
+    assert!(
+        db.page(View::Label(0), Some("Label_1"), None, 20)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    // All Mail filled all the way: the label opens from the store, the server not asked.
     while backfill_step(&*fake, &db).unwrap() == Step::More {}
-    // The label: its first page from the server, the rest from the store.
-    page(&*fake, &db, View::Label(0), Some("Label_1"), None, 20).unwrap();
     fake.offline.store(true, Ordering::SeqCst);
     let kept = db.page(View::Label(0), Some("Label_1"), None, 500).unwrap();
     assert_eq!(kept.rows.len(), 60);
     assert!(kept.end);
+    let first = page(&*fake, &db, View::Label(0), Some("Label_1"), None, 20).unwrap();
+    assert_eq!(first.rows.len(), 20);
+    assert!(!first.fetched);
     remove_db(&db);
 }
 

@@ -421,7 +421,16 @@ impl MailStore {
             Some(cursor) => Some(Cursor::parse(cursor)?),
             None => None,
         };
-        self.read(move |db| stored_page(db, &name, view, after, count))
+        let read = |name: String| self.read(move |db| stored_page(db, &name, view, after, count));
+        let stored = read(name.clone())?;
+        if after.is_none() && stored.rows.is_empty() && stored.at_edge {
+            let label_id = label_id.map(String::from);
+            let named = name.clone();
+            if self.write(move |tx| adopt(tx, &named, view, label_id.as_deref()))? {
+                return read(name);
+            }
+        }
+        Ok(stored)
     }
 
     /// A thread as kept: its row, with its messages when they are kept and still current.
@@ -1040,6 +1049,26 @@ fn add_mailbox(
         }
     }
     Ok(added)
+}
+
+/// Starts keeping a mailbox never listed from what the store has, as far down as All
+/// Mail, when it is part of All Mail and the fill has All Mail down to the window: it
+/// opens without the server, and `sync` keeps it up to date. Whether it did.
+fn adopt(tx: &Transaction, name: &str, view: View, label_id: Option<&str>) -> Result<bool> {
+    if !in_all_mail(view) || names_recipient(view) || mailbox(tx, name)?.is_some() {
+        return Ok(false);
+    }
+    let Some(all) = mailbox(tx, &listing::record(View::AllMail, None))? else {
+        return Ok(false);
+    };
+    let at_window = all.at_window
+        && cutoff_of(tx)?.is_some_and(|cutoff| all.edge.is_none_or(|e| cutoff >= e.timestamp_ms));
+    if all.stale || !(all.complete || at_window) {
+        return Ok(false);
+    }
+    add_mailbox(tx, name, view, label_id)?;
+    set_edge(tx, name, all.edge, None, all.complete, all.at_window)?;
+    Ok(true)
 }
 
 fn set_edge(
