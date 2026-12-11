@@ -4,6 +4,13 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Changed
+- **The background fill keeps every thread's messages, not only its row.** Once All Mail is kept down to the window, `Backfill` (and `backfill_step`) fetches the messages of each thread kept without them, ten a step, newest first, and keeps them: a thread opens at once, offline too, and `MailStore::search` finds the words in its messages, not only its subject, people and preview. On IMAP it uses the background connection, so opening a message never waits behind it. `Progress` says how far it is (`listed`, `without_messages`).
+- **The window is the only limit on what is kept.** Messages no longer have a cap of 1 GB per account (`CONTENT_BUDGET` is gone): inside "Keep mail on this Mac for", everything stays. `MailStore::size_on_disk` says how much room an account's mail takes.
+
+### Fixed
+- **On an IMAP server without All Mail, the fill keeps mail in every folder.** All Mail read only the first 66 folders, so mail in the others was never kept on the device, opened offline or found by search there.
+
 ## [0.1.59] - 2026-12-11
 
 ### Added
