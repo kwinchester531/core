@@ -209,11 +209,12 @@ fn keep_messages(
             continue;
         };
         let messages = match client.thread(&id) {
-            Ok(messages) => messages,
+            Ok(messages) if !messages.is_empty() => messages,
             // Offline, signed out, the rate limit, a pause: the step stops, to go on later.
             Err(error) if waits(&error) => return Err(error),
-            // Gone from the server, or a message it cannot read: passed over.
-            Err(_) => {
+            // Gone from the server (IMAP answers it with no messages), or a message it
+            // cannot read: passed over, never kept as a thread without messages.
+            _ => {
                 passed.insert(id);
                 continue;
             }

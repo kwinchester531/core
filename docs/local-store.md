@@ -338,10 +338,11 @@ has its own (`Settings::keep_mail_of`): the one chosen for it, else `Settings::k
   and moves each mailbox past it up to the window (`at_window`, the token found again
   from the top).
 - Inside the window everything is kept, messages too, however much room they take: the
-  window is the one limit, so a choice of "Everything" keeps everything.
-  `MailStore::size_on_disk()` says how much the database takes, for the app to show.
+  window is the one limit, so a choice of "Everything" keeps everything. The app shows
+  how much the account's folder takes (`Store::size_on_disk`).
 - Rows: about 1 KB each with the index, so 100,000 threads is about 100 MB.
-- Not done yet: `VACUUM` after a large prune (SQLite reuses the freed pages meanwhile).
+- A shorter window, like a clear, rebuilds the database without its free pages
+  (`VACUUM`, on the writer), so the space it says it frees is given back.
 
 ## Migration
 
@@ -441,7 +442,7 @@ the Swift bindings regenerated then.
 - Not refetching a row whose Gmail `historyId` has not moved: `Provider::threads_page`
   already skips those inside the Gmail client (its row cache); the store does not keep
   the id yet.
-- The IMAP index moving into the database; the FFI calls; `VACUUM`.
+- The IMAP index moving into the database; the FFI calls.
 
 ## Decisions
 

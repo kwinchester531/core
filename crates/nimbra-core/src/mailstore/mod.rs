@@ -467,7 +467,14 @@ impl MailStore {
         };
         let read = |name: String| self.read(move |db| stored_page(db, &name, view, after, count));
         let stored = read(name.clone())?;
-        if after.is_none() && stored.rows.is_empty() && stored.at_edge {
+        // Only a mailbox that can be adopted takes a write (Trash, Spam, Sent and Drafts
+        // are opened often and never are).
+        if after.is_none()
+            && stored.rows.is_empty()
+            && stored.at_edge
+            && in_all_mail(view)
+            && !names_recipient(view)
+        {
             let label_id = label_id.map(String::from);
             let named = name.clone();
             if self.write(move |tx| adopt(tx, &named, view, label_id.as_deref()))? {

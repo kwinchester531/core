@@ -668,14 +668,18 @@ fn the_fill_keeps_every_threads_messages_newest_first_after_the_rows() {
     assert!(!db.thread("t24").unwrap().unwrap().loaded);
     // One gone from the server meanwhile is passed over; offline, the step waits.
     locked(&fake.threads).retain(|t| t.id != "t24");
+    // One the server answers with no messages (IMAP's way) is passed over too, never kept
+    // as a thread without messages.
+    locked(&fake.empty_threads).push("t23".into());
     fake.offline.store(true, Ordering::SeqCst);
     assert!(backfill_step(&*fake, &db).is_err());
     assert_eq!(db.counts().unwrap().1, backfill::THREADS_A_STEP as u64);
     fake.offline.store(false, Ordering::SeqCst);
     while backfill_step(&*fake, &db).unwrap() == Step::More {}
-    assert_eq!(db.counts().unwrap(), (25, 24));
+    assert_eq!(db.counts().unwrap(), (25, 23));
+    assert!(!db.thread("t23").unwrap().unwrap().loaded);
     // Search finds the words in every message kept.
-    assert_eq!(db.search("Body", 30).unwrap().len(), 24);
+    assert_eq!(db.search("Body", 30).unwrap().len(), 23);
     remove_db(&db);
 }
 
