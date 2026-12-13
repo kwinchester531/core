@@ -34,6 +34,12 @@ pub struct Settings {
     pub original_view: bool,
     /// Show remote images in the original view.
     pub load_images: bool,
+    /// Show images in the reader (the Mac app's native view). Off, the reader leaves every
+    /// image out (and fetches none) for plain reading; a strip offers them per conversation.
+    pub reader_images: bool,
+    /// Senders whose remote images load although `load_images` is off: addresses and
+    /// domains in lower case (`remote_images`), for messages that passed DMARC.
+    pub images_from: Vec<String>,
     /// In dark theme, give light emails a dark page in the original view.
     pub dark_emails: bool,
     /// Light, dark, or follow the system.
@@ -109,10 +115,14 @@ pub struct Settings {
     /// languages never break an older one.
     #[serde(default)]
     pub language: Option<String>,
-    /// "Keep mail on this Mac for": how long each account's mail database keeps mail and
-    /// how far back the background fill goes (`MailStore::set_window` with it). One year
-    /// unless chosen (settings kept before it too).
+    /// "Keep mail on this Mac for": how long an account's mail database keeps mail and how
+    /// far back the background fill goes (`MailStore::set_window` with it), for every
+    /// account without one of its own in `keep_mail_for`. One year unless chosen (settings
+    /// kept before it too).
     pub keep_mail: crate::mailstore::Window,
+    /// "Keep mail on this Mac for", chosen for one account: by account id. Read and change
+    /// it through `keep_mail_of` and `set_keep_mail_of`.
+    pub keep_mail_for: std::collections::HashMap<String, crate::mailstore::Window>,
     /// Where sender pictures come from, in the order they are asked (`avatars::Source`), each
     /// on or off. Always whole (`avatars::normalize`): read it as is, change it through
     /// `set_avatar_sources`.
@@ -124,6 +134,12 @@ pub struct Settings {
     /// newer version added reads as missing.
     #[serde(deserialize_with = "known_actions")]
     pub notification_actions: Vec<NotificationAction>,
+    /// The buttons a conversation's row in the list shows under the pointer, in
+    /// `RowButton::ALL`'s order and at most `MAX_ROW_BUTTONS`: Done, Snooze and Remind me
+    /// unless chosen. Change it through `set_row_button`; one a newer version added reads as
+    /// missing.
+    #[serde(deserialize_with = "known_row_buttons")]
+    pub row_buttons: Vec<RowButton>,
     /// Picture lookups ask 1.1.1.1 over HTTPS rather than the network's resolver. On
     /// unless turned off.
     pub secure_dns: bool,
@@ -141,8 +157,9 @@ pub struct AvatarSourceSetting {
     pub enabled: bool,
 }
 
-/// The interface sizes on offer, in percent.
-pub const ZOOM_STEPS: [u16; 4] = [90, 100, 110, 125];
+/// The interface sizes on offer, in percent. The app may offer fewer where the larger ones
+/// would not fit the screen.
+pub const ZOOM_STEPS: [u16; 6] = [90, 100, 110, 125, 150, 175];
 
 fn full_size() -> u16 {
     100
@@ -217,6 +234,59 @@ fn known_actions<'de, D: serde::Deserializer<'de>>(
     Ok(NotificationAction::ALL
         .into_iter()
         .filter(|action| kept.contains(action))
+        .collect())
+}
+
+/// A button on a conversation's row in the list (`Settings::row_buttons`), acting on that
+/// conversation alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RowButton {
+    /// Mark done (Move to inbox where it is done already).
+    Done,
+    Snooze,
+    /// Remind me if there is no reply.
+    Remind,
+    /// Mark as read or unread, whichever it is not.
+    Read,
+    /// Star or unstar.
+    Star,
+    /// Move to Trash.
+    Trash,
+    /// Report spam.
+    Spam,
+}
+
+impl RowButton {
+    /// Every button, in the order a row shows them.
+    pub const ALL: [Self; 7] = [
+        Self::Done,
+        Self::Snooze,
+        Self::Remind,
+        Self::Read,
+        Self::Star,
+        Self::Trash,
+        Self::Spam,
+    ];
+}
+
+/// The most buttons a row shows: more would cover its sender and subject.
+pub const MAX_ROW_BUTTONS: usize = 4;
+
+/// The row buttons kept, without any this version does not know (a newer one's) or twice,
+/// in `RowButton::ALL`'s order, at most `MAX_ROW_BUTTONS`.
+fn known_row_buttons<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<RowButton>, D::Error> {
+    let kept: Vec<serde_json::Value> = Deserialize::deserialize(deserializer)?;
+    let kept: Vec<RowButton> = kept
+        .into_iter()
+        .filter_map(|value| serde_json::from_value(value).ok())
+        .collect();
+    Ok(RowButton::ALL
+        .into_iter()
+        .filter(|button| kept.contains(button))
+        .take(MAX_ROW_BUTTONS)
         .collect())
 }
 
@@ -325,6 +395,15 @@ pub struct AccountRef {
     /// replaced at every refresh, as its aliases are.
     #[serde(default, skip_serializing_if = "OwnSendAs::is_empty")]
     pub own: OwnSendAs,
+    /// What the user calls the account ("Work"), shown instead of its address where
+    /// accounts are listed (the sidebar); empty shows the address. Never sent: mail goes
+    /// out with `name`. Set with `set_nickname`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nickname: String,
+    /// The account's colour (`#rrggbb`, one of `label_colors::PALETTE`), which tints what is
+    /// selected while it is shown; None for the app's own. Set with `set_color`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 /// What Gmail keeps for an account's own address in "Send mail as", as `Alias` has for
@@ -469,6 +548,29 @@ impl AccountRef {
     /// alias's name is: one line, no control characters, not too long, trimmed.
     pub fn set_name(&mut self, name: &str) {
         self.name = alias_name(name);
+    }
+
+    /// Sets what the account is called where accounts are listed, kept as its name is (one
+    /// line, no control characters, not too long, trimmed); empty shows the address.
+    pub fn set_nickname(&mut self, nickname: &str) {
+        self.nickname = alias_name(nickname);
+    }
+
+    /// The account as listed: its nickname, else its address.
+    pub fn shown_name(&self) -> &str {
+        if self.nickname.is_empty() {
+            &self.email
+        } else {
+            &self.nickname
+        }
+    }
+
+    /// Sets the account's colour: one of `label_colors::PALETTE`, or None for the app's
+    /// own. Anything else is taken as None.
+    pub fn set_color(&mut self, color: Option<&str>) {
+        self.color = color
+            .and_then(crate::label_colors::normalize)
+            .filter(|c| crate::label_colors::PALETTE.iter().any(|(_, p)| p == c));
     }
 
     /// Who a message is from, for `Outgoing::from`: the alias it was written from
@@ -693,6 +795,8 @@ impl Default for Settings {
             notifications: true,
             original_view: true,
             load_images: true,
+            reader_images: true,
+            images_from: Vec::new(),
             dark_emails: true,
             theme: ThemeChoice::System,
             theme_colors: ThemeColors::Nimbra,
@@ -725,9 +829,11 @@ impl Default for Settings {
             interface_zoom: full_size(),
             language: None,
             keep_mail: crate::mailstore::Window::default(),
+            keep_mail_for: Default::default(),
             avatar_sources: crate::avatars::normalize(&[]),
             notification_pictures: true,
             notification_actions: vec![NotificationAction::Archive, NotificationAction::MarkRead],
+            row_buttons: vec![RowButton::Done, RowButton::Snooze, RowButton::Remind],
             secure_dns: true,
             label_colors: Default::default(),
         }
@@ -777,8 +883,66 @@ impl Settings {
             .collect();
     }
 
+    /// Shows `button` on the list's rows, or not, keeping `RowButton::ALL`'s order. Turning
+    /// one on when `MAX_ROW_BUTTONS` are shown already does nothing; whether it is shown
+    /// after is returned.
+    pub fn set_row_button(&mut self, button: RowButton, on: bool) -> bool {
+        let shown = self.row_buttons.contains(&button);
+        if on && !shown && self.row_buttons.len() >= MAX_ROW_BUTTONS {
+            return false;
+        }
+        let mut kept = std::mem::take(&mut self.row_buttons);
+        kept.retain(|b| *b != button);
+        if on {
+            kept.push(button);
+        }
+        self.row_buttons = RowButton::ALL
+            .into_iter()
+            .filter(|b| kept.contains(b))
+            .collect();
+        on
+    }
+
     pub fn set_avatar_sources(&mut self, sources: &[AvatarSourceSetting]) {
         self.avatar_sources = crate::avatars::normalize(sources);
+    }
+
+    /// Whether a message from `address`, of this `authenticity`, shows its remote images:
+    /// every message's do with `load_images` on, else those of senders in `images_from`
+    /// (`remote_images::trusted`: never for mail that failed DMARC).
+    pub fn loads_images_from(
+        &self,
+        address: &str,
+        authenticity: crate::mail::Authenticity,
+    ) -> bool {
+        self.load_images || crate::remote_images::trusted(&self.images_from, address, authenticity)
+    }
+
+    /// Always loads the remote images of `address`, or with `whole_domain` of everyone at its
+    /// domain: the entry added (or there already), `None` when it is not an address or the
+    /// list is full (`remote_images::MAX_ENTRIES`).
+    pub fn always_load_images(&mut self, address: &str, whole_domain: bool) -> Option<String> {
+        let entry = crate::remote_images::entry(address, whole_domain)?;
+        if !self.images_from.contains(&entry) {
+            if self.images_from.len() >= crate::remote_images::MAX_ENTRIES {
+                return None;
+            }
+            self.images_from.push(entry.clone());
+        }
+        Some(entry)
+    }
+
+    /// Takes `entry` (an address or a domain, as `images_from` keeps it) off the list.
+    pub fn forget_images_from(&mut self, entry: &str) {
+        let entry = crate::remote_images::clean(entry);
+        self.images_from.retain(|e| Some(e) != entry.as_ref());
+    }
+
+    /// Takes off the list every entry that lets `address`'s images in: its own and its
+    /// domain's (`remote_images::listed`), so its images are held back again.
+    pub fn stop_loading_images(&mut self, address: &str) {
+        self.images_from
+            .retain(|e| !crate::remote_images::listed(std::slice::from_ref(e), address));
     }
 
     /// The sources of sender pictures that are on, in order.
@@ -1039,6 +1203,19 @@ impl Settings {
         self.set_label_color(account, to, Some(&color))
     }
 
+    /// How long `account`'s mail is kept on the device: its own choice, else `keep_mail`.
+    pub fn keep_mail_of(&self, account: &str) -> crate::mailstore::Window {
+        self.keep_mail_for
+            .get(account)
+            .copied()
+            .unwrap_or(self.keep_mail)
+    }
+
+    /// Chooses how long `account`'s mail is kept. Returns whether it changed.
+    pub fn set_keep_mail_of(&mut self, account: &str, window: crate::mailstore::Window) -> bool {
+        self.keep_mail_for.insert(account.to_string(), window) != Some(window)
+    }
+
     /// Forgets the label colours of an account that was removed.
     pub fn forget_label_colors(&mut self, account: &str) {
         self.label_colors.remove(account);
@@ -1072,6 +1249,7 @@ impl Settings {
     /// old text is emptied so a signature deleted later stays deleted.
     pub fn migrate(&mut self) {
         self.avatar_sources = crate::avatars::normalize(&self.avatar_sources);
+        self.images_from = crate::remote_images::normalize(&self.images_from);
         let old = self.signature.trim_end();
         if old.trim().is_empty() || !self.signatures.is_empty() || self.accounts.is_empty() {
             return;
@@ -1346,6 +1524,8 @@ mod tests {
 
     fn three() -> Settings {
         let account = |id: &str| AccountRef {
+            nickname: String::new(),
+            color: None,
             id: id.into(),
             email: format!("{id}@example.com"),
             name: String::new(),
@@ -1384,6 +1564,52 @@ mod tests {
         // Kept before label colours: none.
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert!(old.label_colors.is_empty());
+    }
+
+    #[test]
+    fn each_account_keeps_mail_for_its_own_window_or_the_shared_one() {
+        use crate::mailstore::Window;
+        let mut settings = Settings {
+            keep_mail: Window::TwoYears,
+            ..Default::default()
+        };
+        assert_eq!(settings.keep_mail_of("a"), Window::TwoYears);
+        assert!(settings.set_keep_mail_of("a", Window::Everything));
+        assert!(!settings.set_keep_mail_of("a", Window::Everything));
+        assert_eq!(settings.keep_mail_of("a"), Window::Everything);
+        assert_eq!(settings.keep_mail_of("b"), Window::TwoYears);
+        crate::accounts::remove(&mut settings, "a");
+        assert_eq!(settings.keep_mail_of("a"), Window::TwoYears);
+        // Kept before it: none of its own.
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.keep_mail_for.is_empty());
+    }
+
+    #[test]
+    fn rows_show_done_snooze_and_remind_unless_chosen() {
+        use RowButton::*;
+        let kept_before: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(kept_before.row_buttons, vec![Done, Snooze, Remind]);
+        let mut settings = Settings::default();
+        assert!(settings.set_row_button(Trash, true));
+        assert!(!settings.set_row_button(Remind, false));
+        assert!(settings.set_row_button(Star, true));
+        assert_eq!(settings.row_buttons, vec![Done, Snooze, Star, Trash]);
+        // Four is the most: a fifth is refused, and nothing changes.
+        assert!(!settings.set_row_button(Spam, true));
+        assert_eq!(settings.row_buttons, vec![Done, Snooze, Star, Trash]);
+        let back: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(back.row_buttons, vec![Done, Snooze, Star, Trash]);
+        // A newer version's button, one kept twice and more than four are left out; none
+        // at all is kept.
+        let newer: Settings = serde_json::from_str(
+            r#"{"row_buttons":["label","spam","trash","done","trash","read","star"]}"#,
+        )
+        .unwrap();
+        assert_eq!(newer.row_buttons, vec![Done, Read, Star, Trash]);
+        let none: Settings = serde_json::from_str(r#"{"row_buttons":[]}"#).unwrap();
+        assert!(none.row_buttons.is_empty());
     }
 
     #[test]
@@ -1472,6 +1698,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_account_is_listed_by_its_nickname_else_its_address() {
+        let mut account = gmail_account();
+        assert_eq!(account.shown_name(), account.email);
+        account.set_nickname("  Work\nstuff ");
+        assert_eq!(account.shown_name(), "Work stuff");
+        account.set_nickname("   ");
+        assert_eq!(account.shown_name(), account.email);
+        // Kept only when set: an older settings file reads as none.
+        assert!(
+            !serde_json::to_string(&account)
+                .unwrap()
+                .contains("nickname")
+        );
+    }
+
+    #[test]
+    fn an_accounts_colour_is_one_of_the_palette() {
+        let mut account = gmail_account();
+        account.set_color(Some(" #FB4C2F "));
+        assert_eq!(account.color.as_deref(), Some("#fb4c2f"));
+        account.set_color(Some("#123456"));
+        assert_eq!(account.color, None, "not one of the palette");
+        account.set_color(Some("red"));
+        assert_eq!(account.color, None);
+        account.set_color(Some("#4a86e8"));
+        account.set_color(None);
+        assert_eq!(account.color, None);
+    }
+
+    #[test]
     fn the_zoom_is_always_one_of_the_steps() {
         let with = |percent| Settings {
             interface_zoom: percent,
@@ -1479,9 +1735,12 @@ mod tests {
         };
         assert_eq!(Settings::default().zoom(), 1.);
         assert_eq!(with(125).zoom(), 1.25);
+        assert_eq!(with(150).zoom(), 1.5);
+        assert_eq!(with(175).zoom(), 1.75);
         assert_eq!(with(90).zoom(), 0.9);
         // Saved by hand, or by a later version with other steps: the nearest one.
-        assert_eq!(with(300).zoom(), 1.25);
+        assert_eq!(with(300).zoom(), 1.75);
+        assert_eq!(with(140).zoom(), 1.5);
         assert_eq!(with(0).zoom(), 0.9);
         assert_eq!(with(104).zoom(), 1.);
         // A settings file from before the option opens at full size.
@@ -1616,6 +1875,8 @@ mod tests {
         let settings: Settings = serde_json::from_str(r#"{"signature":"Luan"}"#).unwrap();
         assert_eq!(settings.signature, "Luan");
         assert!(settings.notifications && settings.original_view);
+        // Settings saved before the reader could leave images out keep showing them.
+        assert!(settings.reader_images);
         // The sidebar starts docked until it has been put in auto-hide.
         assert!(!settings.sidebar_auto_hide);
         let hidden: Settings = serde_json::from_str(r#"{"sidebar_auto_hide":true}"#).unwrap();
@@ -1637,6 +1898,8 @@ mod tests {
         Settings {
             accounts: vec![
                 AccountRef {
+                    nickname: String::new(),
+                    color: None,
                     id: String::new(),
                     email: "a@example.com".into(),
                     name: String::new(),
@@ -1647,6 +1910,8 @@ mod tests {
                     own: Default::default(),
                 },
                 AccountRef {
+                    nickname: String::new(),
+                    color: None,
                     id: "bbbbbbbbbbbb".into(),
                     email: "b@example.com".into(),
                     name: String::new(),
@@ -1807,6 +2072,8 @@ mod tests {
 
     fn gmail_account() -> AccountRef {
         AccountRef {
+            nickname: String::new(),
+            color: None,
             id: "g".into(),
             email: "luan@gmail.com".into(),
             name: String::new(),
@@ -2219,6 +2486,8 @@ mod tests {
 
     fn jmap(id: &str) -> AccountRef {
         AccountRef {
+            nickname: String::new(),
+            color: None,
             id: id.into(),
             email: format!("{id}@fastmail.com"),
             name: String::new(),
@@ -2291,5 +2560,45 @@ mod tests {
         let read = from_file(&serde_json::to_vec(&file).unwrap()).unwrap();
         assert_eq!(order(&read), ["a", "j"]);
         assert!(read.accounts[0].jmap.is_none());
+    }
+
+    #[test]
+    fn senders_whose_images_always_load() {
+        use crate::mail::Authenticity::{Fail, Pass, Unknown};
+        let mut settings = Settings {
+            load_images: false,
+            ..Settings::default()
+        };
+        assert!(!settings.loads_images_from("news@shop.com", Pass));
+        assert_eq!(
+            settings
+                .always_load_images("News@Shop.com", false)
+                .as_deref(),
+            Some("news@shop.com")
+        );
+        assert_eq!(
+            settings
+                .always_load_images("news@shop.com", false)
+                .as_deref(),
+            Some("news@shop.com")
+        );
+        assert_eq!(settings.images_from, ["news@shop.com"]);
+        assert!(settings.loads_images_from("news@shop.com", Pass));
+        assert!(!settings.loads_images_from("news@shop.com", Fail));
+        // An address counts for mail that couldn't be checked too; a domain doesn't.
+        assert!(settings.loads_images_from("news@shop.com", Unknown));
+        assert!(!settings.loads_images_from("deals@shop.com", Pass));
+        settings.always_load_images("x@work.org", true);
+        assert!(settings.loads_images_from("anyone@work.org", Pass));
+        assert!(!settings.loads_images_from("anyone@work.org", Unknown));
+        settings.forget_images_from("WORK.org");
+        assert_eq!(settings.images_from, ["news@shop.com"]);
+        settings.always_load_images("x@shop.com", true);
+        settings.stop_loading_images("news@shop.com");
+        assert!(settings.images_from.is_empty());
+        assert_eq!(settings.always_load_images("not an address", false), None);
+        // Every message's images load while the setting is on.
+        settings.load_images = true;
+        assert!(settings.loads_images_from("a@b.com", Fail));
     }
 }

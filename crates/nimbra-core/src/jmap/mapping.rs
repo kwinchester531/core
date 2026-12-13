@@ -425,10 +425,19 @@ impl Mailboxes {
         if conditions.is_empty() && !query.has_place() {
             return Ok(None);
         }
-        if !query.has_place() {
+        // `in:anywhere` is no condition itself: it only keeps Spam and Trash in.
+        let anywhere = query
+            .terms()
+            .any(|t| !t.not && matches!(t.what, What::In(Place::Anywhere)));
+        conditions.retain(|c| *c != json!({}));
+        // Without a place named, Spam, Trash and the hidden mailboxes are left out; the
+        // hidden ones stay out of `in:anywhere` too.
+        if !query.has_place() || anywhere {
             let mut away: Vec<&str> = self.hidden();
-            away.extend(self.role_id("junk"));
-            away.extend(self.role_id("trash"));
+            if !anywhere {
+                away.extend(self.role_id("junk"));
+                away.extend(self.role_id("trash"));
+            }
             conditions.extend(self.none_of(&away));
         }
         Ok(Some(match conditions.len() {

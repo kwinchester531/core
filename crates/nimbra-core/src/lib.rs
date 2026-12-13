@@ -70,6 +70,7 @@ pub mod private_net;
 pub mod push;
 pub mod query;
 pub mod quota;
+pub mod remote_images;
 pub mod rich;
 pub mod scheduled;
 mod secret_store;

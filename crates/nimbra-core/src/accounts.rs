@@ -372,12 +372,13 @@ pub fn clear_kept_mail(store: &Arc<store::Store>, client: &mail::Client) {
     client.forget_rows();
 }
 
-/// Takes an account out of the settings: its entry, its signatures, its label colours, and
-/// its place as the default account.
+/// Takes an account out of the settings: its entry, its signatures, its label colours, its
+/// own "Keep mail on this Mac for", and its place as the default account.
 pub fn remove(settings: &mut Settings, id: &str) {
     settings.accounts.retain(|a| a.id != id);
     settings.forget_signatures(id);
     settings.forget_label_colors(id);
+    settings.keep_mail_for.remove(id);
     if settings.default_account.as_deref() == Some(id) {
         settings.default_account = None;
     }
@@ -398,6 +399,8 @@ mod tests {
 
     fn account(id: &str, email: &str) -> AccountRef {
         AccountRef {
+            nickname: String::new(),
+            color: None,
             id: id.into(),
             email: email.into(),
             name: String::new(),
@@ -671,6 +674,8 @@ mod tests {
     #[test]
     fn every_kind_of_account_is_told_apart() {
         let account = |servers: bool, oauth: Option<&str>, jmap: bool| AccountRef {
+            nickname: String::new(),
+            color: None,
             id: "a".into(),
             email: "a@example.com".into(),
             name: String::new(),

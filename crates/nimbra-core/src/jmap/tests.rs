@@ -136,6 +136,12 @@ fn the_session_is_read_with_its_limits_and_every_url_must_be_https() {
     assert_eq!(session.account_id, "u1");
     assert_eq!(session.limits.get, 100);
     assert_eq!(session.limits.calls, 7);
+    assert_eq!(session.limits.concurrent, 1);
+    for (advertised, cap) in [(0, 1), (2, 2), (4, 4), (32, 4)] {
+        let mut value = good.clone();
+        value["capabilities"][CORE]["maxConcurrentRequests"] = json!(advertised);
+        assert_eq!(parse_session(&value).unwrap().limits.concurrent, cap);
+    }
     assert_eq!(session.max_mailboxes, Some(1));
     assert!(!session.can_send);
     assert!(session.event_source_url.is_none());
@@ -155,6 +161,30 @@ fn the_session_is_read_with_its_limits_and_every_url_must_be_https() {
     let mut bad_id = good.clone();
     bad_id["primaryAccounts"][MAIL] = json!("../x");
     assert!(parse_session(&bad_id).is_err());
+}
+
+#[test]
+fn websocket_push_requires_a_secure_api_peer_and_explicit_support() {
+    let mut value = json!({
+        "capabilities": {CORE: {}, MAIL: {}}, "primaryAccounts": {MAIL: "u1"},
+        "apiUrl": "https://api.test/jmap", "downloadUrl": "https://api.test/d",
+        "uploadUrl": "https://api.test/u", "eventSourceUrl": "https://api.test/events"
+    });
+    for (url, push, allowed) in [
+        ("wss://api.test/ws", true, true),
+        ("wss://api.test/ws", false, false),
+        ("ws://api.test/ws", true, false),
+        ("wss://api.test:8000/ws", true, false),
+        ("wss://elsewhere.test/ws", true, false),
+        ("wss://user@api.test/ws", true, false),
+        ("wss://api.test/ws#fragment", true, false),
+    ] {
+        value["capabilities"]["urn:ietf:params:jmap:websocket"] =
+            json!({"url": url, "supportsPush": push});
+        let session = parse_session(&value).unwrap();
+        assert_eq!(session.web_socket_url.as_deref(), allowed.then_some(url));
+        assert!(session.event_source_url.is_some());
+    }
 }
 
 #[test]
@@ -315,6 +345,21 @@ fn mailboxes_are_filters_and_searches_leave_out_spam_trash_and_hidden() {
         .unwrap();
     assert_eq!(search["operator"], "AND");
     assert_eq!(search["conditions"][0], json!({ "from": "ana" }));
+    assert_eq!(
+        search["conditions"][1],
+        json!({ "operator": "NOT", "conditions": [
+            { "inMailbox": "sch" }, { "inMailbox": "j" }, { "inMailbox": "t" }] })
+    );
+    // `in:anywhere` looks in Spam and Trash too; the hidden ones stay out.
+    let anywhere = mailboxes
+        .filter(View::Search, Some("from:ana IN:anywhere"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(anywhere["conditions"][0], json!({ "from": "ana" }));
+    assert_eq!(
+        anywhere["conditions"][1],
+        json!({ "operator": "NOT", "conditions": [{ "inMailbox": "sch" }] })
+    );
 }
 
 #[test]
@@ -372,7 +417,7 @@ fn a_mailbox_is_listed_as_threads_newest_first_a_page_at_a_time() {
     let (rows, next) = client.threads_page(View::Inbox, None, 2, None).unwrap();
     let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, [ana.as_str(), cleo.as_str()]);
-    assert_eq!(next.as_deref(), Some("2"));
+    assert!(next.as_deref().unwrap().starts_with("a1:2:"));
     let first = &rows[0];
     assert_eq!(first.message_count, 2);
     assert_eq!(first.subject, "Lunch");
@@ -389,9 +434,12 @@ fn a_mailbox_is_listed_as_threads_newest_first_a_page_at_a_time() {
     assert_eq!(rest.len(), 1);
     assert_eq!(rest[0].id, ben);
     assert_eq!(next, None);
-    assert_eq!(
-        client.page_after(View::Inbox, None, 2).unwrap().as_deref(),
-        Some("2")
+    assert!(
+        client
+            .page_after(View::Inbox, None, 2)
+            .unwrap()
+            .unwrap()
+            .starts_with("a1:2:")
     );
     assert_eq!(client.page_after(View::Inbox, None, 3).unwrap(), None);
     // One request a page: the query, then by back-references its threads and their mail.
@@ -423,7 +471,7 @@ fn threads_with_more_mail_than_one_get_takes_are_read_in_parts() {
     );
     assert_eq!(rows[0].id, ana);
     assert_eq!(rows[0].message_count, 2);
-    assert_eq!(next.as_deref(), Some("1"));
+    assert!(next.as_deref().unwrap().starts_with("a1:1:"));
     fake.model().max_get = 1;
     let client = fake.client();
     assert_eq!(client.thread(&ana).unwrap().len(), 2);
@@ -798,6 +846,135 @@ fn trash_and_spam_remember_where_mail_was_and_put_it_back() {
     assert_eq!(mailboxes_of(&fake, &lost), [["Inbox"]]);
 }
 
+/// The method calls of the requests made since `before` of them.
+fn requests_since(fake: &Fake, before: usize) -> Vec<Vec<String>> {
+    fake.requests()[before..].iter().map(names).collect()
+}
+
+#[test]
+fn a_selection_is_read_in_one_request_and_changed_in_one_more() {
+    let fake = Fake::start();
+    let (ana, ben, cleo) = three_threads(&fake);
+    let client = fake.client();
+    let work = client.create_label("Work").unwrap();
+    client.add_label(&ana, &work.id).unwrap();
+    let all = vec![ana.clone(), ben.clone(), cleo.clone()];
+    let before = fake.requests().len();
+    let results = client.change_many(&all, Change::Trash);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(
+        requests_since(&fake, before),
+        [vec!["Thread/get", "Email/get"], vec!["Email/set"]]
+    );
+    let set = &fake.requests()[before + 1][0][1]["update"];
+    assert_eq!(
+        set.as_object().unwrap().len(),
+        4,
+        "every message of the three"
+    );
+    for thread in &all {
+        assert!(mailboxes_of(&fake, thread).iter().all(|m| m == &["Trash"]));
+    }
+    // Where each was is remembered, as one at a time.
+    let results = client.change_many(&all, Change::Untrash);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    for mut boxes in mailboxes_of(&fake, &ana) {
+        boxes.sort();
+        assert_eq!(boxes, ["Inbox", "Work"]);
+    }
+    assert_eq!(mailboxes_of(&fake, &ben), [["Inbox"]]);
+    // A move to a label, for many.
+    let before = fake.requests().len();
+    let moved = client.relabel_many(&all[1..], &[work.id.as_str()], &["INBOX"]);
+    assert!(moved.iter().all(Result::is_ok), "{moved:?}");
+    assert_eq!(requests_since(&fake, before).len(), 2);
+    assert_eq!(mailboxes_of(&fake, &ben), [["Work"]]);
+    assert_eq!(mailboxes_of(&fake, &cleo), [["Work"]]);
+    // Nothing to change: nothing sent past the read.
+    let before = fake.requests().len();
+    let again = client.relabel_many(&all[1..], &[work.id.as_str()], &["INBOX"]);
+    assert!(again.iter().all(Result::is_ok));
+    assert_eq!(
+        requests_since(&fake, before),
+        [vec!["Thread/get", "Email/get"]]
+    );
+}
+
+#[test]
+fn each_thread_of_a_selection_fails_alone() {
+    let fake = Fake::start();
+    let (ana, ben, cleo) = three_threads(&fake);
+    let client = fake.client();
+    {
+        let mut model = fake.model();
+        let ana_first = model.thread_ids_for_test(&ana)[0].clone();
+        model
+            .refuse_update
+            .insert(ana_first, "forbidden".to_string());
+        // Ben's message goes between the read and the change.
+        let ben_only = model.thread_ids_for_test(&ben)[0].clone();
+        model.refuse_update.insert(ben_only, "notFound".to_string());
+    }
+    let ids = vec![
+        ana.clone(),
+        "Tnothere".to_string(),
+        ben.clone(),
+        "not an id!".to_string(),
+        cleo.clone(),
+    ];
+    let results = client.change_many(&ids, Change::Star);
+    assert_eq!(results.len(), ids.len());
+    let text = |at: usize| format!("{:#}", results[at].as_ref().unwrap_err());
+    assert_eq!(text(0), "The mail server refused that: Not today.");
+    // The same words as for one thread alone.
+    let alone = client.change(&ana, Change::Star).unwrap_err();
+    assert_eq!(format!("{alone:#}"), text(0));
+    assert!(crate::mail::is_gone(results[1].as_ref().unwrap_err()));
+    assert!(crate::mail::is_gone(results[2].as_ref().unwrap_err()));
+    assert_eq!(text(3), "unexpected thread id");
+    assert!(results[4].is_ok());
+    assert!(keywords_of(&fake, &cleo)[0].contains(&"$flagged".to_string()));
+}
+
+#[test]
+fn a_selection_past_the_servers_limits_goes_in_parts_and_a_failed_request_fails_each() {
+    let fake = Fake::start();
+    let (ana, ben, cleo) = three_threads(&fake);
+    fake.model().max_set = 1;
+    let client = fake.client();
+    let all = vec![ana.clone(), ben.clone(), cleo.clone()];
+    client.labels().unwrap();
+    let before = fake.requests().len();
+    let results = client.change_many(&all, Change::MarkUnread);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    // Cleo's is the only one read: one patch.
+    assert_eq!(
+        requests_since(&fake, before),
+        [vec!["Thread/get", "Email/get"], vec!["Email/set"]]
+    );
+    let results = client.change_many(&all, Change::MarkRead);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(
+        requests_since(&fake, before)[3],
+        ["Email/set", "Email/set", "Email/set", "Email/set"]
+    );
+    for thread in &all {
+        assert!(
+            keywords_of(&fake, thread)
+                .iter()
+                .all(|k| k.contains(&"$seen".to_string()))
+        );
+    }
+    fake.model().trouble = Some(Trouble::Status(429));
+    let results = client.change_many(&all, Change::Archive);
+    assert_eq!(results.len(), 3);
+    for result in &results {
+        let error = result.as_ref().unwrap_err();
+        assert!(error.is::<crate::mail::RateLimited>(), "{error:#}");
+    }
+    assert!(mailboxes_of(&fake, &ben).iter().all(|m| m == &["Inbox"]));
+}
+
 #[test]
 fn a_thread_is_deleted_for_good() {
     let fake = Fake::start();
@@ -1033,6 +1210,7 @@ fn a_message_is_sent_in_one_request_and_filed_in_sent() {
     message.reply = Some(ReplyTo {
         thread_id: String::new(),
         message_id: "<a1@x.test>".into(),
+        references: Vec::new(),
     });
     client.send_message(&message).unwrap();
     let model = fake.model();
@@ -1650,4 +1828,247 @@ fn the_feed_names_new_unread_mail_filed_in_the_users_own_mailboxes() {
     let changes = client.history(&point).unwrap();
     assert_eq!(changes.new_unread_inbox, [inbox_too]);
     assert_eq!(changes.new_unread_elsewhere, [filed]);
+}
+
+#[test]
+fn cold_inbox_batches_the_sidebar_and_sync_point() {
+    use crate::{
+        listing,
+        mailstore::{self, MailStore, Window},
+    };
+    let fake = Fake::start();
+    three_threads(&fake);
+    fake.model().api_delay = Duration::from_millis(40);
+    let old = MailStore::temp();
+    let db = MailStore::temp();
+    for store in [&old, &db] {
+        store.set_window(Window::Everything).unwrap();
+    }
+    // Replay the original desktop listing against exactly the same server.
+    let before = crate::contacts::wrap(fake.client(), ME);
+    let started = Instant::now();
+    let (email, point) = before.profile().unwrap();
+    let labels = before.labels().unwrap();
+    let ids = listing::count_ids(labels.iter().map(|l| l.id.as_str()));
+    mailstore::sync(&*before, &old, &ids).unwrap();
+    let original = mailstore::page(&*before, &old, View::Inbox, None, None, listing::PAGE).unwrap();
+    let counts = before.counts(&ids);
+    let baseline = started.elapsed();
+    let previous = fake.requests().len();
+    assert_eq!(previous, 5);
+
+    let client = crate::contacts::wrap(fake.client(), ME);
+    let started = Instant::now();
+    let (snapshot, page) = mailstore::initial_page(&*client, &db, View::Inbox, None, listing::PAGE)
+        .unwrap()
+        .unwrap();
+    let elapsed = started.elapsed();
+    let requests = fake.requests();
+    let calls = &requests[previous..];
+    eprintln!(
+        "Cold inbox at 40 ms per API request: {previous} in {baseline:?} -> {} in {elapsed:?}",
+        calls.len()
+    );
+    assert_eq!(calls.len(), 2);
+    assert_eq!(names(&calls[0]), ["Email/get", "Mailbox/get"]);
+    assert_eq!(
+        names(&calls[1]),
+        ["Email/query", "Email/get", "Thread/get", "Email/get"]
+    );
+    assert_eq!(snapshot.email, email);
+    assert_eq!(snapshot.history_id, point);
+    assert_eq!(snapshot.counts, counts);
+    assert_eq!(db.history().unwrap(), Some(point));
+    assert_eq!(page.rows.len(), 3);
+    assert_eq!(
+        page.rows.iter().map(|r| &r.id).collect::<Vec<_>>(),
+        original.rows.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
+    assert!(
+        mailstore::initial_page(&*client, &db, View::Inbox, None, 50)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fake.requests().len(), requests.len());
+    for store in [old, db] {
+        store.close();
+        std::fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn first_listing_without_a_store_takes_two_requests() {
+    let fake = Fake::start();
+    three_threads(&fake);
+    let page =
+        crate::listing::first_page(&fake.client(), View::Inbox, None, 50, true, &[], true).unwrap();
+    assert_eq!(page.threads.len(), 3);
+    assert!(page.labels.is_some());
+    assert_eq!(page.counts["INBOX"].0, 2);
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[test]
+fn failed_first_page_does_not_checkpoint_and_arrivals_during_retry_are_synced() {
+    use crate::mailstore::{self, MailStore, Window};
+    let fake = Fake::start();
+    let client = fake.client();
+    let db = MailStore::temp();
+    db.set_window(Window::Everything).unwrap();
+    let initial = || mailstore::initial_page(&client, &db, View::Inbox, None, 50);
+    fake.model().after_request = Some(|model| model.trouble = Some(Trouble::Status(403)));
+    assert!(initial().is_err());
+    assert!(db.history().unwrap().is_none());
+
+    fake.model().after_request = Some(|model| {
+        let raw = message(
+            "arrived@x.test",
+            "Ana <ana@x.test>",
+            ME,
+            "Hello",
+            "",
+            "Here",
+        );
+        model.add(raw.as_bytes(), &[model.role("inbox")], &[], 12_345);
+    });
+    let (snapshot, page) = initial().unwrap().unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(db.history().unwrap(), Some(snapshot.history_id));
+    assert_eq!(snapshot.counts["INBOX"].0, 0);
+    let ids = ["INBOX".to_string()];
+    let synced = mailstore::sync(&client, &db, &ids).unwrap();
+    assert_eq!(synced.counts.unwrap()["INBOX"].0, 1);
+    assert_eq!(synced.new_unread_inbox, [page.rows[0].id.clone().unwrap()]);
+    let unchanged = mailstore::sync(&client, &db, &ids).unwrap();
+    assert!(unchanged.new_unread_inbox.is_empty());
+    assert!(unchanged.counts.is_none());
+    db.close();
+    std::fs::remove_dir_all(db.path().parent().unwrap()).unwrap();
+}
+
+#[test]
+fn concurrent_cold_reads_share_discovery_and_folders() {
+    let fake = Fake::start();
+    let client = fake.client();
+    let routes = crate::fetching::routes();
+    let ready = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                crate::fetching::set_routes(routes.clone());
+                ready.wait();
+                client.session().unwrap();
+                client.mailboxes().unwrap();
+            });
+        }
+    });
+    assert_eq!(fake.requests().len(), 1);
+    assert_eq!(
+        fake.model()
+            .asked
+            .iter()
+            .filter(|(_, _, path)| path == "/jmap/session")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_download_under_way_does_not_hold_up_api_requests() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fake = Fake::start();
+    three_threads(&fake);
+    fake.model().concurrent = 1;
+    let client = fake.client();
+    assert_eq!(client.session().unwrap().limits.concurrent, 1);
+    let blob = fake.model().emails.values().next().unwrap().blob.clone();
+    fake.model().download_delay = Duration::from_secs(2);
+    let routes = crate::fetching::routes();
+    let downloaded = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            crate::fetching::set_routes(routes.clone());
+            client
+                .download_blob(&blob, "message.eml", "message/rfc822")
+                .unwrap();
+            downloaded.store(true, Ordering::SeqCst);
+        });
+        let until = Instant::now() + Duration::from_secs(3);
+        while !fake
+            .model()
+            .asked
+            .iter()
+            .any(|(_, _, path)| path.starts_with("/jmap/download/"))
+        {
+            assert!(Instant::now() < until, "the download did not start");
+            std::thread::yield_now();
+        }
+        // The server's one request slot is free while the blob comes.
+        client.email_state().unwrap();
+        client.fresh_mailboxes().unwrap();
+        assert!(!downloaded.load(Ordering::SeqCst));
+    });
+    assert!(downloaded.load(Ordering::SeqCst));
+}
+
+#[test]
+fn fresh_mailboxes_never_returns_a_list_fetched_before_it_was_asked() {
+    let fake = Fake::start();
+    let client = fake.client();
+    client.session().unwrap();
+    fake.model().api_delay = Duration::from_millis(300);
+    // The server answers the first `Mailbox/get`, then a mailbox is made.
+    fake.model().after_request = Some(|model| {
+        model.mailboxes.push(fake::Box_ {
+            id: "P900".into(),
+            name: "Receipts".into(),
+            parent: None,
+            role: None,
+        });
+        model.mailbox_state += 1;
+    });
+    let named = |m: &Mailboxes| m.labels().iter().any(|l| l.name == "Receipts");
+    let routes = crate::fetching::routes();
+    std::thread::scope(|scope| {
+        let early = scope.spawn(|| {
+            crate::fetching::set_routes(routes.clone());
+            client.mailboxes().unwrap()
+        });
+        let until = Instant::now() + Duration::from_secs(3);
+        while fake
+            .model()
+            .asked
+            .iter()
+            .all(|(method, _, _)| method != "POST")
+        {
+            assert!(Instant::now() < until, "the first fetch did not start");
+            std::thread::yield_now();
+        }
+        // Asked while the first fetch is out: its list is not this one's.
+        let fresh = client.fresh_mailboxes().unwrap();
+        let early = early.join().unwrap();
+        assert!(!named(&early));
+        assert!(named(&fresh));
+    });
+    assert_eq!(fake.requests().len(), 2);
+    // A caller that waited while a fetch started after it was asked takes that one.
+    let asked = client
+        .mailbox_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(named(&client.load_mailboxes(asked).unwrap()));
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[test]
+fn mailboxes_forgotten_while_a_fetch_is_out_are_not_kept_from_it() {
+    let fake = Fake::start();
+    let client = fake.client();
+    let first = client.fresh_mailboxes().unwrap();
+    let generation = client.mailbox_fetch_started();
+    client.forget_mailboxes();
+    client.keep_mailboxes(generation, &first);
+    assert!(client.mailboxes.lock().unwrap().is_none());
+    let generation = client.mailbox_fetch_started();
+    client.keep_mailboxes(generation, &first);
+    assert!(client.mailboxes.lock().unwrap().is_some());
 }

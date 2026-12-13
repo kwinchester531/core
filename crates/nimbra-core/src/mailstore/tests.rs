@@ -232,6 +232,36 @@ fn a_change_reaches_every_kept_mailbox() {
 }
 
 #[test]
+fn the_sidebar_is_counted_once_a_session_when_the_feed_brings_nothing() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("a", &["INBOX", "UNREAD"], 2_000),
+        ("b", &["Label_1", "UNREAD"], 1_000),
+    ]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let ids = crate::listing::count_ids(["Label_1"]);
+    // Nothing changed, but this connection never counted: an account not shown (or one
+    // opened after launch) gets its labels' counts all the same.
+    let first = sync(&*fake, &db, &ids).unwrap();
+    let counts = first.counts.expect("counted once a session");
+    assert_eq!(counts["Label_1"], (1, 1));
+    assert_eq!(counts["INBOX"], (1, 1));
+    // Counted now: a sync that brings nothing asks no more.
+    let asked = fake.counts_asked.load(Ordering::SeqCst);
+    assert!(sync(&*fake, &db, &ids).unwrap().counts.is_none());
+    assert_eq!(fake.counts_asked.load(Ordering::SeqCst), asked);
+    // A label not counted yet (just made) is.
+    let more = crate::listing::count_ids(["Label_1", "Label_2"]);
+    assert!(sync(&*fake, &db, &more).unwrap().counts.is_some());
+    // A change counts again, as before.
+    changed(&fake, &["b"]);
+    assert!(sync(&*fake, &db, &ids).unwrap().counts.is_some());
+    // None asked for: none counted.
+    assert!(sync(&*fake, &db, &[]).unwrap().counts.is_none());
+    remove_db(&db);
+}
+
+#[test]
 fn many_changes_are_all_applied_without_listing_again() {
     let db = MailStore::temp();
     let fake = inbox(120);
@@ -532,8 +562,11 @@ fn listed_rows_go_with_the_window_and_when_kept_mail_is_cleared() {
     // Older than the window: not kept in the first place.
     db.keep_listed_soon(vec![listed("older", now - 500 * DAY, &["INBOX"])]);
     assert_eq!(found(&db, &["older"]), [false]);
+    db.set_window(Window::TwoYears).unwrap();
     db.clear_soon();
     assert_eq!(found(&db, &["new", "draft"]), [false, false]);
+    // The window stays: what comes down again is kept to it.
+    assert_eq!(db.window().unwrap(), Window::TwoYears);
     remove_db(&db);
 }
 
@@ -556,7 +589,7 @@ fn a_change_made_here_shows_in_every_kept_mailbox_at_once() {
 }
 
 #[test]
-fn a_mailbox_listed_later_has_the_threads_already_kept() {
+fn a_mailbox_never_listed_opens_from_the_store_once_all_mail_is_filled() {
     let db = MailStore::temp();
     let now = now_ms();
     let fake = Fake::new("me@example.com");
@@ -568,14 +601,22 @@ fn a_mailbox_listed_later_has_the_threads_already_kept() {
         };
         fake.add(Fake::thread(&format!("t{n}"), labels, now - n * 60_000));
     }
-    // All Mail filled all the way.
+    // Before the fill has All Mail, a label never listed is the server's to list.
+    assert!(
+        db.page(View::Label(0), Some("Label_1"), None, 20)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    // All Mail filled all the way: the label opens from the store, the server not asked.
     while backfill_step(&*fake, &db).unwrap() == Step::More {}
-    // The label: its first page from the server, the rest from the store.
-    page(&*fake, &db, View::Label(0), Some("Label_1"), None, 20).unwrap();
     fake.offline.store(true, Ordering::SeqCst);
     let kept = db.page(View::Label(0), Some("Label_1"), None, 500).unwrap();
     assert_eq!(kept.rows.len(), 60);
     assert!(kept.end);
+    let first = page(&*fake, &db, View::Label(0), Some("Label_1"), None, 20).unwrap();
+    assert_eq!(first.rows.len(), 20);
+    assert!(!first.fetched);
     remove_db(&db);
 }
 
@@ -623,6 +664,42 @@ fn the_fill_stops_at_its_window_and_goes_on_when_it_grows() {
 }
 
 #[test]
+fn the_fill_keeps_every_threads_messages_newest_first_after_the_rows() {
+    let db = MailStore::temp();
+    let now = now_ms();
+    let fake = Fake::new("me@example.com");
+    for n in 0..25 {
+        fake.add(Fake::thread(&format!("t{n}"), &["INBOX"], now - n * 60_000));
+    }
+    // The rows first: no messages yet, and search finds only what the rows say.
+    assert_eq!(backfill_step(&*fake, &db).unwrap(), Step::More);
+    let listed = backfill_progress(&db).unwrap();
+    assert!(listed.listed && !listed.done, "{listed:?}");
+    assert_eq!(listed.without_messages, 25);
+    assert!(db.typed("Body", 30).unwrap().is_empty());
+    // Then the messages, the newest threads' first.
+    assert_eq!(backfill_step(&*fake, &db).unwrap(), Step::More);
+    assert_eq!(db.counts().unwrap(), (25, backfill::THREADS_A_STEP as u64));
+    assert!(db.thread("t0").unwrap().unwrap().loaded);
+    assert!(!db.thread("t24").unwrap().unwrap().loaded);
+    // One gone from the server meanwhile is passed over; offline, the step waits.
+    locked(&fake.threads).retain(|t| t.id != "t24");
+    // One the server answers with no messages (IMAP's way) is passed over too, never kept
+    // as a thread without messages.
+    locked(&fake.empty_threads).push("t23".into());
+    fake.offline.store(true, Ordering::SeqCst);
+    assert!(backfill_step(&*fake, &db).is_err());
+    assert_eq!(db.counts().unwrap().1, backfill::THREADS_A_STEP as u64);
+    fake.offline.store(false, Ordering::SeqCst);
+    while backfill_step(&*fake, &db).unwrap() == Step::More {}
+    assert_eq!(db.counts().unwrap(), (25, 23));
+    assert!(!db.thread("t23").unwrap().unwrap().loaded);
+    // Search finds the words in every message kept.
+    assert_eq!(db.typed("Body", 30).unwrap().len(), 23);
+    remove_db(&db);
+}
+
+#[test]
 fn a_fill_job_runs_on_its_own_and_stops_when_told() {
     let db = MailStore::temp();
     let fake = inbox(200);
@@ -640,6 +717,8 @@ fn a_fill_job_runs_on_its_own_and_stops_when_told() {
     let done = job.progress();
     assert!(done.done && !done.running, "{done:?}");
     assert_eq!(done.threads, 200);
+    assert_eq!(done.without_messages, 0);
+    assert_eq!(db.counts().unwrap(), (200, 200));
     // Offline, it says so and keeps trying until stopped.
     let db = MailStore::temp();
     fake.offline.store(true, Ordering::SeqCst);
@@ -710,12 +789,11 @@ fn a_shorter_window_prunes_rows_messages_and_search_but_never_drafts() {
         ids(&db.page(View::Drafts, None, None, 10).unwrap().rows),
         ["draft"]
     );
-    // Inside the window, the budget takes messages (least recently opened first), never
-    // rows.
+    // Inside the window, messages stay, however much they take.
     db.keep_thread("new", fake.thread("new").unwrap()).unwrap();
-    db.prune_to(0).unwrap();
-    assert_eq!(db.counts().unwrap(), (2, 0));
-    assert!(!db.thread("new").unwrap().unwrap().loaded);
+    db.prune().unwrap();
+    assert_eq!(db.counts().unwrap(), (2, 1));
+    assert!(db.thread("new").unwrap().unwrap().loaded);
     // Paging the inbox past what is kept: from the server, not kept.
     let listed = page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
     assert_eq!(ids(&listed.rows), ["new", "old"]);
@@ -725,7 +803,7 @@ fn a_shorter_window_prunes_rows_messages_and_search_but_never_drafts() {
 }
 
 #[test]
-fn drafts_are_never_pruned_by_the_window_or_the_budget() {
+fn drafts_are_never_pruned_by_the_window() {
     let db = MailStore::temp();
     db.set_window(Window::Everything).unwrap();
     let now = now_ms();
@@ -739,7 +817,6 @@ fn drafts_are_never_pruned_by_the_window_or_the_budget() {
     db.keep_thread("mail", fake.thread("mail").unwrap())
         .unwrap();
     db.set_window(Window::ThreeMonths).unwrap();
-    db.prune_to(0).unwrap();
     // Its row, its place in Drafts and All Mail, its messages and its search entry stay.
     let drafts = db.page(View::Drafts, None, None, 10).unwrap();
     assert_eq!(ids(&drafts.rows), ["draft"]);
@@ -937,6 +1014,105 @@ fn clearing_forgets_every_thread() {
             .unwrap()
             .fetched
     );
+    remove_db(&db);
+}
+
+fn bytes_on_disk(db: &MailStore) -> u64 {
+    files_of(db.path())
+        .iter()
+        .filter_map(|file| std::fs::metadata(file).ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+#[test]
+fn clearing_gives_the_space_back() {
+    let db = MailStore::temp();
+    db.write(|tx| {
+        let filler = "x".repeat(64 * 1024);
+        for n in 0..64 {
+            tx.execute(
+                "INSERT INTO state (key, value) VALUES (?1, ?2)",
+                params![format!("filler-{n}"), filler],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let filled = bytes_on_disk(&db);
+    assert!(filled > 4 * 1024 * 1024, "filled to {filled} bytes");
+    db.clear_soon();
+    assert!(db.flush(Instant::now() + Duration::from_secs(10)));
+    let cleared = bytes_on_disk(&db);
+    assert!(
+        cleared < filled / 4,
+        "{filled} bytes before the clear, {cleared} after"
+    );
+    assert_eq!(db.counts().unwrap(), (0, 0));
+    remove_db(&db);
+}
+
+#[test]
+fn a_shorter_window_gives_the_space_back() {
+    let db = MailStore::temp();
+    let fake = Fake::new("me@example.com");
+    for n in 0..64 {
+        fake.add(Fake::thread(
+            &format!("t{n}"),
+            &["INBOX"],
+            now_ms() - 200 * DAY - n * 60_000,
+        ));
+    }
+    page(&*fake, &db, View::Inbox, None, None, 100).unwrap();
+    db.write(|tx| {
+        let filler = vec![b'x'; 64 * 1024];
+        tx.execute(
+            "INSERT INTO contents (thread, snippet, message_count, data, bytes, opened_ms)
+             SELECT rowid, '', 1, ?1, ?2, 0 FROM threads",
+            params![filler, filler.len() as i64],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(db.flush(Instant::now() + Duration::from_secs(10)));
+    let filled = bytes_on_disk(&db);
+    assert!(filled > 4 * 1024 * 1024, "filled to {filled} bytes");
+    db.set_window(Window::ThreeMonths).unwrap();
+    assert!(db.flush(Instant::now() + Duration::from_secs(10)));
+    let shorter = bytes_on_disk(&db);
+    assert_eq!(db.counts().unwrap(), (0, 0));
+    assert!(
+        shorter < filled / 4,
+        "{filled} bytes before, {shorter} after"
+    );
+    remove_db(&db);
+}
+
+#[test]
+fn kept_counts_threads_messages_and_the_oldest() {
+    let db = MailStore::temp();
+    assert_eq!(db.kept().unwrap(), KeptMail::default());
+    let fake = inbox(3);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let kept = db.kept().unwrap();
+    assert_eq!(kept.threads, 3);
+    let messages: u64 = db
+        .read(|c| {
+            Ok(
+                c.query_row("SELECT sum(message_count) FROM threads", [], |r| {
+                    r.get::<_, i64>(0)
+                })?,
+            )
+        })
+        .unwrap() as u64;
+    assert_eq!(kept.messages, messages);
+    assert!(kept.messages >= 3);
+    let oldest: i64 = db
+        .read(|c| Ok(c.query_row("SELECT min(timestamp_ms) FROM threads", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(kept.oldest_ms, Some(oldest));
+    db.clear_soon();
+    assert_eq!(db.kept().unwrap(), KeptMail::default());
     remove_db(&db);
 }
 

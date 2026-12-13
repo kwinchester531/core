@@ -34,6 +34,40 @@ pub struct Page {
     pub fetched: bool,
 }
 
+/// Starts an empty store from a provider's batched sidebar and sync point
+/// (`Provider::listing_snapshot`), with the first page of this mailbox kept, the point
+/// taken as the store's own. `None` when the store already has a point or mailboxes (those
+/// go through `sync`, so no change is skipped), when the mailbox is not one the store
+/// keeps, or when the provider cannot batch: then use `page` and `sync` as before.
+/// Blocking (network).
+pub fn initial_page(
+    client: &mail::Client,
+    db: &MailStore,
+    view: View,
+    label_id: Option<&str>,
+    count: usize,
+) -> Result<Option<(crate::listing::Snapshot, Page)>> {
+    if stored_name(view, label_id).is_none()
+        || db.history()?.is_some()
+        || !db.read(mailboxes)?.is_empty()
+    {
+        return Ok(None);
+    }
+    let Some(snapshot) = client.listing_snapshot()? else {
+        return Ok(None);
+    };
+    let page = page_at(
+        client,
+        db,
+        view,
+        label_id,
+        None,
+        count,
+        Some(&snapshot.history_id),
+    )?;
+    Ok(Some((snapshot, page)))
+}
+
 /// A page of a mailbox: from the store, and from the server only for what is past what
 /// the store has of it (kept as it comes, with where the page after starts, so it pages on
 /// after a relaunch). Past the window, pages come from the server and are not kept. A
@@ -48,6 +82,18 @@ pub fn page(
     label_id: Option<&str>,
     cursor: Option<&str>,
     count: usize,
+) -> Result<Page> {
+    page_at(client, db, view, label_id, cursor, count, None)
+}
+
+fn page_at(
+    client: &mail::Client,
+    db: &MailStore,
+    view: View,
+    label_id: Option<&str>,
+    cursor: Option<&str>,
+    count: usize,
+    initial_state: Option<&str>,
 ) -> Result<Page> {
     let count = count.clamp(1, 500);
     let Some(name) = stored_name(view, label_id) else {
@@ -78,7 +124,7 @@ pub fn page(
                 fetched,
             });
         }
-        match extend(client, db, &name, view, label_id, FETCH) {
+        match extend(client, db, &name, view, label_id, FETCH, initial_state) {
             Ok(Extended::More | Extended::End) => {}
             Ok(Extended::AtWindow(token)) => {
                 // What the store has now (the page just kept), then the server's past it.
@@ -180,6 +226,7 @@ pub(crate) fn extend(
     view: View,
     label_id: Option<&str>,
     size: usize,
+    initial_state: Option<&str>,
 ) -> Result<Extended> {
     let (kept, cutoff) = {
         let name = name.to_string();
@@ -221,7 +268,10 @@ pub(crate) fn extend(
     };
     // The feed's point before the first list, so nothing that changes meanwhile is missed.
     let point = match (&kept, db.history()?) {
-        (None, None) => Some(client.profile()?.1),
+        (None, None) => Some(match initial_state {
+            Some(point) => point.to_owned(),
+            None => client.profile()?.1,
+        }),
         _ => None,
     };
     let (threads, next) = client.threads_page(view, label_id, size, token.as_deref())?;
@@ -456,7 +506,8 @@ pub struct Synced {
     pub gone: Vec<String>,
     /// Threads that received a new unread message in the inbox (for notifications).
     pub new_unread_inbox: Vec<String>,
-    /// The sidebar counts of `count_ids`, when anything changed and some were asked for.
+    /// The sidebar counts of `count_ids`, when some were asked for and anything changed or
+    /// they were due (`listing::counts_due`).
     pub counts: Option<HashMap<String, (u32, u32)>>,
     /// The feed had expired: every kept mailbox's first page was listed afresh, and what
     /// is past it is checked again as it is paged through.
@@ -470,7 +521,7 @@ pub struct Synced {
 /// has expired, nothing kept is dropped: each kept mailbox's first page is listed afresh
 /// and the rest checked as it is paged. Then the store is kept within its window and
 /// budget (`MailStore::prune`). `count_ids` are counted for the sidebar when anything
-/// changed. Blocking (network).
+/// changed, or when they are due (`listing::counts_due`). Blocking (network).
 pub fn sync(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Result<Synced> {
     let synced = changes(client, db, count_ids)?;
     db.prune()?;
@@ -536,7 +587,10 @@ fn changes(client: &mail::Client, db: &MailStore, count_ids: &[String]) -> Resul
         }
         move_point(tx, &latest)
     })?;
-    if !count_ids.is_empty() && !changes.threads.is_empty() {
+    // When something changed, and once a session (and every `COUNT_EVERY`) when not.
+    if !count_ids.is_empty()
+        && (!changes.threads.is_empty() || crate::listing::counts_due(client, count_ids))
+    {
         synced.counts = Some(client.counts(count_ids));
     }
     Ok(synced)

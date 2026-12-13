@@ -8,10 +8,12 @@
 //! - Push (`push.rs`): `Engine` registers the device and its accounts with Nimbra's push
 //!   server; `PushPeek` is what the Notification Service Extension reads, without the
 //!   store or the settings.
+//! - Settings backup (`backup.rs`): the file the Mac exports and imports, made and read here.
 //! - The free functions below need no account and do not touch the network.
 
 uniffi::setup_scaffolding!();
 
+mod backup;
 mod composing;
 mod dns;
 mod engine;
@@ -25,6 +27,7 @@ mod system_contacts;
 mod types;
 mod watching;
 
+pub use backup::{BackupReview, settings_backup_file_name};
 pub use composing::{
     draft_parts, message_html, message_html_quoting, split_draft_html, text_to_html,
 };
@@ -64,6 +67,36 @@ pub fn parse_message(raw: Vec<u8>) -> Option<MailMessage> {
 #[uniffi::export]
 pub fn known_servers(email: String) -> Option<Discovery> {
     discover::known(&email).map(Discovery::from)
+}
+
+/// Whether a message from `address` shows its remote images: every message's with
+/// `Preferences::load_images` on, else a sender's in `Preferences::images_from`: by its
+/// address unless the message failed DMARC (`authenticity` is `fail`), by its domain only
+/// when it passed (`pass`), so a sender forged where it can be told never loads them.
+/// Memory only.
+#[uniffi::export]
+pub fn images_load(preferences: &Preferences, address: String, authenticity: Authenticity) -> bool {
+    preferences.load_images
+        || nimbra_core::remote_images::trusted(
+            &preferences.images_from,
+            &address,
+            authenticity.into(),
+        )
+}
+
+/// What `Preferences::images_from` keeps for `address`: the address in lower case, or with
+/// `whole_domain` its domain. `None` when it is not an address. Memory only.
+#[uniffi::export]
+pub fn images_entry(address: String, whole_domain: bool) -> Option<String> {
+    nimbra_core::remote_images::entry(&address, whole_domain)
+}
+
+/// Whether `Preferences::images_from` has an entry that takes in `address`, its own or its
+/// domain's, whatever its message's DMARC said: for a menu that offers to add or remove it.
+/// Memory only.
+#[uniffi::export]
+pub fn images_listed(images_from: Vec<String>, address: String) -> bool {
+    nimbra_core::remote_images::listed(&images_from, &address)
 }
 
 /// The action that undoes `action`, if there is one (Undo after Done is Move to Inbox).
@@ -136,6 +169,20 @@ pub fn day_time(year: i32, month: u32, day: u32, time: TimeOfDay) -> Option<i64>
 #[uniffi::export]
 pub fn contact_scan_pause_seconds() -> u32 {
     nimbra_core::contacts::SCAN_PAUSE.as_secs() as u32
+}
+
+/// The colours an account (`Engine::set_account_color`) or a label
+/// (`Engine::set_label_color`) can be given, in the order the Mac shows them: Gmail's own,
+/// so a label's shows in Gmail as it is. Memory only.
+#[uniffi::export]
+pub fn color_palette() -> Vec<PaletteColor> {
+    nimbra_core::label_colors::PALETTE
+        .iter()
+        .map(|(name, hex)| PaletteColor {
+            name: name.to_string(),
+            hex: hex.to_string(),
+        })
+        .collect()
 }
 
 /// Whether this is one email address, as the engine checks it. Memory only.

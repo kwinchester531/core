@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use anyhow::{Result, anyhow};
 
 use crate::mail::{
-    Change, Changes, Draft, DraftGone, HistoryExpired, Label, Message, Offline, Outgoing, Person,
-    Provider, SavedDraft, SearchCount, Summary, View,
+    Busy, Change, Changes, Draft, DraftGone, HistoryExpired, Label, Message, Offline, Outgoing,
+    Person, Provider, SavedDraft, SearchCount, Summary, View,
 };
 use crate::store::Store;
 
@@ -46,10 +46,19 @@ pub struct Fake {
     /// Changes to these threads fail as offline while the server answers the rest (a
     /// server that drops the connection on one request).
     pub unreachable_threads: Mutex<Vec<String>>,
+    /// These threads come with no messages, as an IMAP server answers a thread it no
+    /// longer has.
+    pub empty_threads: Mutex<Vec<String>>,
     /// Sending fails as offline while the server answers the rest (its SMTP server, say).
     pub sending_unreachable: AtomicBool,
+    /// Changes and sending fail as `Busy` (the server had no room for them) while the
+    /// server answers the rest.
+    pub busy: AtomicBool,
     /// `wait_for_change` says there was one.
     pub changed: AtomicBool,
+    /// How many times `counts` was asked.
+    pub counts_asked: AtomicU64,
+    clock: crate::listing::CountClock,
     serial: AtomicU64,
 }
 
@@ -67,8 +76,12 @@ impl Fake {
             draft_threads: Mutex::new(HashMap::new()),
             offline: AtomicBool::new(false),
             unreachable_threads: Mutex::new(Vec::new()),
+            empty_threads: Mutex::new(Vec::new()),
             sending_unreachable: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
             changed: AtomicBool::new(false),
+            counts_asked: AtomicU64::new(0),
+            clock: crate::listing::CountClock::default(),
             serial: AtomicU64::new(0),
         })
     }
@@ -251,6 +264,9 @@ impl Provider for Fake {
     }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
         let summary = self.summary(id, false)?;
+        if locked(&self.empty_threads).iter().any(|t| t == id) {
+            return Ok(Vec::new());
+        }
         let from = Person {
             name: summary.sender.clone(),
             address: format!("{id}@example.com"),
@@ -269,6 +285,7 @@ impl Provider for Fake {
             unsubscribe: None,
             address: from.address.clone(),
             message_id: format!("<{id}@example.com>"),
+            references: Vec::new(),
             others: Vec::new(),
             sender: summary.sender.clone(),
             snippet: summary.snippet.clone(),
@@ -288,6 +305,9 @@ impl Provider for Fake {
     }
     fn change(&self, id: &str, change: Change) -> Result<()> {
         self.online()?;
+        if self.busy.load(Ordering::SeqCst) {
+            return Err(Busy.into());
+        }
         if locked(&self.unreachable_threads).iter().any(|t| t == id) {
             return Err(anyhow!(Offline).context("the server closed the connection"));
         }
@@ -365,6 +385,9 @@ impl Provider for Fake {
     }
     fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
         self.online()?;
+        if self.busy.load(Ordering::SeqCst) {
+            return Err(Busy.into());
+        }
         if !locked(&self.drafts).contains_key(id) {
             return Err(crate::mail::DraftGone.into());
         }
@@ -393,6 +416,9 @@ impl Provider for Fake {
     }
     fn send_message(&self, outgoing: &Outgoing) -> Result<()> {
         self.online()?;
+        if self.busy.load(Ordering::SeqCst) {
+            return Err(Busy.into());
+        }
         if self.sending_unreachable.load(Ordering::SeqCst) {
             return Err(anyhow!(Offline).context("the mail server closed the connection"));
         }
@@ -442,8 +468,9 @@ impl Provider for Fake {
         self.edit(id, add, remove)
     }
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
+        self.counts_asked.fetch_add(1, Ordering::SeqCst);
         let threads = locked(&self.threads);
-        label_ids
+        let counts: HashMap<String, (u32, u32)> = label_ids
             .iter()
             .map(|id| {
                 let with: Vec<&Summary> =
@@ -451,7 +478,12 @@ impl Provider for Fake {
                 let unread = with.iter().filter(|t| t.unread).count() as u32;
                 (id.clone(), (unread, with.len() as u32))
             })
-            .collect()
+            .collect();
+        self.clock.counted(counts.keys());
+        counts
+    }
+    fn count_clock(&self) -> Option<&crate::listing::CountClock> {
+        Some(&self.clock)
     }
     /// Unread threads with one of `labels` (the user's own) and none of the inbox, Spam,
     /// Trash, Sent, Drafts or Blocked.

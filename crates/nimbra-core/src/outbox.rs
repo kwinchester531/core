@@ -53,6 +53,12 @@ pub fn queue(store: &Store, thread_id: &str, change: mail::Change) -> anyhow::Re
     Ok(())
 }
 
+/// `queue` for many changes, in one write. Blocking (disk).
+pub fn queue_all(store: &Store, changes: Vec<(String, mail::Change)>) -> anyhow::Result<()> {
+    store.update(RECORD, |outbox: &mut Outbox| outbox.changes.extend(changes))?;
+    Ok(())
+}
+
 /// Catch-ups in a row that stopped at what waited first although the server answered, and
 /// why the last one did. The app keeps one for each account, in memory: a relaunch counts
 /// afresh.
@@ -103,6 +109,32 @@ pub struct CaughtUp {
     pub kept: Vec<(String, bool, bool)>,
 }
 
+/// Changes sent together at most (`Provider::change_many`).
+pub const AT_ONCE: usize = 100;
+
+/// The queue in batches to send with `change_many`, in order: each a run of the same
+/// change, a thread at most once, `AT_ONCE` at most. A thread's later change waits for
+/// the next batch, after its earlier one.
+fn batches(changes: &[(String, mail::Change)]) -> Vec<&[(String, mail::Change)]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut threads = std::collections::HashSet::new();
+    for (n, (id, change)) in changes.iter().enumerate() {
+        let ends = n > start
+            && (n - start == AT_ONCE || *change != changes[start].1 || threads.contains(id));
+        if ends {
+            batches.push(&changes[start..n]);
+            start = n;
+            threads.clear();
+        }
+        threads.insert(id);
+    }
+    if start < changes.len() {
+        batches.push(&changes[start..]);
+    }
+    batches
+}
+
 /// Sends what waited for the connection, in order. Blocking.
 ///
 /// `stuck` is the account's count of catch-ups that stopped while the server answered
@@ -117,18 +149,25 @@ pub fn catch_up(
     // Is the server reachable again?
     client.profile()?;
     let mut done = CaughtUp::default();
-    for (id, change) in changes {
-        match client.change(id, *change) {
-            Err(error) if error.is::<mail::Offline>() => {
-                if !stuck.stopped(&done, &error) {
-                    return Ok(done);
+    for batch in batches(changes) {
+        let ids: Vec<String> = batch.iter().map(|(id, _)| id.clone()).collect();
+        for result in client.change_many(&ids, batch[0].1) {
+            match result {
+                Err(error) if error.is::<mail::Offline>() => {
+                    if !stuck.stopped(&done, &error) {
+                        return Ok(done);
+                    }
+                    stuck.clear();
+                    done.changes += 1;
+                    done.set_aside += 1;
                 }
-                stuck.clear();
-                done.changes += 1;
-                done.set_aside += 1;
+                // The server answered but said to slow down, or had no room for the
+                // request: it stays queued for the next pass, never counted as stuck (that
+                // is not this change's fault) and never dropped.
+                Err(error) if mail::retry_later(&error) => return Ok(done),
+                // Anything else (the thread is gone, say) is dropped.
+                _ => done.changes += 1,
             }
-            // Anything else (the thread is gone, say) is dropped.
-            _ => done.changes += 1,
         }
     }
     for job in queue {
@@ -137,6 +176,9 @@ pub fn catch_up(
             Some(Ok(())) => done.sent += 1,
             Some(Err(error)) => {
                 let unsure = match job.stage() {
+                    // The server had no room for it: it waits for the next pass, not
+                    // counted as stuck.
+                    Stage::Held if error.is::<mail::Busy>() => return Ok(done),
                     // Still offline, unless the server answered and this never goes.
                     Stage::Held => {
                         if !stuck.stopped(&done, &error) {
@@ -221,7 +263,8 @@ pub fn ready(outgoing: &mail::Outgoing) -> Result<(), NotReady> {
 /// What a failed send means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failed {
-    /// The server could not be reached and nothing left: it waits in the queue.
+    /// The server could not be reached, or had no room for the request (`mail::Busy`), and
+    /// nothing left: it waits in the queue.
     Offline,
     /// A request was out and its answer never came: it may have been sent. Never sent again
     /// by itself: to Drafts, and the user checks Sent.
@@ -234,7 +277,7 @@ pub enum Failed {
 pub fn failed(error: &anyhow::Error) -> Failed {
     if error.is::<mail::MayHaveArrived>() {
         Failed::Unsure
-    } else if error.is::<mail::Offline>() {
+    } else if error.is::<mail::Offline>() || error.is::<mail::Busy>() {
         Failed::Offline
     } else {
         Failed::Refused
@@ -280,6 +323,36 @@ mod tests {
 
     fn change(id: &str) -> (String, mail::Change) {
         (id.to_string(), mail::Change::Archive)
+    }
+
+    #[test]
+    fn the_queue_goes_out_in_batches_of_one_change_each_thread_once_in_order() {
+        use mail::Change::{Archive, Star};
+        let mut changes: Vec<(String, mail::Change)> = (0..AT_ONCE + 5)
+            .map(|n| (format!("t{n}"), Archive))
+            .collect();
+        changes.push(("t0".into(), Star));
+        changes.push(("s".into(), Star));
+        changes.push(("s".into(), Archive));
+        changes.push(("u".into(), Archive));
+        changes.push(("u".into(), Archive));
+        let sizes: Vec<(usize, mail::Change)> = batches(&changes)
+            .iter()
+            .map(|b| (b.len(), b[0].1))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                (AT_ONCE, Archive),
+                (5, Archive),
+                (2, Star),
+                (2, Archive),
+                (1, Archive)
+            ]
+        );
+        let flat: Vec<&(String, mail::Change)> = batches(&changes).into_iter().flatten().collect();
+        assert!(flat.into_iter().eq(changes.iter()), "nothing reordered");
+        assert!(batches(&[]).is_empty());
     }
 
     #[test]
@@ -376,6 +449,68 @@ mod tests {
     }
 
     #[test]
+    fn a_change_the_server_is_too_busy_for_waits_and_is_never_stuck() {
+        let fake = crate::testing::Fake::new("me@example.com");
+        fake.add(crate::testing::Fake::thread("a", &["INBOX"], 1));
+        fake.add(crate::testing::Fake::thread("b", &["INBOX"], 2));
+        let client: Arc<mail::Client> = fake.clone();
+        let store = Store::temp();
+        queue(&store, "a", mail::Change::Archive).unwrap();
+        queue(&store, "b", mail::Change::Star).unwrap();
+        fake.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut stuck = Stuck::default();
+        for _ in 0..TRIES * 2 {
+            let done = catch_up(&*client, &load(&store).changes, &[], &mut stuck).unwrap();
+            assert_eq!((done.changes, done.set_aside), (0, 0), "it stays queued");
+        }
+        assert_eq!(
+            (stuck.tries(), stuck.why()),
+            (0, None),
+            "never counted as stuck"
+        );
+        assert_eq!(load(&store).changes.len(), 2, "nothing dropped");
+        fake.busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        let done = catch_up(&*client, &load(&store).changes, &[], &mut stuck).unwrap();
+        assert_eq!((done.changes, done.set_aside), (2, 0));
+        assert!(!drop_caught_up(&store, done.changes).unwrap());
+        assert!(!fake.labels_of("a").contains(&"INBOX".to_string()));
+        assert!(fake.labels_of("b").contains(&"STARRED".to_string()));
+    }
+
+    #[test]
+    fn a_message_the_server_is_too_busy_for_waits_and_is_sent_later() {
+        let fake = crate::testing::Fake::new("me@example.com");
+        let client: Arc<mail::Client> = fake.clone();
+        let store = Arc::new(Store::temp());
+        let mail = QueuedMail {
+            draft_id: None,
+            outgoing: mail::Outgoing {
+                to: "ana@example.com".into(),
+                subject: "Hello".into(),
+                ..mail::Outgoing::default()
+            },
+        };
+        let job = Job::new("me".into(), 1, client.clone(), Some(store), mail).unwrap();
+        fake.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = job.send().unwrap().unwrap_err();
+        assert_eq!(failed(&error), Failed::Offline, "not refused");
+        assert_eq!(job.stage(), Stage::Held, "it waits");
+        let mut stuck = Stuck::default();
+        for _ in 0..TRIES * 2 {
+            let done = catch_up(&*client, &[], std::slice::from_ref(&job), &mut stuck).unwrap();
+            assert!(done.kept.is_empty() && done.sent == 0);
+            assert_eq!(job.stage(), Stage::Held, "it still waits, never to Drafts");
+        }
+        assert_eq!(stuck.tries(), 0, "never counted as stuck");
+        fake.busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        let done = catch_up(&*client, &[], std::slice::from_ref(&job), &mut stuck).unwrap();
+        assert_eq!(done.sent, 1);
+        assert_eq!(job.stage(), Stage::Over);
+        assert_eq!(fake.sent.lock().unwrap().len(), 1);
+        assert!(fake.drafts.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_message_that_never_goes_while_the_server_answers_moves_to_drafts() {
         let fake = crate::testing::Fake::new("me@example.com");
         let client: Arc<mail::Client> = fake.clone();
@@ -411,6 +546,7 @@ mod tests {
             Failed::Unsure
         );
         assert_eq!(failed(&mail::Offline.into()), Failed::Offline);
+        assert_eq!(failed(&mail::Busy.into()), Failed::Offline);
         assert_eq!(failed(&anyhow::anyhow!("no")), Failed::Refused);
         assert_eq!(pick_up(Stage::Out), PickUp::MaybeSent);
         assert_eq!(pick_up(Stage::Held), PickUp::Send);

@@ -1,12 +1,16 @@
 //! The background fill: older mail kept page by page, newest to oldest, through the
-//! account's All Mail, so search and scrolling find it on the device. Resumable (where it
-//! is, is All Mail's edge in the store), bounded (a page, then a pause; longer pauses when
-//! the server says to slow down) and stopped at the window the user chose. The app
-//! decides when it runs (`Backfill::start`, or `backfill_step` page by page).
+//! account's All Mail, so search and scrolling find it on the device; then the messages of
+//! every thread kept, a few at a time, newest first, so each opens at once, offline too,
+//! and search finds the words in them. Resumable (where it is, is All Mail's edge and the
+//! threads without their messages in the store), bounded (a page or a few threads, then a
+//! pause; longer pauses when the server says to slow down) and stopped at the window the
+//! user chose. The app decides when it runs (`Backfill::start`, or `backfill_step` step by
+//! step).
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::params;
@@ -19,8 +23,8 @@ use crate::mail::{self, View};
 
 /// How long mail is kept on the device: the setting "Keep mail on this Mac for". It
 /// bounds what the store keeps (a thread whose latest message is older goes, drafts
-/// aside) and how far back the background fill goes. Kept in the store
-/// (`MailStore::window`, `set_window`).
+/// aside), how far back the background fill goes, and so how much room the mail takes.
+/// Kept in the store (`MailStore::window`, `set_window`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Window {
     ThreeMonths,
@@ -91,6 +95,9 @@ pub enum Step {
     Done,
 }
 
+/// Threads whose messages one step of the fill fetches, once All Mail's rows are kept.
+pub(crate) const THREADS_A_STEP: usize = 10;
+
 /// How far the fill is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Progress {
@@ -98,7 +105,12 @@ pub struct Progress {
     pub threads: u64,
     /// The oldest date All Mail is kept back to, without a gap.
     pub oldest_ms: Option<i64>,
-    /// It reached the window or the account's oldest mail.
+    /// All Mail's rows are kept back to the window or the account's oldest mail.
+    pub listed: bool,
+    /// Threads kept with their messages, and without them yet.
+    pub with_messages: u64,
+    pub without_messages: u64,
+    /// Both: every thread back to the window is kept with its messages.
     pub done: bool,
     /// A job is running (`Backfill`), and paused.
     pub running: bool,
@@ -111,37 +123,137 @@ fn all_mail() -> String {
     listing::record(View::AllMail, None)
 }
 
-/// One page of the fill: the page of All Mail past what the store has, kept, back to the
-/// store's window. Blocking (network).
+/// One step of the fill: the page of All Mail past what the store has, kept, back to the
+/// store's window; once there, the messages of the newest few threads kept without them.
+/// A thread whose messages cannot be had (gone from the server) is passed over in this
+/// step. Blocking (network).
 /// Its requests go in the background (`quota::background`): they wait for what Gmail's
 /// rate limit leaves, and never before a request someone is waiting for.
 pub fn backfill_step(client: &mail::Client, db: &MailStore) -> Result<Step> {
-    step(client, db, None)
+    step(client, db, None, &mut HashSet::new())
 }
 
 /// `backfill_step`; while `hold` is set, its requests give up waiting for units at once
-/// (`quota::Held`).
-fn step(client: &mail::Client, db: &MailStore, hold: Option<&Arc<AtomicBool>>) -> Result<Step> {
-    if progress(db)?.done {
+/// (`quota::Held`). Threads in `passed` are passed over; one whose messages cannot be had
+/// joins them.
+fn step(
+    client: &mail::Client,
+    db: &MailStore,
+    hold: Option<&Arc<AtomicBool>>,
+    passed: &mut HashSet<String>,
+) -> Result<Step> {
+    let now = progress(db)?;
+    if now.done {
         return Ok(Step::Done);
     }
-    let fill = || extend(client, db, &all_mail(), View::AllMail, None, FETCH);
-    let extended = match hold {
-        Some(hold) => crate::quota::background_unless(hold, fill),
-        None => crate::quota::background(fill),
-    }?;
-    Ok(match extended {
-        Extended::More => Step::More,
-        Extended::End | Extended::AtWindow(_) => Step::Done,
-    })
+    let background = |work: &mut dyn FnMut() -> Result<Step>| match hold {
+        Some(hold) => crate::quota::background_unless(hold, work),
+        None => crate::quota::background(work),
+    };
+    if !now.listed {
+        return background(&mut || {
+            Ok(
+                match extend(client, db, &all_mail(), View::AllMail, None, FETCH, None)? {
+                    Extended::More => Step::More,
+                    // The messages next, if any thread is without them.
+                    Extended::End | Extended::AtWindow(_) => {
+                        if message_counts(db)?.1 > 0 {
+                            Step::More
+                        } else {
+                            Step::Done
+                        }
+                    }
+                },
+            )
+        });
+    }
+    background(&mut || keep_messages(client, db, passed))
+}
+
+/// Fetches and keeps the messages of the newest `THREADS_A_STEP` threads kept without them
+/// (those in `passed` aside). A thread that changed while its messages were on their way
+/// is left for a later step; one whose messages cannot be had joins `passed`. `Done` when
+/// none is left, or none of them could be had.
+fn keep_messages(
+    client: &mail::Client,
+    db: &MailStore,
+    passed: &mut HashSet<String>,
+) -> Result<Step> {
+    let wanted = {
+        let most = (passed.len() + THREADS_A_STEP) as i64;
+        db.read(move |db| {
+            let mut statement = db.prepare_cached(
+                "SELECT t.id FROM threads t
+                 WHERE NOT EXISTS (SELECT 1 FROM contents c WHERE c.thread = t.rowid)
+                 ORDER BY t.timestamp_ms DESC LIMIT ?1",
+            )?;
+            let ids = statement
+                .query_map(params![most], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(ids)
+        })?
+    };
+    let wanted: Vec<String> = wanted
+        .into_iter()
+        .filter(|id| !passed.contains(id))
+        .take(THREADS_A_STEP)
+        .collect();
+    if wanted.is_empty() {
+        return Ok(Step::Done);
+    }
+    // Every one passed over: none left that can be had (until a later run).
+    let mut all_passed = true;
+    for id in wanted {
+        // As listed now: kept only if still so once its messages are here.
+        let Some(before) = db.thread(&id)? else {
+            continue;
+        };
+        let messages = match client.thread(&id) {
+            Ok(messages) if !messages.is_empty() => messages,
+            // Offline, signed out, the rate limit, a pause: the step stops, to go on later.
+            Err(error) if waits(&error) => return Err(error),
+            // Gone from the server (IMAP answers it with no messages), or a message it
+            // cannot read: passed over, never kept as a thread without messages.
+            _ => {
+                passed.insert(id);
+                continue;
+            }
+        };
+        all_passed = false;
+        let Some(mut row) = db.thread(&id)? else {
+            continue;
+        };
+        if row.loaded || row.snippet != before.snippet || row.message_count != before.message_count
+        {
+            continue;
+        }
+        row.fill(messages);
+        db.keep_content(&row)?;
+    }
+    Ok(if all_passed { Step::Done } else { Step::More })
+}
+
+/// Whether a failed fetch is the account's or the connection's (try again later, for
+/// every thread) rather than the thread's own.
+fn waits(error: &anyhow::Error) -> bool {
+    error.is::<crate::quota::Held>()
+        || error.is::<mail::Offline>()
+        || error.is::<mail::SignedOut>()
+        || rate_limited(error)
+}
+
+/// Threads kept with their messages, and without them. Blocking (disk).
+fn message_counts(db: &MailStore) -> Result<(u64, u64)> {
+    let (threads, with) = db.counts()?;
+    Ok((with, threads.saturating_sub(with)))
 }
 
 /// How far the fill is, from the store (also when no job runs). Blocking (disk).
 pub fn progress(db: &MailStore) -> Result<Progress> {
-    db.read(move |db| {
+    let Some(listed) = db.read(move |db| {
         let name = all_mail();
         let Some(kept) = mailbox(db, &name)? else {
-            return Ok(Progress::default());
+            return Ok(None);
         };
         let threads: i64 = db.query_row(
             "SELECT count(*) FROM members WHERE mailbox = ?1",
@@ -152,12 +264,25 @@ pub fn progress(db: &MailStore) -> Result<Progress> {
         // At the window, and the window no longer than when it got there.
         let at_window = kept.at_window
             && cutoff_of(db)?.is_some_and(|cutoff| oldest_ms.is_none_or(|edge| cutoff >= edge));
-        Ok(Progress {
-            threads: threads.max(0) as u64,
+        Ok(Some((
+            threads,
             oldest_ms,
-            done: !kept.stale && (kept.complete || at_window),
-            ..Default::default()
-        })
+            !kept.stale && (kept.complete || at_window),
+        )))
+    })?
+    else {
+        return Ok(Progress::default());
+    };
+    let (threads, oldest_ms, listed) = listed;
+    let (with_messages, without_messages) = message_counts(db)?;
+    Ok(Progress {
+        threads: threads.max(0) as u64,
+        oldest_ms,
+        listed,
+        with_messages,
+        without_messages,
+        done: listed && without_messages == 0,
+        ..Default::default()
     })
 }
 
@@ -185,6 +310,21 @@ impl Backfill {
     /// Starts filling the account's older mail, page by page at `pace`, back to the
     /// store's window.
     pub fn start(client: Arc<mail::Client>, db: Arc<MailStore>, pace: Pace) -> Backfill {
+        Self::start_with(client, db, pace, false)
+    }
+
+    /// For providers with their own request scheduler. After a successful page,
+    /// idle for its elapsed time, capped by the usual pause.
+    pub fn start_adaptive(client: Arc<mail::Client>, db: Arc<MailStore>, pace: Pace) -> Backfill {
+        Self::start_with(client, db, pace, true)
+    }
+
+    fn start_with(
+        client: Arc<mail::Client>,
+        db: Arc<MailStore>,
+        pace: Pace,
+        adaptive: bool,
+    ) -> Backfill {
         let shared = Arc::new(Shared {
             control: Mutex::new(Control {
                 stop: false,
@@ -200,7 +340,7 @@ impl Backfill {
         let running = shared.clone();
         let started = std::thread::Builder::new()
             .name("nimbra-backfill".into())
-            .spawn(move || run(&*client, &db, pace, &running));
+            .spawn(move || run(&*client, &db, pace, &running, adaptive));
         if started.is_err() {
             locked(&shared.control).progress.running = false;
         }
@@ -244,8 +384,20 @@ impl Drop for Backfill {
     }
 }
 
-fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
+/// The pause after a page that came: adaptive, as long as the page took (at least 150 ms,
+/// at most `pace.pause`), so a fast server fills sooner and a slow one is given room.
+fn page_pause(pace: Pace, adaptive: bool, elapsed: Duration) -> Duration {
+    if adaptive {
+        elapsed.max(Duration::from_millis(150)).min(pace.pause)
+    } else {
+        pace.pause
+    }
+}
+
+fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adaptive: bool) {
     let mut wait = pace.pause;
+    // Threads whose messages could not be had, passed over until the next run.
+    let mut passed = HashSet::new();
     loop {
         {
             let control = locked(&shared.control);
@@ -257,11 +409,15 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
                 break;
             }
         }
-        let step = step(client, db, Some(&shared.hold));
+        let started = Instant::now();
+        let step = step(client, db, Some(&shared.hold), &mut passed);
         let mut control = locked(&shared.control);
         if let Ok(now) = progress(db) {
             control.progress.threads = now.threads;
             control.progress.oldest_ms = now.oldest_ms;
+            control.progress.listed = now.listed;
+            control.progress.with_messages = now.with_messages;
+            control.progress.without_messages = now.without_messages;
             control.progress.done = now.done;
         }
         match step {
@@ -269,14 +425,15 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
                 control.progress.done = true;
                 control.progress.error = None;
                 eprintln!(
-                    "nimbra: older mail all kept ({} threads)",
-                    control.progress.threads
+                    "nimbra: older mail all kept ({} threads, {} passed over)",
+                    control.progress.threads,
+                    passed.len()
                 );
                 break;
             }
             Ok(Step::More) => {
                 control.progress.error = None;
-                wait = pace.pause;
+                wait = page_pause(pace, adaptive, started.elapsed());
             }
             // Paused or stopped while it waited: asked again on resume, no error.
             Err(error) if error.is::<crate::quota::Held>() => {}
@@ -295,6 +452,9 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
                 }
                 // Slower after each failure, up to the longest wait.
                 wait = (wait.max(pace.pause) * 2).min(pace.longest_wait);
+                if adaptive && error.is::<mail::RateLimited>() {
+                    wait = wait.max(Duration::from_secs(5)).min(pace.longest_wait);
+                }
                 eprintln!(
                     "nimbra: older mail paused ({why}); trying again in {} s",
                     wait.as_secs()
@@ -314,13 +474,14 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared) {
 }
 
 /// Why a step failed, in a few words (never what the server said about the mail), or
-/// `None` when it is only the server's rate limit.
+/// `None` when it is only the server's rate limit, or the account's other requests keeping
+/// its request slots taken (`mail::Busy`).
 fn describe(error: &anyhow::Error) -> Option<String> {
     Some(if error.is::<mail::Offline>() {
         "offline".into()
     } else if error.is::<mail::SignedOut>() {
         "signed out".into()
-    } else if rate_limited(error) {
+    } else if rate_limited(error) || error.is::<mail::Busy>() {
         return None;
     } else {
         "the server did not answer".into()
@@ -340,8 +501,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adaptive_pause_tracks_successful_pages_within_bounds() {
+        let pace = Pace::default();
+        let ms = Duration::from_millis;
+        assert_eq!(page_pause(pace, true, ms(10)), ms(150));
+        assert_eq!(page_pause(pace, true, ms(420)), ms(420));
+        assert_eq!(page_pause(pace, true, ms(1500)), pace.pause);
+        assert_eq!(page_pause(pace, false, ms(10)), pace.pause);
+    }
+
+    #[test]
     fn a_rate_limit_is_no_error_to_show() {
         assert_eq!(describe(&mail::RateLimited.into()), None);
+        // Waiting on the account's own requests is no error to show either.
+        assert_eq!(describe(&mail::Busy.into()), None);
         let answered = mail::Answered {
             code: 429,
             text: String::new(),

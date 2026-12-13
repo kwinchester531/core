@@ -75,8 +75,6 @@ pub(crate) fn elsewhere_query<'a>(leave_out: impl IntoIterator<Item = &'a str>) 
     }
     query
 }
-/// The user's labels counted for the sidebar (`Client::counts`), the first in the list.
-const LABELS_COUNTED: usize = 8;
 /// Read, archive and label (no permanent delete), plus the basic profile (name and photo)
 /// for the account row.
 const SCOPE: &str =
@@ -244,23 +242,22 @@ fn built_in(key: &str) -> Option<&'static str> {
 
 // ------------------------------------------------------------------ keychain
 
-fn keychain(account: &str) -> Result<keyring::Entry> {
+/// The name the account's sign-in is saved under in the system keychain.
+fn keychain_user(account: &str) -> Result<String> {
     if !is_account_id(account) {
         bail!("unexpected account id");
     }
-    let user = if account.is_empty() {
+    Ok(if account.is_empty() {
         KEYCHAIN_USER.to_string()
     } else {
         format!("{KEYCHAIN_USER}-{account}")
-    };
-    crate::secret_store::prepare();
-    keyring::Entry::new(KEYCHAIN_SERVICE, &user).context("opening the system keychain")
+    })
 }
 
 /// The saved sign-in: `None` when there is none. A keychain that cannot be read (denied,
 /// locked) is an error, which is not being signed out.
 pub fn stored_refresh_token(account: &str) -> Result<Option<String>> {
-    match keychain(account)?.get_password() {
+    match crate::secret_store::load(KEYCHAIN_SERVICE, &keychain_user(account)?) {
         Ok(token) => Ok(Some(token)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(error) => Err(error).context("reading the sign-in from the system keychain"),
@@ -268,14 +265,13 @@ pub fn stored_refresh_token(account: &str) -> Result<Option<String>> {
 }
 
 fn store_refresh_token(account: &str, token: &str) -> Result<()> {
-    keychain(account)?
-        .set_password(token)
+    crate::secret_store::save(KEYCHAIN_SERVICE, &keychain_user(account)?, token)
         .context("saving the sign-in to the system keychain")
 }
 
 pub fn forget_refresh_token(account: &str) {
-    if let Ok(entry) = keychain(account) {
-        let _ = entry.delete_credential();
+    if let Ok(user) = keychain_user(account) {
+        crate::secret_store::forget(KEYCHAIN_SERVICE, &user);
     }
 }
 
@@ -626,6 +622,8 @@ pub struct Client {
     /// The account's share of Gmail's rate limit, which every request takes its cost from
     /// first (`quota.rs`).
     quota: Arc<crate::quota::Quota>,
+    /// When each label was last counted (`Provider::count_clock`).
+    clock: crate::listing::CountClock,
 }
 
 impl Client {
@@ -645,6 +643,7 @@ impl Client {
             listed_in: Mutex::new(None),
             fetching: Mutex::new(HashSet::new()),
             fetched: Condvar::new(),
+            clock: crate::listing::CountClock::default(),
         }
     }
 
@@ -1099,6 +1098,19 @@ impl Client {
     /// it again renews it. The history id it starts from and when it ends (Unix ms: within
     /// a week, so it is renewed before then). 100 quota units. Blocking (network).
     pub fn watch(&self, topic: &str) -> Result<(String, i64)> {
+        self.watch_labels(topic, false)
+    }
+
+    /// As `watch`, for every change to the mailbox except to messages in Sent, Drafts,
+    /// Spam or Trash (labels SENT, DRAFT, SPAM, TRASH, exclude): the inbox and the user's
+    /// own labels, those made later too. Gmail keeps one watch per mailbox, so this
+    /// replaces an inbox one (and `watch` replaces this). 100 quota units. Blocking
+    /// (network).
+    pub fn watch_all(&self, topic: &str) -> Result<(String, i64)> {
+        self.watch_labels(topic, true)
+    }
+
+    fn watch_labels(&self, topic: &str, all: bool) -> Result<(String, i64)> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Watching {
@@ -1108,11 +1120,19 @@ impl Client {
         if !is_topic(topic) {
             bail!("That is not a Pub/Sub topic.");
         }
-        let body = serde_json::json!({
-            "topicName": topic,
-            "labelIds": ["INBOX"],
-            "labelFilterBehavior": "include",
-        });
+        let body = if all {
+            serde_json::json!({
+                "topicName": topic,
+                "labelIds": ["SENT", "DRAFT", "SPAM", "TRASH"],
+                "labelFilterBehavior": "exclude",
+            })
+        } else {
+            serde_json::json!({
+                "topicName": topic,
+                "labelIds": ["INBOX"],
+                "labelFilterBehavior": "include",
+            })
+        };
         let watching: Watching = self.send(http().post(&format!("{API}/watch")), Some(body))?;
         let expiration = watching
             .expiration
@@ -1461,23 +1481,72 @@ impl Client {
         Ok(rows?.into_iter())
     }
 
-    /// Sends a batch of GET calls (`gmail_batch`), and gives each call's answer. `None`
-    /// when Gmail answered, but not with a batch answer that can be read: the caller asks
-    /// one by one instead. Fails when offline, signed out, or Gmail stays too busy.
+    /// Sends a batch of GET calls (`gmail_batch`) for rows: `batch_calls` with reads.
     fn batch(&self, paths: &[String]) -> Result<Option<Vec<Option<gmail_batch::Reply>>>> {
+        let calls: Vec<gmail_batch::Call> =
+            paths.iter().cloned().map(gmail_batch::Call::get).collect();
+        self.batch_calls(&calls, THREAD_UNITS, false)
+    }
+
+    /// Sends a batch of calls (`gmail_batch`), and gives each call's answer. `None` when
+    /// Gmail answered, but not with a batch answer that can be read: the caller asks one
+    /// by one instead. Fails when offline, signed out, or Gmail stays too busy. Each call
+    /// is charged `unit` quota units, as on its own; `write` says the calls change
+    /// something, so each counts in `writes`, and an answer lost on the way may have been
+    /// carried out (`MayHaveArrived`).
+    fn batch_calls(
+        &self,
+        calls: &[gmail_batch::Call],
+        unit: u32,
+        write: bool,
+    ) -> Result<Option<Vec<Option<gmail_batch::Reply>>>> {
+        let cost = (calls.len() as u32).saturating_mul(unit);
+        self.batch_costing(calls, cost, unit, write)
+    }
+
+    /// `batch_calls` for calls that cost `cost` quota units in all, the dearest of them
+    /// `unit`.
+    fn batch_costing(
+        &self,
+        calls: &[gmail_batch::Call],
+        cost: u32,
+        unit: u32,
+        write: bool,
+    ) -> Result<Option<Vec<Option<gmail_batch::Reply>>>> {
         use std::io::Read as _;
         let boundary = format!("nimbra-{}", random_hex(12)?);
-        let body = gmail_batch::body(&boundary, paths);
+        let body = gmail_batch::body(&boundary, calls);
         let request = http()
             .post(gmail_batch::ENDPOINT)
             .timeout(HTTP_TIMEOUT)
             .set("Content-Type", &gmail_batch::content_type(&boundary));
+        let lost = || {
+            if write {
+                anyhow::Error::new(Offline).context(MayHaveArrived)
+            } else {
+                Offline.into()
+            }
+        };
+        // Gmail charges each call in it as on its own (a thread's metadata or a change to
+        // it: 10). A batch costing more than one request may take of the bucket at once
+        // takes the rest first, in pieces, so Gmail's per-minute limit is kept all the same.
+        let piece = (crate::quota::batch_size(crate::quota::current(), unit) as u32)
+            .saturating_mul(unit)
+            .max(1);
         let mut retried = false;
         loop {
-            // Only reads: no change was asked of Gmail.
-            // Each call in it is charged as on its own (a thread's metadata: 10).
-            let cost = (paths.len() as u32).saturating_mul(THREAD_UNITS);
-            match self.authorized_as(&request, Payload::Bytes(&body), false, cost)? {
+            let mut left = cost;
+            while left > piece {
+                self.quota.take_by(piece, self.deadline)?;
+                left -= piece;
+            }
+            let result = self.authorized_as(&request, Payload::Bytes(&body), write, left)?;
+            if write {
+                // `authorized_as` counted the request: each call is a change of its own.
+                self.writes
+                    .fetch_add(calls.len().saturating_sub(1) as u64, Ordering::Relaxed);
+            }
+            match result {
                 Ok(response) => {
                     let content_type = response.header("Content-Type").unwrap_or("").to_string();
                     let mut bytes = Vec::new();
@@ -1487,7 +1556,7 @@ impl Client {
                         .read_to_end(&mut bytes)
                         .is_err()
                     {
-                        return Err(Offline.into());
+                        return Err(lost());
                     }
                     if bytes.len() as u64 > gmail_batch::MAX_REPLY_BYTES {
                         return Ok(None);
@@ -1495,7 +1564,7 @@ impl Client {
                     let Ok(text) = String::from_utf8(bytes) else {
                         return Ok(None);
                     };
-                    return Ok(gmail_batch::parse(&content_type, &text, paths.len()).ok());
+                    return Ok(gmail_batch::parse(&content_type, &text, calls.len()).ok());
                 }
                 Err(ureq::Error::Status(code @ (403 | 429), response)) => {
                     let asked = retry_after(response.header("Retry-After"));
@@ -1513,8 +1582,12 @@ impl Client {
                 }
                 // Gmail answered, but not to the batch.
                 Err(ureq::Error::Status(..)) => return Ok(None),
-                // Lost on the way. A read, so nothing is unclear about what Gmail did.
-                Err(_) => return Err(Offline.into()),
+                // A read never left, or was lost on the way: nothing is unclear about what
+                // Gmail did. A change that never left was not made either.
+                Err(error) if !write || never_left(error.kind()) => {
+                    return Err(Offline.into());
+                }
+                Err(_) => return Err(lost()),
             }
         }
     }
@@ -1764,9 +1837,8 @@ impl Client {
                     .and_then(|att| self.download(message_id, att).ok()),
             };
             let Some(bytes) = bytes else { continue };
-            if !crate::mail::inline_image(html, &cid, &mime, &bytes, &mut budget) {
-                break;
-            }
+            // One image too large for what is left skips it, not the smaller ones after it.
+            let _ = crate::mail::inline_image(html, &cid, &mime, &bytes, &mut budget);
         }
     }
 
@@ -1818,28 +1890,14 @@ impl Client {
         if !is_id(id) {
             bail!("unexpected thread id");
         }
-        let labels = |add: &[&str], remove: &[&str]| {
-            (
-                "modify",
-                Some(serde_json::json!({ "addLabelIds": add, "removeLabelIds": remove })),
-            )
-        };
         // Every request carries a body: Gmail refuses a POST without one (HTTP 411).
         let (action, body) = match change {
-            Change::Archive => labels(&[], &["INBOX"]),
-            Change::Unarchive => labels(&["INBOX"], &[]),
-            Change::Star => labels(&["STARRED"], &[]),
-            Change::Unstar => labels(&[], &["STARRED"]),
-            Change::MarkRead => labels(&[], &["UNREAD"]),
-            Change::MarkUnread => labels(&["UNREAD"], &[]),
-            Change::Spam => labels(&["SPAM"], &["INBOX"]),
             // Only the messages in Spam: one a conversation set aside elsewhere stays where
             // it is (a deleted one does not come back), as Gmail's own Not spam does.
             Change::NotSpam => match self.messages_in(id, "SPAM")? {
                 Some(ids) => return self.modify_messages(&ids, &["INBOX"], &["SPAM"]),
-                None => labels(&["INBOX"], &["SPAM"]),
+                None => ("modify", labels_body(&["INBOX"], &["SPAM"])),
             },
-            Change::Trash => ("trash", Some(serde_json::json!({}))),
             // Only the messages in Trash, back to the inbox: one in Spam stays there.
             Change::Untrash if let Some(ids) = self.messages_in(id, "TRASH")? => {
                 for message in &ids {
@@ -1857,11 +1915,85 @@ impl Client {
                     http().post(&format!("{API}/threads/{id}/untrash")),
                     Some(serde_json::json!({})),
                 )?;
-                labels(&["INBOX"], &[])
+                ("modify", labels_body(&["INBOX"], &[]))
             }
+            plain => one_call(plain).expect("a change of one call"),
         };
-        self.send::<serde_json::Value>(http().post(&format!("{API}/threads/{id}/{action}")), body)?;
+        self.send::<serde_json::Value>(
+            http().post(&format!("{API}/threads/{id}/{action}")),
+            Some(body),
+        )?;
         Ok(())
+    }
+
+    /// `change` for many threads, in batch requests of `MOST_CALLS` (50) calls each: a
+    /// selection of 100 is two requests where it was 100. Each thread gets its own result,
+    /// in order, as `change` would give it: a thread no longer in Gmail fails as gone, one
+    /// Gmail stays too busy for as `RateLimited`. When a batch request fails as a whole
+    /// (offline, signed out, too busy), every thread not done yet gets that error
+    /// (`mail::Errors`), and nothing more is sent. A thread Gmail gives no usable answer
+    /// for, or every thread of a batch answer that cannot be read, goes on its own as
+    /// `change` (the calls are all idempotent, so one that was carried out after all is
+    /// only made again). Not spam and Restore look at a thread's messages first: those go
+    /// one thread at a time, as `change`. Blocking (network).
+    pub fn change_many(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
+        let Some((action, body)) = one_call(change) else {
+            return ids.iter().map(|id| self.change(id, change)).collect();
+        };
+        self.send_many(
+            ids,
+            |id| gmail_batch::Call::post(format!("{API_PATH}/threads/{id}/{action}"), &body),
+            |id| self.change(id, change),
+        )
+    }
+
+    /// `relabel` for many threads, in batch requests as `change_many`. Blocking (network).
+    pub fn relabel_many(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Vec<Result<()>> {
+        if !add.iter().all(is_relabel_id) || !remove.iter().all(is_relabel_id) {
+            // Refused here, before anything is sent, as `relabel` refuses them.
+            return ids.iter().map(|id| self.relabel(id, add, remove)).collect();
+        }
+        let body = labels_body(add, remove);
+        self.send_many(
+            ids,
+            |id| gmail_batch::Call::post(format!("{API_PATH}/threads/{id}/modify"), &body),
+            |id| self.relabel(id, add, remove),
+        )
+    }
+
+    /// Sends `call` for each thread in batch requests (`batched_changes`), and `one` for a
+    /// thread the batches leave to go on its own (or whose id is not one: `one` refuses it).
+    fn send_many(
+        &self,
+        ids: &[String],
+        call: impl Fn(&str) -> gmail_batch::Call,
+        one: impl Fn(&str) -> Result<()>,
+    ) -> Vec<Result<()>> {
+        let mut results: Vec<Option<Result<()>>> = ids.iter().map(|_| None).collect();
+        let batched: Vec<usize> = (0..ids.len()).filter(|&i| is_id(&ids[i])).collect();
+        let mut failed: Option<Errors> = None;
+        for chunk in batched.chunks(gmail_batch::MOST_CALLS) {
+            let calls: Vec<gmail_batch::Call> = chunk.iter().map(|&i| call(&ids[i])).collect();
+            let settled = batched_changes(
+                &calls,
+                |calls| self.batch_calls(calls, THREAD_UNITS, true),
+                // Some of it was too busy for Gmail.
+                || self.quota.slow_down(None),
+                &mut failed,
+            );
+            for (&i, result) in chunk.iter().zip(settled) {
+                results[i] = result;
+            }
+        }
+        ids.iter()
+            .zip(results)
+            .map(|(id, result)| match (result, &mut failed) {
+                (Some(result), _) => result,
+                // Nothing more is sent once a batch failed as a whole.
+                (None, Some(errors)) if is_id(id) => Err(errors.next()),
+                (None, _) => one(id),
+            })
+            .collect()
     }
 
     /// The ids of a thread's messages labelled `label`, when only some of them are: `None`
@@ -2043,6 +2175,10 @@ impl Client {
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
             reply: is_message_id(&in_reply_to).then(|| ReplyTo {
                 thread_id: thread_id.to_string(),
+                references: crate::mime::answered_references(
+                    crate::mail::message_ids(message.header("References")),
+                    &in_reply_to,
+                ),
                 message_id: in_reply_to,
             }),
         })
@@ -2337,14 +2473,12 @@ impl Client {
 
     /// Adds and removes labels in one change (a move: add the label, leave the inbox).
     pub fn relabel(&self, id: &str, add: &[&str], remove: &[&str]) -> Result<()> {
-        let system = ["INBOX", "SPAM", "TRASH", "UNREAD", "STARRED", "IMPORTANT"];
-        let ok = |l: &&str| system.contains(l) || is_label_id(l);
-        if !is_id(id) || !add.iter().all(ok) || !remove.iter().all(ok) {
+        if !is_id(id) || !add.iter().all(is_relabel_id) || !remove.iter().all(is_relabel_id) {
             bail!("unexpected id");
         }
         self.send::<serde_json::Value>(
             http().post(&format!("{API}/threads/{id}/modify")),
-            Some(serde_json::json!({ "addLabelIds": add, "removeLabelIds": remove })),
+            Some(labels_body(add, remove)),
         )?;
         Ok(())
     }
@@ -2386,48 +2520,54 @@ impl Client {
         Ok(())
     }
 
-    /// Sidebar counts per label id, as (unread, total) threads. Unread counts only threads
-    /// still in the inbox: Gmail's own label counts include archived ("Done") threads, which
-    /// the mailboxes here do not list. Total is read for Drafts only (0 elsewhere), from the
-    /// Drafts list itself: the label's own `threadsTotal` still counts a draft moved to Trash.
-    /// A label that cannot be read is simply left out, and so is each of the user's labels
-    /// past the first `LABELS_COUNTED`: each count is a request of its own.
+    /// Sidebar counts per label id, as (unread, total) threads. The inbox, Spam and every
+    /// one of the user's labels count their unread threads wherever they are, as Gmail's
+    /// own sidebar does (a label's unread archived threads too): the label's own
+    /// `threadsUnread` (`labels.get`, 1 quota unit). The inbox's tabs count only their
+    /// unread threads still in the inbox (a category's own count has archived ones too), and
+    /// Drafts every thread, from the Drafts list itself (the label's own `threadsTotal`
+    /// still counts a draft moved to Trash): a list of thread ids each (10 units a page).
+    /// All of them go in one batch request (`gmail_batch`) per `MOST_CALLS`; a count the
+    /// batch gives no usable answer for is asked on its own. A label that cannot be read is
+    /// left out: the caller keeps what it had. Blocking (network: one request, and one more
+    /// for each list past its first page).
     pub fn counts(&self, label_ids: &[String]) -> std::collections::HashMap<String, (u32, u32)> {
         let ids = counted(label_ids);
         if ids.is_empty() || self.access_token().is_err() {
             return Default::default();
         }
-        let mut found: Vec<Option<(u32, u32)>> = vec![None; ids.len()];
-        let chunk = ids.len().div_ceil(6).max(1);
-        let priority = &crate::quota::context();
-        std::thread::scope(|scope| {
-            for (ids, out) in ids.chunks(chunk).zip(found.chunks_mut(chunk)) {
-                scope.spawn(move || {
-                    let _priority = crate::quota::enter(priority);
-                    for (id, slot) in ids.iter().zip(out) {
-                        let count = self.thread_count(id).ok();
-                        *slot = count.map(|n| {
-                            if id.as_str() == "DRAFT" {
-                                (0, n)
-                            } else {
-                                (n, 0)
-                            }
-                        });
-                    }
-                });
-            }
-        });
-        ids.into_iter()
-            .zip(found)
-            .filter_map(|(id, counts)| Some((id.clone(), counts?)))
-            .collect()
+        let found = batched_counts(
+            &ids,
+            |calls| {
+                let cost = calls
+                    .iter()
+                    .map(|call| crate::quota::cost_of("GET", call.path()))
+                    .sum();
+                self.batch_costing(calls, cost, 1, false)
+            },
+            |id, page| self.count_pages(|token| count_page_request(id, token), Some(page)),
+            |id| self.count_one(id),
+        );
+        self.clock.counted(found.keys());
+        found
     }
 
-    /// A label's sidebar count, from thread ids (`count_page_request`): every thread in Drafts,
-    /// or the unread ones in the inbox that carry the label (Gmail has no count for two labels
-    /// together). Neither counts Spam or Trash, as their lists do not. Stops at COUNT_CAP.
-    fn thread_count(&self, label_id: &str) -> Result<u32> {
-        self.count_pages(|page| count_page_request(label_id, page))
+    /// One label's sidebar count on its own, as `counts` gives it (when its batch had no
+    /// usable answer for it). Blocking (network).
+    fn count_one(&self, label_id: &str) -> Result<(u32, u32)> {
+        match count_kind(label_id) {
+            CountKind::Label => {
+                let label: LabelCount = self.send(label_count_request(label_id)?, None)?;
+                if label.id != label_id {
+                    bail!("a count of another label than asked for");
+                }
+                Ok((label.threads_unread, 0))
+            }
+            CountKind::Listed => {
+                let n = self.count_pages(|token| count_page_request(label_id, token), None)?;
+                Ok(if label_id == "DRAFT" { (0, n) } else { (n, 0) })
+            }
+        }
     }
 
     /// Unread threads in the user's own labels and not in the inbox, Blocked left out
@@ -2440,12 +2580,16 @@ impl Client {
             .filter(|l| crate::blocking::is_label(&l.name))
             .map(|l| l.name.as_str());
         let query = elsewhere_query(blocked);
-        self.count_pages(|page| elsewhere_page_request(&query, page))
+        self.count_pages(|page| elsewhere_page_request(&query, page), None)
     }
 
     /// The threads a paged list of ids holds, page by page (`request` builds each from its
-    /// page token). Stops at COUNT_CAP.
-    fn count_pages(&self, request: impl Fn(Option<&str>) -> Result<ureq::Request>) -> Result<u32> {
+    /// page token), from its first page or from `from`. Stops at COUNT_CAP.
+    fn count_pages(
+        &self,
+        request: impl Fn(Option<&str>) -> Result<ureq::Request>,
+        from: Option<&str>,
+    ) -> Result<u32> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Page {
@@ -2454,7 +2598,7 @@ impl Client {
             next_page_token: Option<String>,
         }
         let mut count = 0u32;
-        let mut token: Option<String> = None;
+        let mut token: Option<String> = from.map(str::to_string);
         loop {
             let page: Page = self.send(request(token.as_deref())?, None)?;
             count += page.threads.len() as u32;
@@ -2618,6 +2762,9 @@ impl Provider for Client {
     fn change(&self, id: &str, change: Change) -> Result<()> {
         Client::change(self, id, change)
     }
+    fn change_many(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
+        Client::change_many(self, ids, change)
+    }
     fn draft_for_thread(&self, thread_id: &str) -> Result<Draft> {
         Client::draft_for_thread(self, thread_id)
     }
@@ -2697,8 +2844,14 @@ impl Provider for Client {
     fn relabel(&self, id: &str, add: &[&str], remove: &[&str]) -> Result<()> {
         Client::relabel(self, id, add, remove)
     }
+    fn relabel_many(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Vec<Result<()>> {
+        Client::relabel_many(self, ids, add, remove)
+    }
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
         Client::counts(self, label_ids)
+    }
+    fn count_clock(&self) -> Option<&crate::listing::CountClock> {
+        Some(&self.clock)
     }
     fn unread_elsewhere(&self) -> Result<u32> {
         Client::unread_elsewhere(self)
@@ -2882,21 +3035,154 @@ fn is_draft_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c))
 }
 
-/// The ids `Client::counts` asks about: the system mailboxes, and the user's labels (`Label_`)
-/// up to `LABELS_COUNTED`.
+/// The ids `Client::counts` asks about: every one that is a label id (the system mailboxes
+/// and all of the user's labels), each once.
 fn counted(label_ids: &[String]) -> Vec<&String> {
-    let mut labels = 0;
+    let mut seen = HashSet::new();
     label_ids
         .iter()
         .filter(|id| is_label_id(id))
-        .filter(|id| {
-            if !id.starts_with("Label_") {
-                return true;
-            }
-            labels += 1;
-            labels <= LABELS_COUNTED
-        })
+        .filter(|id| seen.insert(id.as_str()))
         .collect()
+}
+
+/// How a label's sidebar count is read (`Client::counts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CountKind {
+    /// The label's own `threadsUnread` (`labels.get`).
+    Label,
+    /// The thread ids of a list (`count_page_request`): Drafts' every thread, a tab's
+    /// unread threads in the inbox.
+    Listed,
+}
+
+fn count_kind(label_id: &str) -> CountKind {
+    if label_id == "DRAFT" || label_id.starts_with("CATEGORY_") {
+        CountKind::Listed
+    } else {
+        CountKind::Label
+    }
+}
+
+/// A label's own numbers, as much of them as `labels.get` is asked for.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LabelCount {
+    id: String,
+    #[serde(default)]
+    threads_unread: u32,
+}
+
+/// A page of thread ids, as much of it as a count needs.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CountPage {
+    #[serde(default)]
+    threads: Vec<serde::de::IgnoredAny>,
+    next_page_token: Option<String>,
+}
+
+/// `labels.get` of a label's id and unread threads (`CountKind::Label`).
+fn label_count_request(label_id: &str) -> Result<ureq::Request> {
+    if !is_label_id(label_id) {
+        bail!("unexpected label id");
+    }
+    Ok(http()
+        .get(&format!("{API}/labels/{label_id}"))
+        .query("fields", "id,threadsUnread"))
+}
+
+/// The batch call that counts `label_id` (an id `counted` took): `label_count_request`, or
+/// the first page of `count_page_request`, as a path with its query.
+fn count_call(label_id: &str) -> gmail_batch::Call {
+    match count_kind(label_id) {
+        CountKind::Label => gmail_batch::Call::get(format!(
+            "{API_PATH}/labels/{label_id}?fields=id,threadsUnread"
+        )),
+        CountKind::Listed => {
+            let mut path =
+                format!("{API_PATH}/threads?maxResults=500&fields=threads/id,nextPageToken");
+            for label in count_list_labels(label_id) {
+                path.push_str("&labelIds=");
+                path.push_str(label);
+            }
+            gmail_batch::Call::get(path)
+        }
+    }
+}
+
+/// The labels a counted list (`CountKind::Listed`) is of: Drafts, or a tab's unread
+/// threads in the inbox.
+fn count_list_labels(label_id: &str) -> Vec<&str> {
+    match label_id {
+        "DRAFT" => vec!["DRAFT"],
+        "INBOX" => vec!["INBOX", "UNREAD"],
+        _ => vec!["INBOX", "UNREAD", label_id],
+    }
+}
+
+/// The sidebar counts of `ids` (all of them label ids, each once) from batch requests,
+/// each of at most `MOST_CALLS` calls (`count_call`), sent by `batch`
+/// (`Client::batch_costing`). A list with more than a page goes on from its next page with
+/// `rest` (label id and page token: the threads from there). A count a batch has no usable
+/// answer for (none, a refused token, or no batch answer at all) is asked on its own with
+/// `one`. A label Gmail refused (gone, too busy) is left out, and once a batch fails as a
+/// whole (offline, signed out, too busy) nothing more is asked: what was found is all.
+fn batched_counts(
+    ids: &[&String],
+    mut batch: impl FnMut(&[gmail_batch::Call]) -> Result<Option<Vec<Option<gmail_batch::Reply>>>>,
+    mut rest: impl FnMut(&str, &str) -> Result<u32>,
+    mut one: impl FnMut(&str) -> Result<(u32, u32)>,
+) -> HashMap<String, (u32, u32)> {
+    let mut found = HashMap::new();
+    for chunk in ids.chunks(gmail_batch::MOST_CALLS) {
+        let calls: Vec<gmail_batch::Call> = chunk.iter().map(|id| count_call(id)).collect();
+        let replies = match batch(&calls) {
+            Ok(Some(replies)) => replies,
+            Ok(None) => chunk.iter().map(|_| None).collect(),
+            Err(_) => break,
+        };
+        for (&id, reply) in chunk.iter().zip(replies) {
+            let counted = match reply {
+                Some(gmail_batch::Reply { status: 200, body }) => {
+                    count_of_reply(id, &body, &mut rest)
+                }
+                // Not answered, or a refused token: on its own, which renews it.
+                Some(gmail_batch::Reply { status: 401, .. }) | None => one(id).ok(),
+                // Gone, or too busy: asked again with the next count.
+                Some(_) => None,
+            };
+            if let Some(counted) = counted {
+                found.insert(id.clone(), counted);
+            }
+        }
+    }
+    found
+}
+
+/// A label's count from its call's answer in a batch (`batched_counts`). `None` when the
+/// answer is not one, or is about another label.
+fn count_of_reply(
+    label_id: &str,
+    body: &str,
+    rest: &mut impl FnMut(&str, &str) -> Result<u32>,
+) -> Option<(u32, u32)> {
+    match count_kind(label_id) {
+        CountKind::Label => {
+            let label: LabelCount = serde_json::from_str(body).ok()?;
+            (label.id == label_id).then_some((label.threads_unread, 0))
+        }
+        CountKind::Listed => {
+            let page: CountPage = serde_json::from_str(body).ok()?;
+            let mut n = u32::try_from(page.threads.len()).unwrap_or(u32::MAX);
+            if let Some(next) = page.next_page_token
+                && n < COUNT_CAP
+            {
+                n = n.saturating_add(rest(label_id, &next).ok()?);
+            }
+            Some(if label_id == "DRAFT" { (0, n) } else { (n, 0) })
+        }
+    }
 }
 
 /// Label ids go into request queries, so only accept the characters Gmail uses.
@@ -3147,6 +3433,115 @@ fn metadata_path(id: &str) -> String {
     format!("{API_PATH}/threads/{id}?{query}")
 }
 
+/// A label `relabel` may add or take off: one of the user's, or a system one that moves a
+/// thread (Inbox, Spam, Trash) or marks it.
+fn is_relabel_id(label: &&str) -> bool {
+    ["INBOX", "SPAM", "TRASH", "UNREAD", "STARRED", "IMPORTANT"].contains(label)
+        || is_label_id(label)
+}
+
+/// The body of a thread's `modify`: the labels it adds and takes off.
+fn labels_body(add: &[&str], remove: &[&str]) -> serde_json::Value {
+    serde_json::json!({ "addLabelIds": add, "removeLabelIds": remove })
+}
+
+/// The one call to a thread a change is (`threads/{id}/{action}`, with its body), or
+/// `None` for Not spam and Restore, which look at the thread's messages first (`change`).
+fn one_call(change: Change) -> Option<(&'static str, serde_json::Value)> {
+    let labels = |add: &[&str], remove: &[&str]| Some(("modify", labels_body(add, remove)));
+    match change {
+        Change::Archive => labels(&[], &["INBOX"]),
+        Change::Unarchive => labels(&["INBOX"], &[]),
+        Change::Star => labels(&["STARRED"], &[]),
+        Change::Unstar => labels(&[], &["STARRED"]),
+        Change::MarkRead => labels(&[], &["UNREAD"]),
+        Change::MarkUnread => labels(&["UNREAD"], &[]),
+        Change::Spam => labels(&["SPAM"], &["INBOX"]),
+        Change::Trash => Some(("trash", serde_json::json!({}))),
+        Change::NotSpam | Change::Untrash => None,
+    }
+}
+
+/// What batch requests settle of one change per thread (`calls`, at most `MOST_CALLS`),
+/// by call: its result, as `send` would give it on its own (a thread no longer in Gmail
+/// fails as gone), or `None` when it is left to go on its own (Gmail gave no usable answer
+/// for it). `batch` sends one (`Client::batch_calls`); `busy` is told when Gmail was too
+/// busy for some calls, before they are sent again, once: still too busy, they fail as
+/// `RateLimited`. A batch request that fails as a whole (offline, signed out, too busy)
+/// is kept in `failed`, and every call not done yet gets its error (`mail::Errors`); once
+/// `failed` holds one, nothing is sent, and every call gets it.
+fn batched_changes(
+    calls: &[gmail_batch::Call],
+    mut batch: impl FnMut(&[gmail_batch::Call]) -> Result<Option<Vec<Option<gmail_batch::Reply>>>>,
+    mut busy: impl FnMut(),
+    failed: &mut Option<Errors>,
+) -> Vec<Option<Result<()>>> {
+    enum Slot {
+        /// Not answered (or not usably): on its own, unless a batch failed.
+        Open,
+        /// Gmail is too busy for it.
+        Busy(u16, String),
+        Done(Result<()>),
+    }
+    let mut slots: Vec<Slot> = calls.iter().map(|_| Slot::Open).collect();
+    for attempt in 0..=1 {
+        if failed.is_some() {
+            break;
+        }
+        let asked: Vec<usize> = (0..calls.len())
+            .filter(|&i| !matches!(slots[i], Slot::Done(_)))
+            .collect();
+        if asked.is_empty() {
+            break;
+        }
+        if attempt > 0 {
+            busy();
+        }
+        let sent: Vec<gmail_batch::Call> = asked.iter().map(|&i| calls[i].clone()).collect();
+        let replies = match batch(&sent) {
+            Ok(Some(replies)) => replies,
+            answer => {
+                if let Err(error) = answer {
+                    *failed = Some(Errors::new(error));
+                }
+                for &i in &asked {
+                    slots[i] = Slot::Open;
+                }
+                break;
+            }
+        };
+        for (&i, reply) in asked.iter().zip(replies) {
+            slots[i] = match reply {
+                Some(gmail_batch::Reply {
+                    status: 200..=299, ..
+                }) => Slot::Done(Ok(())),
+                Some(gmail_batch::Reply {
+                    status: status @ (403 | 429),
+                    body,
+                }) if is_rate_limited(status, &body) => Slot::Busy(status, body),
+                // A refused token: on its own, which renews it.
+                Some(gmail_batch::Reply { status: 401, .. }) | None => Slot::Open,
+                // As `send` tells it (404: gone).
+                Some(gmail_batch::Reply { status, body }) => {
+                    Slot::Done(Err(api_error(status, &body)))
+                }
+            };
+        }
+        // Only calls Gmail was too busy for are worth another batch.
+        if !slots.iter().any(|s| matches!(s, Slot::Busy(..))) {
+            break;
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| match slot {
+            Slot::Done(result) => Some(result),
+            Slot::Busy(status, body) => Some(Err(api_error(status, &body))),
+            Slot::Open => failed.as_mut().map(|errors| Err(errors.next())),
+        })
+        .collect()
+}
+
 /// What batch requests settle of `ids` (at most `MOST_CALLS`), by thread: its row,
 /// `Some(None)` when it is gone, `None` when it is left to fetch one by one (no usable
 /// answer). `batch` sends one (`Client::batch`); `busy` is told when Gmail was too busy for
@@ -3385,12 +3780,11 @@ fn count_request(query: &str) -> Result<ureq::Request> {
         .query("q", &search_query(Some(query))?))
 }
 
-/// A page of the thread ids a label's sidebar count is counted from (`Client::thread_count`).
-/// Drafts is the Drafts list's own request (`Client::list`), so a draft in Trash, which keeps
-/// its DRAFT label, is no more counted than listed; Spam counts its unread threads (with
-/// `includeSpamTrash`, without which Gmail leaves Spam out); any other label counts its
-/// unread threads in the inbox. Without `includeSpamTrash`, Gmail leaves Spam and Trash out
-/// of Drafts and the inbox's.
+/// A page of the thread ids a listed sidebar count is counted from (`CountKind::Listed`,
+/// `count_list_labels`). Drafts is the Drafts list's own request (`Client::list`), so a
+/// draft in Trash, which keeps its DRAFT label, is no more counted than listed; a tab counts
+/// its unread threads in the inbox. Without `includeSpamTrash`, Gmail leaves Spam and Trash
+/// out of both.
 fn count_page_request(label_id: &str, page: Option<&str>) -> Result<ureq::Request> {
     if !is_label_id(label_id) {
         bail!("unexpected label id");
@@ -3399,20 +3793,8 @@ fn count_page_request(label_id: &str, page: Option<&str>) -> Result<ureq::Reques
         .get(&format!("{API}/threads"))
         .query("maxResults", "500")
         .query("fields", "threads/id,nextPageToken");
-    if label_id == "DRAFT" {
-        request = request.query("labelIds", "DRAFT");
-    } else if label_id == "SPAM" {
-        request = request
-            .query("labelIds", "SPAM")
-            .query("labelIds", "UNREAD")
-            .query("includeSpamTrash", "true");
-    } else {
-        request = request
-            .query("labelIds", "INBOX")
-            .query("labelIds", "UNREAD");
-        if label_id != "INBOX" {
-            request = request.query("labelIds", label_id);
-        }
+    for label in count_list_labels(label_id) {
+        request = request.query("labelIds", label);
     }
     paged(request, page)
 }
@@ -3525,6 +3907,9 @@ fn message_of(m: &RawMessage) -> Message {
         sender: sender_name(m.header("From")),
         address: address_of(m.header("From")),
         message_id: m.header("Message-ID").trim().to_string(),
+        references: crate::mail::capped_references(crate::mail::message_ids(
+            m.header("References"),
+        )),
         others: people(m.header("To"))
             .into_iter()
             .chain(people(m.header("Cc")))
@@ -3638,7 +4023,7 @@ fn body_text(payload: &Part) -> String {
 
 /// As much of an HTML body as is read, as for IMAP mail.
 fn html_prefix(html: &str) -> &str {
-    crate::mail::prefix(html, crate::mail::MAX_HTML_BYTES)
+    crate::mail::prefix(html, crate::mail::MAX_READ_HTML_BYTES)
 }
 
 /// The message as styled blocks: the HTML alternative when it has one (it carries
@@ -3741,13 +4126,169 @@ mod tests {
     }
 
     #[test]
-    fn counts_ask_about_the_system_mailboxes_and_the_first_labels() {
-        let labels: Vec<String> = (1..=10).map(|n| format!("Label_{n}")).collect();
-        let ids = crate::listing::count_ids(labels.iter().map(String::as_str));
+    fn counts_ask_about_every_label_once() {
+        let labels: Vec<String> = (1..=30).map(|n| format!("Label_{n}")).collect();
+        let mut ids = crate::listing::count_ids(labels.iter().map(String::as_str));
+        ids.push("INBOX".into());
+        ids.push("bad id/..".into());
         let asked: Vec<&str> = counted(&ids).into_iter().map(String::as_str).collect();
-        assert_eq!(asked.len(), 7 + LABELS_COUNTED);
-        assert!(asked.contains(&"INBOX") && asked.contains(&"Label_8"));
-        assert!(!asked.contains(&"Label_9"));
+        // The seven system mailboxes and all thirty labels, no cap; each once.
+        assert_eq!(asked.len(), 7 + 30);
+        assert!(asked.contains(&"Label_30"));
+        assert!(!asked.contains(&"bad id/.."));
+    }
+
+    #[test]
+    fn labels_are_counted_from_their_own_numbers_and_tabs_and_drafts_from_lists() {
+        let path = |id: &str| count_call(id).path().to_string();
+        // A label's own unread threads, wherever they are: 1 quota unit.
+        assert_eq!(
+            path("Label_7"),
+            "/gmail/v1/users/me/labels/Label_7?fields=id,threadsUnread"
+        );
+        assert_eq!(crate::quota::cost_of("GET", &path("Label_7")), 1);
+        for id in ["INBOX", "SPAM"] {
+            assert!(path(id).contains("/labels/"));
+        }
+        // A tab: its unread threads still in the inbox. Drafts: every thread in its list.
+        assert_eq!(
+            path("CATEGORY_SOCIAL"),
+            "/gmail/v1/users/me/threads?maxResults=500&fields=threads/id,nextPageToken\
+             &labelIds=INBOX&labelIds=UNREAD&labelIds=CATEGORY_SOCIAL"
+        );
+        assert!(path("DRAFT").ends_with("&labelIds=DRAFT"));
+        assert_eq!(crate::quota::cost_of("GET", &path("DRAFT")), 10);
+    }
+
+    #[test]
+    fn every_count_comes_in_one_batch() {
+        let names: Vec<String> = ["INBOX", "DRAFT", "SPAM", "CATEGORY_UPDATES"]
+            .into_iter()
+            .map(String::from)
+            .chain((1..=12).map(|n| format!("Label_{n}")))
+            .collect();
+        let ids: Vec<&String> = names.iter().collect();
+        let mut batches = 0;
+        let mut rest_asked = Vec::new();
+        let found = batched_counts(
+            &ids,
+            |calls| {
+                batches += 1;
+                assert_eq!(calls.len(), ids.len());
+                Ok(Some(
+                    calls
+                        .iter()
+                        .zip(&ids)
+                        .map(|(_, id)| match id.as_str() {
+                            // A second page of drafts to come.
+                            "DRAFT" => reply(
+                                200,
+                                r#"{"threads":[{"id":"t1"},{"id":"t2"}],"nextPageToken":"p2"}"#,
+                            ),
+                            "CATEGORY_UPDATES" => reply(200, r#"{"threads":[{"id":"t3"}]}"#),
+                            // Gmail leaves a zero out.
+                            "Label_3" => reply(200, r#"{"id":"Label_3"}"#),
+                            // Gone since the labels were listed.
+                            "Label_4" => reply(404, "{}"),
+                            // An answer about another label is not taken.
+                            "Label_5" => reply(200, r#"{"id":"Label_6","threadsUnread":9}"#),
+                            id => reply(200, &format!(r#"{{"id":"{id}","threadsUnread":2}}"#)),
+                        })
+                        .collect(),
+                ))
+            },
+            |id, page| {
+                rest_asked.push((id.to_string(), page.to_string()));
+                Ok(3)
+            },
+            |id| panic!("{id} asked on its own"),
+        );
+        assert_eq!(batches, 1);
+        assert_eq!(rest_asked, [("DRAFT".to_string(), "p2".to_string())]);
+        assert_eq!(found["INBOX"], (2, 0));
+        assert_eq!(found["SPAM"], (2, 0));
+        assert_eq!(found["DRAFT"], (0, 5));
+        assert_eq!(found["CATEGORY_UPDATES"], (1, 0));
+        assert_eq!(found["Label_3"], (0, 0));
+        assert_eq!(found["Label_12"], (2, 0));
+        assert!(!found.contains_key("Label_4") && !found.contains_key("Label_5"));
+    }
+
+    #[test]
+    fn a_count_the_batch_did_not_answer_is_asked_on_its_own() {
+        let names: Vec<String> = ["INBOX", "Label_1", "Label_2"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let ids: Vec<&String> = names.iter().collect();
+        let mut alone = Vec::new();
+        let found = batched_counts(
+            &ids,
+            |_| {
+                Ok(Some(vec![
+                    reply(200, r#"{"id":"INBOX","threadsUnread":4}"#),
+                    // A refused token, and no answer: each on its own.
+                    reply(401, "{}"),
+                    None,
+                ]))
+            },
+            |_, _| unreachable!(),
+            |id| {
+                alone.push(id.to_string());
+                Ok((1, 0))
+            },
+        );
+        assert_eq!(alone, ["Label_1", "Label_2"]);
+        assert_eq!(found.len(), 3);
+        // No batch answer that can be read: all of them on their own.
+        let mut alone = 0;
+        let found = batched_counts(
+            &ids,
+            |_| Ok(None),
+            |_, _| unreachable!(),
+            |_| {
+                alone += 1;
+                Ok((0, 0))
+            },
+        );
+        assert_eq!((alone, found.len()), (3, 3));
+        // Offline: nothing more is asked, and nothing is found.
+        let found = batched_counts(
+            &ids,
+            |_| Err(Offline.into()),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn more_labels_than_a_batch_holds_go_in_more_batches() {
+        let names: Vec<String> = (1..=120).map(|n| format!("Label_{n}")).collect();
+        let ids: Vec<&String> = names.iter().collect();
+        let mut sizes = Vec::new();
+        let found = batched_counts(
+            &ids,
+            |calls| {
+                sizes.push(calls.len());
+                Ok(Some(
+                    calls
+                        .iter()
+                        .map(|call| {
+                            let id = call.path().split('/').nth(6).unwrap().split('?').next();
+                            reply(
+                                200,
+                                &format!(r#"{{"id":"{}","threadsUnread":1}}"#, id.unwrap()),
+                            )
+                        })
+                        .collect(),
+                ))
+            },
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(sizes, [50, 50, 20]);
+        assert_eq!(found.len(), 120);
     }
 
     #[test]
@@ -4007,34 +4548,15 @@ mod tests {
                 ("pageToken", "next")
             ])
         );
+        // A tab: its unread threads still in the inbox.
         assert_eq!(
-            pairs("INBOX", None),
-            own(&[
-                head[0],
-                head[1],
-                ("labelIds", "INBOX"),
-                ("labelIds", "UNREAD")
-            ])
-        );
-        assert_eq!(
-            pairs("Label_1", None),
+            pairs("CATEGORY_PROMOTIONS", None),
             own(&[
                 head[0],
                 head[1],
                 ("labelIds", "INBOX"),
                 ("labelIds", "UNREAD"),
-                ("labelIds", "Label_1"),
-            ])
-        );
-        // Spam's unread, wherever they are: Gmail lists Spam only when asked to.
-        assert_eq!(
-            pairs("SPAM", None),
-            own(&[
-                head[0],
-                head[1],
-                ("labelIds", "SPAM"),
-                ("labelIds", "UNREAD"),
-                ("includeSpamTrash", "true"),
+                ("labelIds", "CATEGORY_PROMOTIONS"),
             ])
         );
         for (label, page) in [("DRAFT", "a b"), ("../x", "p")] {
@@ -4323,6 +4845,154 @@ mod tests {
         assert!(error.to_string().starts_with("Gmail error 500"));
     }
 
+    fn calls(n: usize) -> Vec<gmail_batch::Call> {
+        (0..n)
+            .map(|i| {
+                gmail_batch::Call::post(
+                    format!("{API_PATH}/threads/t{i}/modify"),
+                    &labels_body(&[], &["INBOX"]),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_change_of_one_call_goes_in_a_batch_and_one_that_looks_first_does_not() {
+        let (action, body) = one_call(Change::Archive).unwrap();
+        assert_eq!(action, "modify");
+        assert_eq!(
+            body,
+            serde_json::json!({ "addLabelIds": [], "removeLabelIds": ["INBOX"] })
+        );
+        assert_eq!(
+            one_call(Change::Spam).unwrap().1,
+            serde_json::json!({ "addLabelIds": ["SPAM"], "removeLabelIds": ["INBOX"] })
+        );
+        // Gmail refuses a POST without a body: Trash has an empty one.
+        assert_eq!(
+            one_call(Change::Trash).unwrap(),
+            ("trash", serde_json::json!({}))
+        );
+        assert!(one_call(Change::NotSpam).is_none() && one_call(Change::Untrash).is_none());
+        // `relabel`'s labels: the user's, and the system ones that move or mark a thread.
+        assert!(is_relabel_id(&"INBOX") && is_relabel_id(&"Label_12"));
+        assert!(!is_relabel_id(&"a/b") && !is_relabel_id(&""));
+    }
+
+    #[test]
+    fn a_batch_of_changes_gives_each_thread_its_own_result() {
+        let mut asked: Vec<usize> = Vec::new();
+        let mut pauses = 0;
+        let mut failed = None;
+        let results = batched_changes(
+            &calls(7),
+            |sent| {
+                asked.push(sent.len());
+                Ok(Some(if asked.len() == 1 {
+                    vec![
+                        reply(200, r#"{"id":"t0"}"#),
+                        reply(404, r#"{"error":{"code":404,"message":"Not Found"}}"#),
+                        reply(429, BUSY),
+                        // No answer, and a refused token: each goes on its own.
+                        None,
+                        reply(401, "{}"),
+                        reply(403, r#"{"error":{"message":"Forbidden"}}"#),
+                        reply(500, "{}"),
+                    ]
+                } else {
+                    // Only what is not settled is sent again: the busy one first.
+                    assert_eq!(sent[0], calls(7)[2]);
+                    vec![reply(200, "{}"), None, None]
+                }))
+            },
+            || pauses += 1,
+            &mut failed,
+        );
+        assert_eq!(asked, [7, 3]);
+        assert_eq!(pauses, 1);
+        assert!(failed.is_none());
+        assert!(matches!(results[0], Some(Ok(()))));
+        let gone = results[1].as_ref().unwrap().as_ref().unwrap_err();
+        assert!(is_gone(gone));
+        assert!(matches!(results[2], Some(Ok(()))));
+        assert!(results[3].is_none() && results[4].is_none());
+        let denied = results[5].as_ref().unwrap().as_ref().unwrap_err();
+        assert_eq!(denied.to_string(), "Gmail error 403: Forbidden");
+        assert!(!is_gone(denied) && !denied.is::<RateLimited>());
+        let broken = results[6].as_ref().unwrap().as_ref().unwrap_err();
+        assert!(broken.to_string().starts_with("Gmail error 500"));
+    }
+
+    #[test]
+    fn a_change_gmail_stays_busy_for_fails_rate_limited_after_one_more_batch() {
+        let mut failed = None;
+        let mut pauses = 0;
+        let results = batched_changes(
+            &calls(2),
+            |sent| Ok(Some(sent.iter().map(|_| reply(429, BUSY)).collect())),
+            || pauses += 1,
+            &mut failed,
+        );
+        assert_eq!(pauses, 1);
+        for result in &results {
+            assert!(
+                result
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap_err()
+                    .is::<RateLimited>()
+            );
+        }
+        assert!(failed.is_none());
+    }
+
+    #[test]
+    fn a_batch_of_changes_that_fails_as_a_whole_fails_every_thread() {
+        let no_pause = || panic!("no wait");
+        // Gmail answered, but not usably: every thread on its own.
+        let mut failed = None;
+        let results = batched_changes(&calls(2), |_| Ok(None), no_pause, &mut failed);
+        assert!(results.iter().all(Option::is_none) && failed.is_none());
+        // Offline: every thread gets it, marked so the app queues them.
+        let results = batched_changes(
+            &calls(3),
+            |_| Err(anyhow::Error::new(Offline).context(MayHaveArrived)),
+            no_pause,
+            &mut failed,
+        );
+        assert!(failed.is_some());
+        for result in &results {
+            let error = result.as_ref().unwrap().as_ref().unwrap_err();
+            assert!(error.is::<Offline>(), "{error:#}");
+        }
+        // And nothing more is sent after it.
+        let results = batched_changes(&calls(2), |_| panic!("nothing sent"), no_pause, &mut failed);
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, Some(Err(e)) if e.is::<Offline>()))
+        );
+        // Too busy as a whole on the second try: those threads get it, the done one not.
+        let mut failed = None;
+        let mut tries = 0;
+        let results = batched_changes(
+            &calls(2),
+            |_| {
+                tries += 1;
+                if tries == 1 {
+                    Ok(Some(vec![reply(200, "{}"), reply(429, BUSY)]))
+                } else {
+                    Err(RateLimited.into())
+                }
+            },
+            || {},
+            &mut failed,
+        );
+        assert!(matches!(results[0], Some(Ok(()))));
+        assert!(matches!(&results[1], Some(Err(e)) if e.is::<RateLimited>()));
+    }
+
     fn listed_thread(id: &str, history_id: &str) -> ListedThread {
         ListedThread {
             id: id.into(),
@@ -4490,7 +5160,7 @@ mod tests {
     fn html_past_the_size_cap_is_not_read() {
         let payload = html_payload(&format!(
             "{}<p>late</p>",
-            " ".repeat(crate::mail::MAX_HTML_BYTES)
+            " ".repeat(crate::mail::MAX_READ_HTML_BYTES)
         ));
         let blocks = body_blocks(&payload);
         assert!(blocks.iter().all(|b| !b.text.contains("late")));
@@ -4739,6 +5409,7 @@ mod tests {
         message.reply = Some(crate::mail::ReplyTo {
             thread_id: "18c2f".into(),
             message_id: "<m1@example.com>".into(),
+            references: Vec::new(),
         });
         assert_eq!(thread_of(&message).unwrap().as_deref(), Some("18c2f"));
         // Written from another account: no Gmail thread, still a reply for whoever gets it.
@@ -4865,11 +5536,58 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_keeps_the_threads_references() {
+        // Issue 377: a reply deep in a thread named only its parent, so it lost the root.
+        let mut mail = outgoing("ana@example.com", "Re: Inquiry");
+        mail.reply = Some(ReplyTo {
+            thread_id: "t".into(),
+            message_id: "<C@outlook.com>".into(),
+            references: vec!["<A@me.example>".into(), "<B@me.example>".into()],
+        });
+        let text = String::from_utf8(mail.to_rfc822(false, &[]).unwrap()).unwrap();
+        let (headers, _) = text.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("In-Reply-To: <C@outlook.com>\r\n"));
+        assert!(
+            headers
+                .contains("References: <A@me.example>\r\n <B@me.example>\r\n <C@outlook.com>\r\n")
+        );
+        assert_eq!(
+            crate::mime::headers(headers.as_bytes()).unwrap().references,
+            ["<A@me.example>", "<B@me.example>", "<C@outlook.com>"]
+        );
+
+        // Malformed or repeated IDs are left out, and the answered one comes last.
+        let reply = mail.reply.as_mut().unwrap();
+        reply.references = vec![
+            "<C@outlook.com>".into(),
+            "<A@me.example>".into(),
+            "<a>\r\nBcc: evil@x.co".into(),
+            "<A@me.example>".into(),
+        ];
+        assert_eq!(
+            reply.references_header(),
+            ["<A@me.example>", "<C@outlook.com>"]
+        );
+
+        // Without a chain it is the parent alone, as before.
+        reply.references.clear();
+        assert_eq!(reply.references_header(), ["<C@outlook.com>"]);
+
+        // A very long chain keeps the root and the closest.
+        reply.references = (0..300).map(|i| format!("<{i}@x>")).collect();
+        let chain = reply.references_header();
+        assert_eq!(chain.len(), crate::mail::MAX_REFERENCES);
+        assert_eq!(chain.first().unwrap(), "<0@x>");
+        assert_eq!(chain.last().unwrap(), "<C@outlook.com>");
+    }
+
+    #[test]
     fn outgoing_mail_cannot_inject_headers() {
         let mut mail = outgoing("ana@example.com", "Hi\r\nBcc: evil@example.com");
         mail.reply = Some(ReplyTo {
             thread_id: "18c2f0a9b7d3e4f1".into(),
             message_id: "<abc@mail.example.com>".into(),
+            references: Vec::new(),
         });
         let text = String::from_utf8(mail.to_rfc822(false, &[]).unwrap()).unwrap();
         let (headers, body) = text.split_once("\r\n\r\n").unwrap();
