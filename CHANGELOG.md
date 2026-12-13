@@ -7,11 +7,163 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Changed
 - **The background fill keeps every thread's messages, not only its row.** Once All Mail is kept down to the window, `Backfill` (and `backfill_step`) fetches the messages of each thread kept without them, ten a step, newest first, and keeps them: a thread opens at once, offline too, and `MailStore::search` finds the words in its messages, not only its subject, people and preview. On IMAP it uses the background connection, so opening a message never waits behind it. `Progress` says how far it is (`listed`, `with_messages`, `without_messages`).
 - **"Keep mail on this Mac for" can differ by account.** `Settings::keep_mail_of(account)` is the account's own choice (`set_keep_mail_of`, kept in `keep_mail_for`), else `keep_mail` as before. Removing an account forgets its choice.
+- **A mailbox never opened opens from the device once the fill has All Mail.** `MailStore::page` (and `page`) keeps a mailbox that is part of All Mail from the threads already kept, as far down as All Mail, instead of asking the server for its first page: a folder or label opened for the first time shows at once, offline too. `sync` keeps it up to date as any other.
 - **The window is the only limit on what is kept.** Messages no longer have a cap of 1 GB per account (`CONTENT_BUDGET` is gone): inside "Keep mail on this Mac for", everything stays. `MailStore::size_on_disk` says how much room an account's mail takes.
 
 ### Fixed
 - **Clearing the mail kept on the device keeps its window.** `MailStore::clear_soon` forgot it too, so the fill went back a year (the default) until the next launch.
 - **On an IMAP server without All Mail, the fill keeps mail in every folder.** All Mail read only the first 66 folders, so mail in the others was never kept on the device, opened offline or found by search there.
+
+## [0.1.71] - 2026-12-13
+
+### Added
+- `listing::CountClock`, `listing::COUNT_EVERY` and `listing::counts_due`: when a connection last counted each label for the sidebar, in memory. `Provider::count_clock` gives a connection's (Gmail, IMAP and JMAP keep one; the default is `None`), and `Provider::counts` notes every label it answered for.
+
+### Changed
+- `listing::sync` (with `counts_wanted`) and `mailstore::sync` count the sidebar also when the feed brings no change, when its labels are due: never counted on this connection (so once a session, from launch), or not for `COUNT_EVERY` (5 minutes). Before, an account whose feed was quiet was never counted.
+- Gmail's counts come from each label's own `threadsUnread` (`labels.get`, 1 quota unit each) in one batch request for every label, instead of a paged `threads.list` per label (10 units a page). The inbox's tabs (unread in the inbox) and Drafts (every thread in its list) are still counted from a list, as the first page in the same batch. A label's count is now its unread threads wherever they are, archived ones too, as on every other kind of account and in Gmail's own sidebar; Spam's and the inbox's are as before.
+- IMAP counts (`counts`, `unread_elsewhere`) ask one folder at a time, each on the connection on its own, so a page or a change asked for meanwhile goes between two folders instead of waiting for all of them.
+
+### Fixed
+- Gmail counted only the first eight of the user's labels: every one is counted now.
+- On Gmail over IMAP with All Mail unticked in "Show in IMAP", `unread_elsewhere` was always 0. It now searches each label's folder for the same unread outside the inbox, a thread in two labels counted once where it is indexed, and says once in the log that All Mail is not shown. That search runs only when due (never on this connection, the feed moved since, or older than `COUNT_EVERY`); in between, the last count is returned.
+
+## [0.1.70] - 2026-12-13
+
+### Added
+- `Provider::listing_snapshot` and `listing::Snapshot`: the point in the change feed, the account's address, its labels and their counts in one request, for a provider that can batch them (JMAP does; the default is `None`, and `listing::first_page` then asks as before).
+- `mailstore::initial_page`: starts an empty store from a provider's `listing_snapshot` and the first page of a mailbox, so a cold inbox takes two requests. `None` for a store that already has a sync point or mailboxes, which go through `sync` so no change is skipped.
+- `Backfill::start_adaptive`: `Backfill::start` for a provider with its own request scheduler (JMAP): after each page it pauses as long as the page took, from 150 ms up to the pace's pause, and at least 5 s after a rate limit.
+- `mail::Busy`: the server answered but had no room for the request in time (a JMAP request that waited too long for a slot); nothing was changed and it is worth trying again soon. Not `Offline`: the account is reachable. `mail::Errors` keeps the mark for every thread of a batch it ended.
+- `mail::retry_later`: whether an error says the request was not made and is worth making again later by itself (`Offline`, `RateLimited` or `Busy`).
+
+### Changed
+- A JMAP request the server is too busy to take (`mail::Busy`) is retried like offline work instead of failing: `apply` and `applyMany` queue the change (`Queued`), `outbox::catch_up` keeps it and a server's rate limit queued for the next pass (stopping there, never counted towards `Stuck`, never dropped), and a send waits (`Stage::Held`, `outbox::Failed::Offline`, `SendOutcome.waitingForConnection`) instead of being refused, since nothing left. Other calls report it as `NimbraError.busy`.
+- JMAP batches the initial sync point, folders and counts. API requests share the server's `maxConcurrentRequests` (at most 4) across clients for the same account, with a slot kept for what the user is waiting on, and opening a conversation can download two messages at once. Downloads take no request slot, so a large attachment no longer holds up lists and syncs; a request that waits 30 s for a slot fails with "The mail server is busy; try again in a moment.", not as `Offline`, and older mail (backfill) waits it out without showing an error. Thanks, [Tsopic](https://github.com/Tsopic).
+
+## [0.1.69] - 2026-12-13
+
+### Added
+- `rich::Kind::Image` has `width` and `height`: the size the HTML gave a picture (its attributes, or its style in pixels), so a reader can draw a signature's icons as small as the mail meant. Blocks kept before have none (`serde(default)`).
+
+### Fixed
+- `rich::from_html` keeps lines written one `<div>` each (Gmail's, Outlook's and the composers' own HTML) in one paragraph, a line break apart, as a browser shows them; an empty `<div>` (or a `<br>` between two) still ends the paragraph. Every line used to become a paragraph of its own.
+
+## [0.1.68] - 2026-12-13
+
+### Breaking
+- **`push::enable_gmail`, `push::enable_graph` and `push::renew_graph` take a `push::Folders`** (the inbox, or every folder), and `renew_graph` takes the kept `Registration` instead of a subscription id; `push::Registration` has two new fields, `folders` and `folders_subscription_id`. Crate only: the Swift and Kotlin API keep their signatures (see Added), and the Mac app does not use push.
+
+### Added
+- **Push for every folder:** while `Preferences.notifyAllFolders` is on, `enablePush` and `renewPush` ask the push server for new mail filed in the user's own folders and labels too (`folders: "all"`). Gmail's one watch per address is made for what the server answers (`{"watch": "all"}`: every change but to Sent, Drafts, Spam and Trash, `Client::watch_all`; `"inbox"`, or an older server's 204: the inbox). Microsoft gets a second Graph subscription, to unread mail in the whole mailbox (`graph::subscribe_all`, or every new message when Graph refuses the filter), registered with its own `clientState`; its pushes are silent wakes (`"p":"f"`). Renewing makes, renews or ends it as the preference says, and `disablePush` ends it too. `PushRegistration` says what is covered now (`allFolders`, last, `false` by default) and keeps the second subscription (`foldersSubscriptionId`, last, `nil` by default), so a record built in app code needs no change; keep both with the rest. When the second subscription cannot be made, the inbox push stands and `allFolders` is `false` until a renewal makes it.
+
+### Fixed
+- **Settings backup keeps the label order here:** importing a file with no label order for an account (a phone's, which keeps none) leaves the importing device's own order for that account instead of clearing it. An order in the file still replaces it.
+
+## [0.1.67] - 2026-12-13
+
+### Breaking
+- **`NimbraError.CertificateName`**, a new case (Kotlin: `NimbraException.CertificateName`). A Swift `switch` over `NimbraError` that lists every case needs one for it (iOS: `MailError.init`); Kotlin's `when` with an `else` needs nothing. See Added.
+
+### Added
+- **Empty Trash and Empty Spam:** `Engine.emptyBin(accountId:bin:)` deletes everything in the account's Trash or Spam for good, every page of it (`Provider::empty_bin`), and says how many it deleted; Gmail needs full access first (`NeedsFullAccess`).
+- **An account's nickname and colour:** `Account.nickname` and `Account.color`, set with `Engine.setAccountNickname(accountId:nickname:)` and `Engine.setAccountColor(accountId:color:)`; the colours on offer are `colorPalette()` (Gmail's own, as on the Mac).
+- **Label colours:** `Label.color` and `MailboxEntry.color`, set with `Engine.setLabelColor(accountId:labelId:color:)`, on Gmail's server where it keeps them (so they show in Gmail too), else on the device, as on the Mac. A renamed IMAP folder keeps its colour, and so do the folders inside it.
+- **Storage per account:** `Engine.storage()` gives what each account takes on the device (`AccountStorage`: its encrypted store, after what was waiting to be written), and `Engine.clearAccountMail(accountId:)` clears one account's kept mail, as `clearKeptMail()` does for all. The phones keep no mail database, so there is no "keep mail for" or kept-mail count.
+- **Settings backup:** `Engine.exportSettings()` makes the same file the Mac does (`settingsBackupFileName()`), without any password or token, and without the Mac's own preferences, so a Mac that imports it keeps its own. `Engine.reviewSettingsBackup(bytes:)` says what an import would do (`BackupReview`: accounts here, added signed out, missing), and `Engine.importSettingsBackup(bytes:)` does it, from a phone's file or a Mac's.
+- **Images in the reader, badge and notifications for all folders:** `Preferences.readerImages`, `Preferences.badgeAllFolders` and `Preferences.notifyAllFolders`. With all folders counted, `Engine.countUnreadElsewhere(accountId:)` asks the server for the unread in the user's own folders and labels and keeps it, and `badgeCount()` adds it. With all folders notified, `checkForChanges` names new mail filed there with the inbox's and lists it in `SyncResult.newUnreadElsewhere`; blocked senders' is put away first, as in the inbox.
+- **A certificate for another name:** setting up an account with its own servers (`addImapAccount`, `updateImapPassword`) whose server shows a certificate that checks out for other names fails with `NimbraError.CertificateName`: which server, the names, and the name to offer (`suggested`, the first whose server answers with its certificate checked, as on the Mac). With a yes, put it in that server's `host` and call the same method again.
+- **Which messages are unread:** `MailMessage.unread` (last, `false` by default, so a record built in app code needs no change), from `readThread` as the server says and from `cachedThread` as last read, so a conversation opens on its unread messages, as on the Mac.
+- **A draft edited elsewhere:** `Engine.draftState(accountId:draftId:threadId:savedAtMs:)` says whether a draft being edited is still saved, was deleted, or was sent elsewhere (Gmail), as the Mac asks while a draft is open.
+
+### Changed
+- **Large HTML mail is shown as HTML.** Reports with big tables, inline CSS and SVG up to 16 MB now reach the web view (`mail::MAX_HTML_BYTES`, was 2 MB), and embedded images may add up to 24 MB to a message (`mail::INLINE_IMAGE_BUDGET`, was 6 MB). The native text, styled blocks and previews still read only the first 2 MB (`mail::MAX_READ_HTML_BYTES`).
+
+### Fixed
+- **One large embedded image no longer hides the rest.** An image too large for what is left of the budget is skipped, and the smaller ones after it are still drawn; it used to stop inlining at the first that didn't fit, on Gmail and on IMAP mail.
+- **IMAP lists every conversation once, and the inbox's unread count holds still.** A list was paged by position ("rows 50 to 100") while its index grew 100 messages at a time by UID, and mail moved or imported into a folder has new UIDs with old dates, so each batch the index found moved the rows above the page: pages repeated rows and never reached others (600 messages paged as 600 rows of only 190 conversations). The local store then took the mailbox as whole early, and the apps counted its unread from the rows they had (a number that changed while scrolling). Pages now start after the last row of the page before (its date and thread), never repeating or skipping one; a conversation the index finds after paging passed its date comes through the change feed (`history`); page tokens kept by earlier versions still work.
+
+## [0.1.66] - 2026-12-13
+
+### Added
+- **Actions on many threads at once.** `Provider::change_many` and `Provider::relabel_many` take a selection and give one result for each thread, in order; in the Swift and Kotlin API, `Engine::apply_many` and `Engine::relabel_many`, with a `ThreadOutcome` (done, queued, or failed with a reason) for each, and threads that couldn't go out for the connection queued together (`outbox::queue_all`). Other servers still go one thread at a time behind the same call.
+- **`leaving::Step::run_all`** makes the steps of a selection together with `change_many`, each still after its thread's change before it (one that waits for a change that could not go out waits with it).
+
+### Changed
+- **IMAP sends a selection in a few commands.** Done, Trash, Spam, read, star and moves on hundreds of threads now hold the connection once, find every thread's messages in one look at the index, send the flag stores, copies, moves and deletes as UID sets grouped by folder (on a server that keeps copies, a label is a copy: the first one is made at once to see that it stays, the rest go together) (at most 250 UIDs a command), and look at each folder they touched and save the index once, where each thread used to do all of that alone: 600 threads take a fraction of a second on a local server, and no longer a full rewrite of the index each. A folder not indexed yet is looked at before anything goes into it, so an undo right after finds every thread. A thread that isn't there any more fails alone.
+- **Gmail sends a selection as batch requests**, 50 calls each: Done, Trash, Spam, read, star and moves on 100 threads are two HTTP requests where they were 100 (`change_many`, `relabel_many`), still charged to the rate limit call by call. Each thread keeps its own result: one no longer in Gmail fails alone, one Gmail stays too busy for fails as rate-limited, and a batch that can't go out fails its threads as offline. A thread without a usable answer goes on its own; Not spam and Restore still go one thread at a time, as they look at the thread first.
+- **JMAP sends a selection in one request.** Done, Trash, Spam, read, star and moves on many threads read every thread's messages in one request and send every message's change in one more (split only past the server's `maxObjectsInGet`, `maxObjectsInSet` and `maxCallsInRequest`), where each thread took two requests of its own; where trashed mail came from is still remembered for each message, and the index is saved once. A thread that is gone, or one of whose messages the server refused, fails alone.
+- **The offline queue catches up in batches** of up to 100 (`outbox::AT_ONCE`): runs of the same change, each thread once, in order.
+
+### Fixed
+- **Every account's connection passes everything on.** The wrapper that learns contacts from the mail it sees (`contacts::Learning`, around every account's connection) left `keeps_label_colors`, `set_label_color` and `inbox_threads_with` to the trait's defaults, so Gmail's label colours were never set on Gmail, and it would have hidden `change_many` and `relabel_many` too. A test now fails if it leaves out any method of `Provider`.
+
+## [0.1.65] - 2026-12-13
+
+### Added
+- **Search in Trash and Spam with `in:anywhere`.** Gmail's word now works on every account: IMAP (Microsoft and other servers, and Gmail with an app password) also searches the Trash and Junk folders, and JMAP no longer leaves out its Spam and Trash mailboxes. Its count is kept apart from the same search without it. `mail::searches_anywhere` and `mail::ANYWHERE` tell a search that has it.
+- **The engine for Android.** `scripts/build-android-core.sh` builds `nimbra-ffi` for Android (arm64-v8a and x86_64, API 29) with cargo-ndk and generates its Kotlin bindings (package `com.riangle.nimbra.core`, kept in git under `android/kotlin`), as `build-ios-core.sh` does for Swift; a release carries them as `NimbraCoreAndroid.zip`. On Android, SQLCipher uses OpenSSL's libcrypto built into the engine, and TLS checks certificates against Mozilla's roots only. In Kotlin, the errors' `message` fields are named `reason` (`NimbraError.Failed`, `Invalid`, `Keychain`, `SecretError.Unavailable`, `DnsError.Failed`), since an exception can't have a field of that name; Swift keeps `message`.
+
+### Fixed
+- **The right Archive on IMAP servers that don't flag their folders.** A folder of the user's own named like a special one, however deep (an "Archive" kept inside "My Folders", as an account moved from Outlook brings), became the account's Archive, and Done showed it. Names now count only for a folder at the top or right inside INBOX, "Archived" (Infomaniak's) counts as an archive, and a folder the server flags (SPECIAL-USE) always wins over one only named like it. Thanks, [rvb38](https://github.com/rvb38), for the report.
+
+## [0.1.64] - 2026-12-12
+
+### Added
+- **JMAP push over WebSocket** (RFC 8887). A JMAP account whose server offers WebSocket push gets mail changes over it, on the API server's own host and port and only over `wss`; the event stream, then polling, stay as fallbacks. Adds `tungstenite` (handshake only). Thanks, [Tsopic](https://github.com/Tsopic).
+
+### Changed
+- **A trusted sender's images load when their mail can't be checked.** `remote_images::trusted` (and `images_load` in the Swift API) now lets in an address entry for a message whose DMARC is `Unknown` (a provider whose results Nimbra doesn't know, or a sender with no DMARC record), as most mail apps trust a sender by address; a message that failed DMARC is still never let in, and a domain entry still needs one that passed. Before, an IMAP account at a provider Nimbra doesn't know could never use the list. Thanks, [Kageetai](https://github.com/Kageetai), for the report.
+
+### Fixed
+- **A sent or discarded IMAP draft leaves Drafts at once.** Deleting a draft (`delete_draft`, also after `send_draft` and `send_saved_draft`) took it off the server but didn't look at Drafts again, so while IDLE listened it stayed in the index, and in the app's Drafts and its conversation, until the next slow sync, up to five minutes. Drafts is now synced and the index kept right after, as saving a draft already did. Thanks, [rvb38](https://github.com/rvb38), for the report.
+
+## [0.1.63] - 2026-12-12
+
+### Added
+- **`MailStore::kept` and `mailstore::KeptMail`: what an account's mail database keeps.** Its conversations, the messages in them as the server counts them, and the oldest conversation's time, for an app's settings to show beside the account's size.
+- **`Store::size_on_disk`: how many bytes an account takes.** Its records and its mail database with the database's write-ahead log, links not followed.
+
+### Fixed
+- **Clearing kept mail frees the space.** `MailStore::clear_soon` deleted every row but left the file at its size, so clearing gave no space back. The database is now rebuilt without its free pages (`VACUUM`) and its write-ahead log emptied right after the clear, on its writer, so Settings › clear kept mail (and `accounts::clear_kept_mail`, `Engine::clear_kept_mail` in Swift) frees what it says.
+- **Long sign-ins are saved on Windows.** Windows' Credential Manager keeps at most 2560 bytes a credential, so a Microsoft 365 work account's refresh token was refused ("longer than platform limit of 2560 chars"). A Google or Microsoft sign-in too long for one credential is now saved in parts (`secret_store::save`, `load`, `forget`); one that fits is saved whole, as before, so saved sign-ins still read.
+
+## [0.1.62] - 2026-12-12
+
+### Breaking
+- **`Settings::reader_images`, whether the reader shows images.** A new public field, so a `Settings` written out field by field needs it (`..Default::default()` covers it). On by default and kept in backups; off, the app leaves images out for plain reading.
+
+## [0.1.61] - 2026-12-12
+
+### Breaking
+- **`Settings::images_from` and `Preferences::images_from`, senders whose remote images always load.** A new public field, so a `Settings` or `Preferences` written as a struct literal needs it (or `..Default::default()` for `Settings`). Settings kept before it read as an empty list.
+- **`Settings::row_buttons`, the buttons on a list row.** A new public field, so a `Settings` written as a struct literal needs it (or use `..Default::default()`). Settings kept before it read as Done, Snooze and Remind me.
+- **`mail::ReplyTo::references`, `mail::Message::references` and `listing::Header::references`.** New public fields, so a struct literal of these needs them. A message's References header is read (Gmail, IMAP, JMAP, Microsoft), kept in its header, and handed to the reply made from it; a saved reply keeps its own when it is opened again. Headers kept before this read as none, until their thread is read again. `ReplyRef::references` in the Swift API defaults to empty, so Swift code that makes a `ReplyRef` keeps working.
+
+### Added
+- **`remote_images`: load a sender's images while remote images are held back.** An entry is an address or a domain (which takes in its subdomains), in lower case; it counts only for a message that passed DMARC, so a forged sender never loads a tracking pixel. A personal mail provider's domain (`gmail.com`, `icloud.com`) is never an entry, only an address there. `Settings::loads_images_from`, `always_load_images`, `forget_images_from` and `stop_loading_images` keep the list; settings are cleaned when read (`migrate`), and the list is in a settings backup. In Swift: `imagesLoad`, `imagesEntry` and `imagesListed`.
+- **`settings::RowButton` and `Settings::set_row_button`.** Which buttons a conversation's row shows under the pointer: Done, Snooze, Remind me, Read, Star, Trash and Spam, in `RowButton::ALL`'s order, at most `MAX_ROW_BUTTONS` (4). A button a newer version added reads as missing.
+- **`tls::https_config`, the engine's TLS settings for HTTPS.** For an app's own ureq agents (`AgentBuilder::tls_config`), so they take the same certificates as the engine does. Every HTTPS request of the engine's own (Gmail, Microsoft Graph, JMAP, sign-in, autoconfig, pictures, DNS over HTTPS) now uses them, instead of ureq's built-in roots.
+
+### Fixed
+- **A certificate an authority the system trusts signed is taken.** Certificates were checked only against Mozilla's roots, built in, so antivirus that looks inside mail (Norton 360's Email Protection, Kaspersky, ESET) or a work network that inspects TLS, each with a root of its own installed in the system, stopped every connection with `UnknownIssuer` while browsers on the same computer worked. A certificate none of Mozilla's roots signed is now checked by the operating system's verifier (`rustls-platform-verifier`: Windows' certificate store, the Keychain, the CA bundle on Linux), and taken when it trusts it. Only that case goes to the system: a certificate for the wrong name, expired or revoked is still refused. The error for an issuer neither trusts now says what usually causes it. Thanks, [ososstar](https://github.com/ososstar), for the report.
+- **A reply keeps the thread's References.** A reply's References header held only the answered message's Message-ID, so a reply deep in a thread lost the thread's root: Nimbra over IMAP, and other clients that thread by References, put it in a conversation of its own. It is now the answered message's References followed by its Message-ID (RFC 5322 3.6.4), one ID a line, keeping the root and the closest 199 in a very long chain. Thanks, [ju-li](https://github.com/ju-li), for the report.
+
+## [0.1.60] - 2026-12-11
+
+### Breaking
+- **An account's nickname and colour: `AccountRef::nickname` and `AccountRef::color`.** Two new public fields, so an `AccountRef` written as a struct literal needs them. `set_nickname` keeps a nickname as the sender name is kept (one line, trimmed), and `shown_name` gives it, or the address when there is none; `set_color` takes one of `label_colors::PALETTE` or none. Both are kept in backups, and settings kept before them read as none.
+- **`Server::certificate`, a certificate the user trusted for a server on this computer.** A new public field, so a `Server` written as a struct literal needs it (or use `Server::new`). Set with `Server::trusting`; that one certificate is then taken (`tls::connect_trusting`, `tls::secure_trusting`), and any other is refused again. It is never used for a host that is not on this computer, whose certificate is always checked against the authorities. Settings kept before it read as none.
+
+### Added
+- **A backup brings back accounts, not only their settings.** A settings backup keeps how each account is reached (`backup::Connection`: Gmail, its servers, or its JMAP server), never its sign-in or a certificate trusted on one device. Importing adds the file's accounts that are not on the device, signed out (`Plan::added`), after checking each connection; files without connections import as before.
+- **`tls::CertificateProblem`, for a certificate the user can still decide on.** A certificate that checks out but is for other names (a user's own alias for a hosting company's server, such as DreamHost's) is `OtherName`, with the names it is for; `tls::names_to_try` turns them into host names to offer, and the one picked is checked again like any other. A server on this computer (`tls::is_local`: `127.0.0.1`, `::1`, `localhost`, such as Proton Mail Bridge) whose certificate no authority signed is `Local`, with its SHA-256 fingerprint. Thanks, [dapperfu](https://github.com/dapperfu), for the report.
+
+### Changed
+- **Two larger interface sizes, 150% and 175%.** `ZOOM_STEPS` now ends in 150 and 175 (an array of six), so `Settings::zoom` keeps a saved 150 or 175, and a larger value turns into 175 instead of 125. An app can offer fewer where the larger ones would not fit the screen.
+
+### Fixed
+- **A plain part that holds HTML no longer previews its CSS.** `snippet` and `plain_snippet` left the contents of `<style>` and `<script>` blocks and `<!-- … -->` comments in a plain part's preview, so mail from a webmail editor that starts with a `<style>` block showed its CSS in the list. They are now left out, as in an HTML part. Thanks, [temp](https://github.com/temp), for the report.
 
 ## [0.1.59] - 2026-12-11
 

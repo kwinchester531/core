@@ -359,6 +359,70 @@ impl std::fmt::Display for RateLimited {
 
 impl std::error::Error for RateLimited {}
 
+/// The server answered but had no room for the request in time: worth trying again soon;
+/// nothing was changed. Not `Offline`: the account is reachable. A JMAP request that waited
+/// too long for one of the account's request slots (the server's limit stayed taken by the
+/// account's other requests) gives up with this before it leaves.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The mail server is busy; try again in a moment.")
+    }
+}
+
+impl std::error::Error for Busy {}
+
+/// Not made, and worth making again later by itself: the server could not be reached
+/// (`Offline`), said to slow down (`RateLimited`) or had no room for the request (`Busy`).
+pub fn retry_later(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|c| c.is::<Offline>() || c.is::<RateLimited>() || c.is::<Busy>())
+}
+
+/// One failure, given to each thread of a batch it ended (`Provider::change_many`): the
+/// first gets the error itself, the others the same message, still marked `Offline`,
+/// `RateLimited` or `Busy` where it was, which is what callers look for.
+pub(crate) struct Errors {
+    first: Option<anyhow::Error>,
+    message: String,
+    offline: bool,
+    limited: bool,
+    busy: bool,
+}
+
+impl Errors {
+    /// The error itself goes to the first thread asked for.
+    pub(crate) fn new(error: anyhow::Error) -> Self {
+        Self {
+            message: format!("{error:#}"),
+            offline: error.chain().any(|c| c.is::<Offline>()),
+            limited: error.chain().any(|c| c.is::<RateLimited>()),
+            busy: error.chain().any(|c| c.is::<Busy>()),
+            first: Some(error),
+        }
+    }
+
+    /// The next thread's error.
+    pub(crate) fn next(&mut self) -> anyhow::Error {
+        if let Some(error) = self.first.take() {
+            return error;
+        }
+        let again = anyhow::anyhow!("{}", self.message);
+        if self.offline {
+            again.context(Offline)
+        } else if self.limited {
+            again.context(RateLimited)
+        } else if self.busy {
+            again.context(Busy)
+        } else {
+            again
+        }
+    }
+}
+
 /// An error the server answered with: Gmail's API, or one the engine tells the same way
 /// for any account (`gone`, for what is not on the server any more).
 #[derive(Debug)]
@@ -755,6 +819,49 @@ pub struct ReplyTo {
     pub thread_id: String,
     /// Message-ID of the message being answered.
     pub message_id: String,
+    /// The answered message's own References, oldest first: the reply's are these and its
+    /// Message-ID, so the reply keeps the thread's root (RFC 5322 3.6.4). Empty where it is
+    /// not known (a message kept before this was, until its thread is read again).
+    #[serde(default)]
+    pub references: Vec<String>,
+}
+
+/// The most Message-IDs a References header keeps: the thread's root and the closest.
+pub(crate) const MAX_REFERENCES: usize = 200;
+
+/// Message-IDs in the text of a References or In-Reply-To header, oldest first, each in
+/// angle brackets; malformed ones are dropped.
+pub(crate) fn message_ids(text: &str) -> Vec<String> {
+    text.split('<')
+        .skip(1)
+        .filter_map(|part| part.split_once('>'))
+        .map(|(id, _)| format!("<{}>", id.trim()))
+        .filter(|id| id.len() > 2 && is_message_id(id))
+        .collect()
+}
+
+/// At most `MAX_REFERENCES`: the first (the thread's root) and the last (the closest).
+pub(crate) fn capped_references(mut references: Vec<String>) -> Vec<String> {
+    if references.len() > MAX_REFERENCES {
+        let tail = references.split_off(references.len() - (MAX_REFERENCES - 1));
+        references.truncate(1);
+        references.extend(tail);
+    }
+    references
+}
+
+impl ReplyTo {
+    /// The reply's References: the answered message's own, then its Message-ID.
+    pub(crate) fn references_header(&self) -> Vec<String> {
+        let mut chain: Vec<String> = Vec::new();
+        for id in &self.references {
+            if is_message_id(id) && *id != self.message_id && !chain.contains(id) {
+                chain.push(id.clone());
+            }
+        }
+        chain.push(self.message_id.clone());
+        capped_references(chain)
+    }
 }
 
 impl Outgoing {
@@ -837,7 +944,11 @@ impl Outgoing {
             && is_message_id(&reply.message_id)
         {
             message.push_str(&format!("In-Reply-To: {}\r\n", reply.message_id));
-            message.push_str(&format!("References: {}\r\n", reply.message_id));
+            // One ID a line: a long chain stays within the line limit.
+            message.push_str(&format!(
+                "References: {}\r\n",
+                reply.references_header().join("\r\n ")
+            ));
         }
         message.push_str("MIME-Version: 1.0\r\n");
         let text = self.body.replace("\r\n", "\n").replace('\n', "\r\n");
@@ -1247,10 +1358,14 @@ fn is_format(c: char) -> bool {
     )
 }
 
-/// Larger HTML bodies stay in the native reader only, and only this much of one is read.
-pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
+/// The largest HTML body shown in the web view: reports with big tables, inline CSS and
+/// SVG run to several megabytes. Larger ones stay in the native reader only.
+pub const MAX_HTML_BYTES: usize = 16 * 1024 * 1024;
+/// How much of an HTML body is read natively (text, styled blocks, previews): the web view
+/// shows the rest.
+pub const MAX_READ_HTML_BYTES: usize = 2 * 1024 * 1024;
 /// How much embedded images (`cid:` links) may add to a message's HTML.
-pub const INLINE_IMAGE_BUDGET: usize = 6 * 1024 * 1024;
+pub const INLINE_IMAGE_BUDGET: usize = 24 * 1024 * 1024;
 
 /// At most `max` bytes of `text`, cut at a character boundary.
 pub fn prefix(text: &str, max: usize) -> &str {
@@ -1428,6 +1543,17 @@ pub(crate) fn with_address(word: &str) -> Option<Result<&str>> {
         searchable_address(value.trim_matches('"'))
             .ok_or_else(|| anyhow!("Search with: for one email address.")),
     )
+}
+
+/// Gmail's word for a search that looks everywhere, Trash and Spam too.
+pub const ANYWHERE: &str = "in:anywhere";
+
+/// Whether a search looks in Trash and Spam too: it has Gmail's `in:anywhere` (any case).
+/// Gmail reads the word itself; IMAP and JMAP search their Trash and Junk for it.
+pub fn searches_anywhere(query: &str) -> bool {
+    query
+        .split_whitespace()
+        .any(|word| word.eq_ignore_ascii_case(ANYWHERE))
 }
 
 /// A search for Gmail (its API or X-GM-RAW): the words as typed, each `with:` word outside
@@ -1621,6 +1747,8 @@ pub struct Message {
     pub address: String,
     /// The RFC 5322 Message-ID header, for threading a reply.
     pub message_id: String,
+    /// Its References header, oldest first, for a reply's (`ReplyTo::references`).
+    pub references: Vec<String>,
     /// Everyone else the message was addressed to (To and Cc), for reply-all.
     pub others: Vec<String>,
     /// The addresses it was delivered to, as its Delivered-To headers say (topmost first;
@@ -1864,6 +1992,13 @@ impl SearchCount {
 pub trait Provider: Send + Sync {
     /// The account's address, and the point in its change feed now.
     fn profile(&self) -> Result<(String, String)>;
+    /// The point in the change feed, the labels and their counts in one request, for a
+    /// first listing (`listing::first_page`, `mailstore::initial_page`). `None` (the
+    /// default) when the provider cannot batch them: callers then ask for each on its own.
+    /// Blocking (network).
+    fn listing_snapshot(&self) -> Result<Option<crate::listing::Snapshot>> {
+        Ok(None)
+    }
     /// The account's own photo, where the provider has one.
     fn profile_photo(&self) -> Result<Photo> {
         Ok(Photo::NoPhoto)
@@ -1976,6 +2111,13 @@ pub trait Provider: Send + Sync {
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>>;
     /// Archives, trashes, stars, marks read… a thread.
     fn change(&self, id: &str, change: Change) -> Result<()>;
+    /// `change` for many threads at once: one result for each id, in order, each thread
+    /// named once. Servers that can send it in a few requests (IMAP's UID sets) do; the
+    /// others go one thread at a time. Callers send a few hundred at most, so a batch that
+    /// fails costs little to send again. Blocking (network).
+    fn change_many(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
+        ids.iter().map(|id| self.change(id, change)).collect()
+    }
     /// The draft in a thread (Drafts lists threads). Fails with [`DraftGone`] when the
     /// account's Drafts has none for it.
     fn draft_for_thread(&self, thread_id: &str) -> Result<Draft>;
@@ -2073,8 +2215,19 @@ pub trait Provider: Send + Sync {
     fn remove_label(&self, id: &str, label_id: &str) -> Result<()>;
     /// Adds and removes labels in one change (a move: add the label, leave the inbox).
     fn relabel(&self, id: &str, add: &[&str], remove: &[&str]) -> Result<()>;
+    /// `relabel` for many threads at once, as `change_many`. Blocking (network).
+    fn relabel_many(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Vec<Result<()>> {
+        ids.iter().map(|id| self.relabel(id, add, remove)).collect()
+    }
     /// Unread and total threads for these label ids (for the sidebar).
     fn counts(&self, label_ids: &[String]) -> std::collections::HashMap<String, (u32, u32)>;
+    /// When this connection last counted each label (`counts`), so the sidebar's counts are
+    /// asked for once a session even when nothing changed, and again every
+    /// `listing::COUNT_EVERY` (`listing::counts_due`). `None` where it is not kept: counts
+    /// are then asked for only when something changed. Not blocking.
+    fn count_clock(&self) -> Option<&crate::listing::CountClock> {
+        None
+    }
     /// Unread conversations in the user's own folders or labels that are not also in the
     /// inbox: what the Dock badge adds to the inboxes' unread when it counts every folder
     /// (`settings::BadgeCount::AllFolders`). Never Spam, Trash, Sent, Drafts, Archive or All
@@ -2377,8 +2530,33 @@ pub fn dmarc_domain(results: &str, from_address: &str, receiver: &Receiver) -> O
 }
 
 #[cfg(test)]
+mod references_tests {
+    use super::*;
+
+    #[test]
+    fn message_ids_from_header_text() {
+        assert_eq!(
+            message_ids(" <a@x>\r\n\t<b@y> junk <> <c d@z> <e@w>"),
+            ["<a@x>", "<b@y>", "<e@w>"]
+        );
+        assert!(message_ids("").is_empty());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_anywhere_is_one_word_in_any_case() {
+        assert!(searches_anywhere("x11 in:anywhere"));
+        assert!(searches_anywhere("IN:Anywhere"));
+        assert!(!searches_anywhere("x11"));
+        assert!(!searches_anywhere("in:trash x11"));
+        assert!(!searches_anywhere("\"in:anywhere-else\""));
+        // Gmail reads it itself: it goes as typed.
+        assert_eq!(gmail_query("x11 in:anywhere").unwrap(), "x11 in:anywhere");
+    }
 
     #[test]
     fn pictures_in_the_html_go_as_inline_parts_and_read_back() {

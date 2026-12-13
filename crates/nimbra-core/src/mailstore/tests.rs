@@ -222,6 +222,36 @@ fn a_change_reaches_every_kept_mailbox() {
 }
 
 #[test]
+fn the_sidebar_is_counted_once_a_session_when_the_feed_brings_nothing() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("a", &["INBOX", "UNREAD"], 2_000),
+        ("b", &["Label_1", "UNREAD"], 1_000),
+    ]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let ids = crate::listing::count_ids(["Label_1"]);
+    // Nothing changed, but this connection never counted: an account not shown (or one
+    // opened after launch) gets its labels' counts all the same.
+    let first = sync(&*fake, &db, &ids).unwrap();
+    let counts = first.counts.expect("counted once a session");
+    assert_eq!(counts["Label_1"], (1, 1));
+    assert_eq!(counts["INBOX"], (1, 1));
+    // Counted now: a sync that brings nothing asks no more.
+    let asked = fake.counts_asked.load(Ordering::SeqCst);
+    assert!(sync(&*fake, &db, &ids).unwrap().counts.is_none());
+    assert_eq!(fake.counts_asked.load(Ordering::SeqCst), asked);
+    // A label not counted yet (just made) is.
+    let more = crate::listing::count_ids(["Label_1", "Label_2"]);
+    assert!(sync(&*fake, &db, &more).unwrap().counts.is_some());
+    // A change counts again, as before.
+    changed(&fake, &["b"]);
+    assert!(sync(&*fake, &db, &ids).unwrap().counts.is_some());
+    // None asked for: none counted.
+    assert!(sync(&*fake, &db, &[]).unwrap().counts.is_none());
+    remove_db(&db);
+}
+
+#[test]
 fn many_changes_are_all_applied_without_listing_again() {
     let db = MailStore::temp();
     let fake = inbox(120);
@@ -964,6 +994,69 @@ fn clearing_forgets_every_thread() {
             .unwrap()
             .fetched
     );
+    remove_db(&db);
+}
+
+fn bytes_on_disk(db: &MailStore) -> u64 {
+    files_of(db.path())
+        .iter()
+        .filter_map(|file| std::fs::metadata(file).ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+#[test]
+fn clearing_gives_the_space_back() {
+    let db = MailStore::temp();
+    db.write(|tx| {
+        let filler = "x".repeat(64 * 1024);
+        for n in 0..64 {
+            tx.execute(
+                "INSERT INTO state (key, value) VALUES (?1, ?2)",
+                params![format!("filler-{n}"), filler],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let filled = bytes_on_disk(&db);
+    assert!(filled > 4 * 1024 * 1024, "filled to {filled} bytes");
+    db.clear_soon();
+    assert!(db.flush(Instant::now() + Duration::from_secs(10)));
+    let cleared = bytes_on_disk(&db);
+    assert!(
+        cleared < filled / 4,
+        "{filled} bytes before the clear, {cleared} after"
+    );
+    assert_eq!(db.counts().unwrap(), (0, 0));
+    remove_db(&db);
+}
+
+#[test]
+fn kept_counts_threads_messages_and_the_oldest() {
+    let db = MailStore::temp();
+    assert_eq!(db.kept().unwrap(), KeptMail::default());
+    let fake = inbox(3);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let kept = db.kept().unwrap();
+    assert_eq!(kept.threads, 3);
+    let messages: u64 = db
+        .read(|c| {
+            Ok(
+                c.query_row("SELECT sum(message_count) FROM threads", [], |r| {
+                    r.get::<_, i64>(0)
+                })?,
+            )
+        })
+        .unwrap() as u64;
+    assert_eq!(kept.messages, messages);
+    assert!(kept.messages >= 3);
+    let oldest: i64 = db
+        .read(|c| Ok(c.query_row("SELECT min(timestamp_ms) FROM threads", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(kept.oldest_ms, Some(oldest));
+    db.clear_soon();
+    assert_eq!(db.kept().unwrap(), KeptMail::default());
     remove_db(&db);
 }
 

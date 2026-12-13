@@ -50,8 +50,10 @@ mod events;
 mod list;
 mod mapping;
 mod read;
+mod scheduler;
 mod send;
 mod sync;
+mod websocket;
 mod write;
 
 #[cfg(test)]
@@ -208,6 +210,9 @@ pub fn clean_login(login: &str) -> Result<String> {
 /// What the server said it allows at once (RFC 8620 2, `urn:ietf:params:jmap:core`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
+    /// API requests the account may have out at once (`maxConcurrentRequests`), from 1 to
+    /// 4: shared by every client of the account (`scheduler`). Downloads are not counted.
+    pub(crate) concurrent: usize,
     pub(crate) get: usize,
     pub(crate) set: usize,
     pub(crate) calls: usize,
@@ -222,6 +227,7 @@ pub(crate) struct Session {
     pub(crate) download_url: String,
     pub(crate) upload_url: String,
     pub(crate) event_source_url: Option<String>,
+    pub(crate) web_socket_url: Option<String>,
     /// The mail account (`primaryAccounts`).
     pub(crate) account_id: String,
     pub(crate) username: String,
@@ -357,8 +363,25 @@ pub(crate) fn parse_session(value: &Value) -> Result<Session> {
         .cloned()
         .unwrap_or(Value::Null);
     let as_usize = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    let api_url = url("apiUrl")?;
+    let web_socket_url = capabilities
+        .get("urn:ietf:params:jmap:websocket")
+        .filter(|ws| ws.get("supportsPush").and_then(Value::as_bool) == Some(true))
+        .and_then(|ws| ws.get("url")?.as_str())
+        .and_then(|raw| {
+            let ws = url::Url::parse(raw).ok()?;
+            let api = url::Url::parse(&api_url).ok()?;
+            (ws.scheme() == "wss"
+                && ws.host() == api.host()
+                && ws.port_or_known_default() == api.port_or_known_default()
+                && ws.username().is_empty()
+                && ws.password().is_none()
+                && ws.fragment().is_none())
+            .then(|| ws.to_string())
+        });
     Ok(Session {
-        api_url: url("apiUrl")?,
+        api_url,
+        web_socket_url,
         download_url: url("downloadUrl")?,
         upload_url: url("uploadUrl")?,
         event_source_url,
@@ -374,6 +397,7 @@ pub(crate) fn parse_session(value: &Value) -> Result<Session> {
             .unwrap_or_default()
             .to_string(),
         limits: Limits {
+            concurrent: as_usize(limit(core, "maxConcurrentRequests", 1)).clamp(1, 4),
             get: as_usize(limit(core, "maxObjectsInGet", 500)).min(4096),
             set: as_usize(limit(core, "maxObjectsInSet", 500)).min(4096),
             calls: as_usize(limit(core, "maxCallsInRequest", 16)).min(64),
@@ -836,9 +860,22 @@ pub struct Client {
     /// The `Authorization` header, with the API token or password in it. Never logged,
     /// never in an error.
     authorization: String,
+    /// Admits API requests within the server's limit, shared with the account's other
+    /// clients (`scheduler::Scheduler::for_owner`).
+    scheduler: Arc<scheduler::Scheduler>,
+    /// Held while the session is fetched, so callers that find none fetch it once.
+    loading_session: Mutex<()>,
+    /// Held while the mailboxes are fetched, so at most one `Mailbox/get` is out at a time
+    /// and callers that start together share it.
+    loading_mailboxes: Mutex<()>,
     session: Mutex<Option<Arc<Session>>>,
-    /// The mailboxes, as last fetched (`mapping::Mailboxes`).
-    mailboxes: Mutex<Option<Arc<mapping::Mailboxes>>>,
+    /// The mailboxes, as last fetched (`mapping::Mailboxes`), with the generation of the
+    /// fetch that brought them (`mailbox_generation`).
+    mailboxes: Mutex<Option<(u64, Arc<mapping::Mailboxes>)>>,
+    /// Counts each start of a `Mailbox/get` and each time the mailboxes are forgotten, so a
+    /// list fetched before a change is never taken for one fetched after it
+    /// (`fresh_mailboxes`).
+    mailbox_generation: AtomicU64,
     /// The mailboxes' state at the last sync, to tell when they changed.
     mailbox_state: Mutex<Option<String>>,
     /// The identities the account sends as, as last fetched.
@@ -848,6 +885,8 @@ pub struct Client {
     store: Mutex<Option<Arc<Store>>>,
     raw: Mutex<VecDeque<(String, Arc<Vec<u8>>)>>,
     writes: AtomicU64,
+    /// When each label was last counted (`Provider::count_clock`).
+    clock: crate::listing::CountClock,
     /// Shared with the event stream's thread.
     watch: Arc<events::Watch>,
 }
@@ -862,24 +901,33 @@ impl Client {
     /// `secret` is the account's API token, or its password when `server.login` is set.
     pub fn new(account: String, email: String, server: Server, secret: String) -> Self {
         Client {
+            scheduler: scheduler::Scheduler::for_owner(&account),
+            loading_session: Mutex::new(()),
+            loading_mailboxes: Mutex::new(()),
             account,
             email,
             authorization: server.authorization(&secret),
             server,
             session: Mutex::new(None),
             mailboxes: Mutex::new(None),
+            mailbox_generation: AtomicU64::new(0),
             mailbox_state: Mutex::new(None),
             identities: Mutex::new(None),
             index: Mutex::new(sync::Index::default()),
             store: Mutex::new(None),
             raw: Mutex::new(VecDeque::new()),
             writes: AtomicU64::new(0),
+            clock: crate::listing::CountClock::default(),
             watch: Arc::default(),
         }
     }
 
     /// The session, fetched the first time (and again after the server said it changed).
     pub(crate) fn session(&self) -> Result<Arc<Session>> {
+        if let Some(session) = self.session.lock().unwrap().clone() {
+            return Ok(session);
+        }
+        let _loading = scheduler::locked(&self.loading_session);
         if let Some(session) = self.session.lock().unwrap().clone() {
             return Ok(session);
         }
@@ -915,6 +963,7 @@ impl Client {
         if body.len() > session.limits.request_bytes {
             bail!("That request is larger than the mail server takes.");
         }
+        let permit = self.scheduler.acquire(session.limits.concurrent)?;
         let answer = crate::http::direct()
             .post(&session.api_url)
             .timeout(TIMEOUT)
@@ -924,6 +973,7 @@ impl Client {
             .send_bytes(&body);
         let response = answer.map_err(|error| failed(error, &self.account))?;
         let body = read_capped(response, MAX_ANSWER_BYTES).context(MayHaveArrived)?;
+        drop(permit);
         let value: Value = serde_json::from_slice(&body)
             .context("reading the mail server's answer")
             .context(MayHaveArrived)?;
@@ -933,7 +983,13 @@ impl Client {
             .is_some_and(|state| state != session.state)
         {
             // Asked again before the next request: its URLs or limits may have changed.
-            *self.session.lock().unwrap() = None;
+            let mut cached = self.session.lock().unwrap();
+            if cached
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &session))
+            {
+                *cached = None;
+            }
         }
         let answers = value
             .get("methodResponses")
@@ -972,6 +1028,9 @@ impl Client {
                 ("type", kind),
             ],
         );
+        // No request slot: the server's limit counts API requests, and a large blob held for
+        // its whole download would keep lists and syncs waiting behind it. Callers bound
+        // their own downloads (`read::ordered_downloads`).
         let answer = crate::http::direct()
             .get(&url)
             .timeout(UPLOAD_TIMEOUT)
@@ -1025,6 +1084,10 @@ impl Provider for Client {
         Ok((self.email.clone(), self.email_state()?))
     }
 
+    fn listing_snapshot(&self) -> Result<Option<crate::listing::Snapshot>> {
+        self.snapshot().map(Some)
+    }
+
     fn send_as(&self) -> Result<Vec<crate::settings::Alias>> {
         self.identity_aliases()
     }
@@ -1035,7 +1098,7 @@ impl Provider for Client {
 
     fn forget_rows(&self) {
         self.raw.lock().unwrap().clear();
-        *self.mailboxes.lock().unwrap() = None;
+        self.forget_mailboxes();
     }
 
     fn keep_rows_in(&self, store: &Arc<Store>) {
@@ -1106,6 +1169,12 @@ impl Provider for Client {
 
     fn change(&self, id: &str, change: Change) -> Result<()> {
         self.change_thread(id, change)
+    }
+
+    /// Every thread's messages read in one request, and every patch sent in one
+    /// (`Client::relabel_threads`), as far as the server's limits allow.
+    fn change_many(&self, ids: &[String], change: Change) -> Vec<Result<()>> {
+        self.change_threads(ids, change)
     }
 
     fn draft_for_thread(&self, thread_id: &str) -> Result<Draft> {
@@ -1193,8 +1262,18 @@ impl Provider for Client {
         self.relabel_thread(id, add, remove)
     }
 
+    fn relabel_many(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Vec<Result<()>> {
+        self.relabel_threads(ids, add, remove)
+    }
+
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
-        self.count_labels(label_ids).unwrap_or_default()
+        let counts = self.count_labels(label_ids).unwrap_or_default();
+        self.clock.counted(counts.keys());
+        counts
+    }
+
+    fn count_clock(&self) -> Option<&crate::listing::CountClock> {
+        Some(&self.clock)
     }
 
     fn unread_elsewhere(&self) -> Result<u32> {

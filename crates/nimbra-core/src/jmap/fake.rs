@@ -69,11 +69,20 @@ pub(crate) struct Model {
     pub(crate) submissions: Vec<Value>,
     pub(crate) next: u64,
     pub(crate) trouble: Option<Trouble>,
+    pub(crate) api_delay: Duration,
+    /// How long each blob download takes.
+    pub(crate) download_delay: Duration,
+    pub(crate) after_request: Option<fn(&mut Model)>,
+    /// The session's `maxConcurrentRequests`.
+    pub(crate) concurrent: u64,
     /// The event stream refuses the token.
     pub(crate) refuse_events: bool,
     /// The session is given to anyone, without accounts, as Stalwart does.
     pub(crate) open_session: bool,
     pub(crate) max_get: u64,
+    pub(crate) max_set: u64,
+    /// Messages whose updates `Email/set` refuses, with the refusal's type.
+    pub(crate) refuse_update: BTreeMap<String, String>,
     pub(crate) max_mailboxes: Option<u64>,
     /// Every API request's method calls.
     pub(crate) requests: Vec<Value>,
@@ -168,6 +177,11 @@ impl Model {
         id
     }
 
+    /// A thread's messages, oldest first.
+    pub(crate) fn thread_ids_for_test(&self, thread: &str) -> Vec<String> {
+        self.thread_ids(thread)
+    }
+
     fn thread_ids(&self, thread: &str) -> Vec<String> {
         let mut mails: Vec<&Mail> = self
             .emails
@@ -200,6 +214,8 @@ impl Fake {
         crate::fetching::route(CONTENT, port);
         let mut model = Model {
             max_get: 4096,
+            max_set: 4096,
+            concurrent: 4,
             max_mailboxes: Some(1000),
             ..Model::default()
         };
@@ -426,6 +442,10 @@ fn serve(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar
             );
         }
         ("POST", "/jmap/api/") => {
+            let delay = model.lock().unwrap().api_delay;
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
             let trouble = model.lock().unwrap().trouble.take();
             if let Some(Trouble::Status(code)) = trouble {
                 return answer(&mut stream, code, "application/json", b"{}", "");
@@ -433,7 +453,14 @@ fn serve(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar
             let Ok(body) = serde_json::from_slice::<Value>(&request.body) else {
                 return answer(&mut stream, 400, "application/json", b"{}", "");
             };
-            let answers = api(&mut model.lock().unwrap(), &body);
+            let answers = {
+                let mut model = model.lock().unwrap();
+                let answers = api(&mut model, &body);
+                if let Some(after) = model.after_request.take() {
+                    after(&mut model);
+                }
+                answers
+            };
             changed.notify_all();
             if trouble == Some(Trouble::DropAnswer) {
                 return;
@@ -462,6 +489,10 @@ fn serve(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar
         }
         ("GET", download) if download.starts_with("/jmap/download/") && host == CONTENT => {
             let blob = download.split('/').nth(4).unwrap_or_default();
+            let delay = model.lock().unwrap().download_delay;
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
             let bytes = model.lock().unwrap().blobs.get(blob).cloned();
             match bytes {
                 Some(bytes) => answer(&mut stream, 200, "message/rfc822", &bytes, ""),
@@ -476,8 +507,8 @@ fn serve(mut stream: TcpStream, model: &Arc<Mutex<Model>>, changed: &Arc<Condvar
 fn session(model: &Model) -> Value {
     json!({
         "capabilities": {
-            super::CORE: { "maxObjectsInGet": model.max_get, "maxObjectsInSet": 4096,
-                "maxCallsInRequest": 50, "maxSizeRequest": 10_000_000,
+            super::CORE: { "maxObjectsInGet": model.max_get, "maxObjectsInSet": model.max_set,
+                "maxConcurrentRequests": model.concurrent, "maxCallsInRequest": 50, "maxSizeRequest": 10_000_000,
                 "maxSizeUpload": 50_000_000 },
             super::MAIL: {},
             super::SUBMISSION: {},
@@ -965,7 +996,16 @@ fn method(
         "Email/set" => {
             let mut out = json!({ "accountId": ACCOUNT, "oldState": email_state(model), "updated": {},
                 "destroyed": [], "notUpdated": {}, "notDestroyed": {} });
-            for (id, update) in args["update"].as_object().cloned().unwrap_or_default() {
+            let updates = args["update"].as_object().cloned().unwrap_or_default();
+            if updates.len() as u64 > model.max_set {
+                let (n, v) = error("requestTooLarge");
+                return vec![(n, v)];
+            }
+            for (id, update) in updates {
+                if let Some(kind) = model.refuse_update.get(&id) {
+                    out["notUpdated"][&id] = json!({ "type": kind, "description": "Not today" });
+                    continue;
+                }
                 match model.emails.get_mut(&id) {
                     Some(mail) => {
                         patch(mail, &update);

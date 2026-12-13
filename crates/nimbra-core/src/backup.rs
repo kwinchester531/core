@@ -1,19 +1,24 @@
 //! A backup of what someone set up in Nimbra, in one JSON file they keep: to bring it back
 //! on this device or another (Settings › General › Backup).
 //!
-//! It holds the preferences, and for each account what is set up for it (its name, the
-//! addresses typed for it, its signatures, its label colours and the order of its labels),
-//! kept by the account's address: account ids are made on each device, so another device
-//! knows the same account by another id. It never holds a sign-in (those stay in the
+//! It holds the preferences, and for each account how it is reached (`Connection`: Gmail,
+//! its servers, or its JMAP server) and what is set up for it (its name, the addresses
+//! typed for it, its signatures, its label colours and the order of its labels), kept by
+//! the account's address: account ids are made on each device, so another device knows the
+//! same account by another id. It never holds a sign-in (passwords and tokens stay in the
 //! keychain), mail, or what belongs to one device (window and column sizes, recent
-//! searches, the version that ran last). What only one app keeps (the Mac app's shortcuts,
-//! say) goes in `app`, as that app wrote it, for that app to read and check.
+//! searches, the version that ran last, a certificate trusted on it). What only one app
+//! keeps (the Mac app's shortcuts, say) goes in `app`, as that app wrote it, for that app
+//! to read and check.
 //!
 //! A file to import is not trusted: it is read only up to a size, every value is checked
 //! and held to what Settings itself allows, signatures are cleaned as typed ones are, and
 //! anything unknown is passed over. Importing replaces the preferences, and what is set up
-//! for each account in the file that is on this device. Accounts in the file that are not
-//! here are named (`Plan::missing`): add them, then import again.
+//! for each account in the file that is on this device. An account in the file that is not
+//! here is added, signed out, from its connection (`Plan::added`): signing in to it is all
+//! that is left. One the file has no connection for (a file made before they were kept, or
+//! one whose connection is not valid) is named (`Plan::missing`): add it, then import
+//! again.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -22,9 +27,10 @@ use anyhow::Result;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::servers::Servers;
 use crate::settings::{
-    AliasSource, AvatarSourceSetting, BadgeCount, MarkRead, NotifyAbout, SIGNATURES_PER_ACCOUNT,
-    Settings, Signature, TextSize, ThemeChoice, ThemeColors, ZOOM_STEPS,
+    AccountRef, AliasSource, AvatarSourceSetting, BadgeCount, MarkRead, NotifyAbout,
+    SIGNATURES_PER_ACCOUNT, Settings, Signature, TextSize, ThemeChoice, ThemeColors, ZOOM_STEPS,
 };
 
 /// What the file says it is, so another JSON file is never taken for one.
@@ -91,15 +97,145 @@ pub struct Backup {
     pub app: BTreeMap<String, serde_json::Value>,
 }
 
+/// How an account is reached, without its sign-in: what adding it again needs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Connection {
+    /// A Google account, signed in to with Google.
+    Gmail,
+    /// Its own IMAP and SMTP servers (Gmail's too, with an app password), signed in to
+    /// with a password, or with Microsoft (`oauth`).
+    Servers {
+        servers: Servers,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth: Option<String>,
+    },
+    /// A JMAP server, signed in to with an API token or a password.
+    Jmap { server: crate::jmap::Server },
+}
+
+/// The sign-ins `Connection::Servers` may name.
+const OAUTH: &[&str] = &["microsoft"];
+/// The longest user name or login kept from a file.
+const MAX_LOGIN: usize = 320;
+
+impl Connection {
+    /// How `account` is reached. A certificate trusted on this device stays on it.
+    fn of(account: &AccountRef) -> Connection {
+        if let Some(server) = &account.jmap {
+            return Connection::Jmap {
+                server: server.clone(),
+            };
+        }
+        match &account.servers {
+            Some(servers) => {
+                let mut servers = servers.clone();
+                servers.imap.certificate = None;
+                servers.smtp.certificate = None;
+                Connection::Servers {
+                    servers,
+                    oauth: account.oauth.clone(),
+                }
+            }
+            None => Connection::Gmail,
+        }
+    }
+
+    /// This connection from a file, held to what adding an account allows: plain server
+    /// names and ports, a known sign-in, a JMAP session over HTTPS with no credentials in
+    /// its address. `None`: not one to add an account with.
+    fn checked(&self) -> Option<Connection> {
+        let login_ok =
+            |login: &str| login.len() <= MAX_LOGIN && !login.chars().any(char::is_control);
+        match self {
+            Connection::Gmail => Some(Connection::Gmail),
+            Connection::Servers { servers, oauth } => {
+                let mut servers = servers.clone();
+                servers.imap = crate::servers::Server::new(
+                    &servers.imap.host,
+                    servers.imap.port,
+                    servers.imap.security,
+                );
+                servers.smtp = crate::servers::Server::new(
+                    &servers.smtp.host,
+                    servers.smtp.port,
+                    servers.smtp.security,
+                );
+                servers.username = servers.username.trim().to_string();
+                if servers.check().is_err() || !login_ok(&servers.username) {
+                    return None;
+                }
+                if oauth.as_deref().is_some_and(|o| !OAUTH.contains(&o)) {
+                    return None;
+                }
+                Some(Connection::Servers {
+                    servers,
+                    oauth: oauth.clone(),
+                })
+            }
+            Connection::Jmap { server } => {
+                let url = url::Url::parse(server.session_url.trim()).ok()?;
+                let plain = url.scheme() == "https"
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none();
+                let logins_ok = login_ok(&server.username)
+                    && server
+                        .login
+                        .as_deref()
+                        .is_none_or(|l| !l.is_empty() && login_ok(l));
+                (plain && logins_ok).then(|| Connection::Jmap {
+                    server: crate::jmap::Server {
+                        session_url: url.to_string(),
+                        username: server.username.clone(),
+                        login: server.login.clone(),
+                    },
+                })
+            }
+        }
+    }
+
+    /// A new account, signed out, for `email` reached this way.
+    fn account(&self, id: String, email: &str) -> AccountRef {
+        let (servers, oauth, jmap) = match self.clone() {
+            Connection::Gmail => (None, None, None),
+            Connection::Servers { servers, oauth } => (Some(servers), oauth, None),
+            Connection::Jmap { server } => (None, None, Some(server)),
+        };
+        AccountRef {
+            id,
+            email: email.to_string(),
+            name: String::new(),
+            servers,
+            oauth,
+            aliases: Vec::new(),
+            jmap,
+            own: Default::default(),
+            nickname: String::new(),
+            color: None,
+        }
+    }
+}
+
 /// What is set up for one account.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccountBackup {
     /// Its address: how the account is found again.
     pub email: String,
+    /// How it is reached, to add it where it is not (`None` in a file made before these
+    /// were kept, or when the file's cannot be read).
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub connection: Option<Connection>,
     /// The name its mail goes out with (`AccountRef::name`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
+    /// What it is called where accounts are listed (`AccountRef::nickname`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub nickname: String,
+    /// Its colour (`AccountRef::color`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     /// The default account.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
@@ -120,7 +256,8 @@ pub struct AccountBackup {
     /// Colours picked for its labels, by label id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub label_colors: BTreeMap<String, String>,
-    /// Its labels in the order they were dragged to in the sidebar.
+    /// Its labels in the order they were dragged to in the sidebar. None (a phone keeps no
+    /// order): the importing device keeps its own.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sidebar_labels: Vec<String>,
 }
@@ -202,6 +339,8 @@ preferences! {
     badge_count: BadgeCount,
     original_view: bool,
     load_images: bool,
+    reader_images: bool,
+    images_from: Vec<String>,
     dark_emails: bool,
     theme: ThemeChoice,
     theme_colors: ThemeColors,
@@ -285,14 +424,19 @@ fn labels_key(account: &str) -> String {
     format!("labels:{account}")
 }
 
-/// What an import does: which of the file's accounts are on this device and which are not.
+/// What an import does: which of the file's accounts are on this device, which it adds,
+/// and which it cannot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     /// The file's accounts that are here, as the file writes them: what is set up for them
     /// is replaced.
     pub accounts: Vec<String>,
-    /// The file's accounts that are not here: nothing of theirs comes back until they are
-    /// added and the file is imported again (shared signatures go to another account).
+    /// The file's accounts that are not here and are added, signed out, with what is set up
+    /// for them: each needs signing in to.
+    pub added: Vec<String>,
+    /// The file's accounts that are not here and that it cannot add (it has no connection
+    /// for them): nothing of theirs comes back until they are added and the file is
+    /// imported again (shared signatures go to another account).
     pub missing: Vec<String>,
 }
 
@@ -315,7 +459,10 @@ pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> 
             };
             AccountBackup {
                 email: account.email.clone(),
+                connection: Some(Connection::of(account)),
                 name: account.name.clone(),
+                nickname: account.nickname.clone(),
+                color: account.color.clone(),
                 default: Some(id) == default,
                 aliases: account
                     .aliases
@@ -416,6 +563,13 @@ impl Backup {
             let email = account.email.trim().to_string();
             if Self::local(settings, account).is_some() {
                 plan.accounts.push(email);
+            } else if account
+                .connection
+                .as_ref()
+                .and_then(Connection::checked)
+                .is_some()
+            {
+                plan.added.push(email);
             } else {
                 plan.missing.push(email);
             }
@@ -424,9 +578,28 @@ impl Backup {
     }
 
     /// Replaces the preferences in `settings`, and what is set up for each of the file's
-    /// accounts that is here. Accounts here that the file does not have keep theirs.
+    /// accounts that is here. The file's accounts that are not here are added first,
+    /// signed out, where the file has their connection. Accounts here that the file does
+    /// not have keep theirs.
     pub fn apply(&self, settings: &mut Settings) -> Plan {
-        let plan = self.plan(settings);
+        let mut plan = self.plan(settings);
+        for account in &self.accounts {
+            if Self::local(settings, account).is_some() {
+                continue;
+            }
+            let Some(connection) = account.connection.as_ref().and_then(Connection::checked) else {
+                continue;
+            };
+            let email = account.email.trim();
+            match crate::mail::new_account_id() {
+                Ok(id) => settings.accounts.push(connection.account(id, email)),
+                // No id to give it: named as one to add, as if the file had no connection.
+                Err(_) => {
+                    plan.added.retain(|a| a != email);
+                    plan.missing.push(email.to_string());
+                }
+            }
+        }
         self.preferences.put(settings);
         let matched: Vec<(&AccountBackup, String)> = self
             .accounts
@@ -490,6 +663,8 @@ impl Backup {
         for (account, id) in &matched {
             if let Some(local) = settings.accounts.iter_mut().find(|a| a.id == *id) {
                 local.set_name(&account.name);
+                local.set_nickname(&account.nickname);
+                local.set_color(account.color.as_deref());
                 local.aliases.retain(|a| a.source != AliasSource::Typed);
                 for alias in account.aliases.iter().take(MAX_ALIASES) {
                     // One that is not an address, or is there already, is passed over.
@@ -523,7 +698,10 @@ impl Backup {
                     settings.set_label_color(id, label, Some(color));
                 }
             }
-            set_order(settings, &labels_key(id), Some(&account.sidebar_labels));
+            // A file without an order (a phone's, which keeps none) leaves this one's.
+            if !account.sidebar_labels.is_empty() {
+                set_order(settings, &labels_key(id), Some(&account.sidebar_labels));
+            }
             if account.default {
                 settings.default_account = Some(id.clone());
             }
@@ -535,10 +713,13 @@ impl Backup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{AccountRef, Alias};
+    use crate::servers::Security;
+    use crate::settings::Alias;
 
     fn account(id: &str, email: &str) -> AccountRef {
         AccountRef {
+            nickname: String::new(),
+            color: None,
             id: id.into(),
             email: email.into(),
             name: String::new(),
@@ -597,6 +778,27 @@ mod tests {
     }
 
     #[test]
+    fn an_accounts_nickname_and_colour_come_back() {
+        let mut from = set_up();
+        from.accounts[0].set_nickname("Work");
+        from.accounts[0].set_color(Some("#4A86E8"));
+        let mut into = Settings {
+            accounts: vec![
+                account("x1", "ana@example.com"),
+                account("x2", "bo@example.com"),
+            ],
+            ..Settings::default()
+        };
+        into.accounts[1].set_nickname("Old");
+        round_trip(&from, &mut into);
+        assert_eq!(into.accounts[0].nickname, "Work");
+        assert_eq!(into.accounts[0].color.as_deref(), Some("#4a86e8"));
+        // The file's account had none: that is what it is set to.
+        assert_eq!(into.accounts[1].nickname, "");
+        assert_eq!(into.accounts[1].color, None);
+    }
+
+    #[test]
     fn a_backup_brings_everything_back_on_another_device() {
         let from = set_up();
         // Another device: the same accounts under other ids, in another order.
@@ -650,14 +852,21 @@ mod tests {
     }
 
     #[test]
-    fn accounts_not_here_are_named_and_their_shared_signatures_kept() {
+    fn accounts_not_here_without_a_connection_are_named_and_their_shared_signatures_kept() {
         let from = set_up();
         let mut into = Settings {
             accounts: vec![account("z", "bo@example.com")],
             ..Settings::default()
         };
-        let plan = round_trip(&from, &mut into);
+        // A file made before connections were kept.
+        let mut backup = Backup::read(&export(&from, BTreeMap::new()).unwrap()).unwrap();
+        for account in &mut backup.accounts {
+            account.connection = None;
+        }
+        let plan = backup.apply(&mut into);
         assert_eq!(plan.missing, ["ana@example.com"]);
+        assert!(plan.added.is_empty());
+        assert_eq!(into.accounts.len(), 1);
         assert_eq!(plan.accounts, ["bo@example.com"]);
         // Ana's own signature waits for her account; the shared one is Bo's default still.
         assert_eq!(into.signatures.len(), 1);
@@ -676,6 +885,53 @@ mod tests {
         assert_eq!(into.signatures.len(), 2);
         assert_eq!(into.label_color("b1", "Work"), Some("#aa0000"));
         assert_eq!(into.accounts[0].name, "Ana Ruiz");
+    }
+
+    #[test]
+    fn a_file_without_a_label_order_keeps_the_one_here() {
+        let mut into = set_up();
+        // A phone's file: the same accounts, no order for their labels.
+        let from = Settings {
+            accounts: vec![
+                account("p1", "ana@example.com"),
+                account("p2", "bo@example.com"),
+            ],
+            ..Settings::default()
+        };
+        round_trip(&from, &mut into);
+        assert_eq!(into.sidebar_order["labels:b1"], ["Work", "Home"]);
+    }
+
+    #[test]
+    fn a_file_with_a_label_order_replaces_the_one_here() {
+        let mut into = set_up();
+        let mut from = Settings {
+            accounts: vec![account("p2", "bo@example.com")],
+            ..Settings::default()
+        };
+        from.sidebar_order
+            .insert("labels:p2".into(), vec!["Home".into(), "Travel".into()]);
+        round_trip(&from, &mut into);
+        assert_eq!(into.sidebar_order["labels:b1"], ["Home", "Travel"]);
+    }
+
+    #[test]
+    fn an_older_file_reads_its_label_order_as_before() {
+        let mut into = set_up();
+        // Files have always left out an empty order; one with `[]` written is read as none.
+        let file = serde_json::json!({
+            "kind": KIND,
+            "format": 1,
+            "accounts": [
+                { "email": "bo@example.com", "sidebar_labels": [] },
+                { "email": "ana@example.com", "sidebar_labels": ["Inbox", "Later"] },
+            ],
+        });
+        Backup::read(file.to_string().as_bytes())
+            .unwrap()
+            .apply(&mut into);
+        assert_eq!(into.sidebar_order["labels:b1"], ["Work", "Home"]);
+        assert_eq!(into.sidebar_order["labels:"], ["Inbox", "Later"]);
     }
 
     #[test]
@@ -732,7 +988,7 @@ mod tests {
         backup.apply(&mut into);
         assert_eq!(into.check_every, 10);
         assert_eq!(into.undo_send, 30);
-        assert_eq!(into.interface_zoom, 125);
+        assert_eq!(into.interface_zoom, 175);
         assert_eq!(into.language, None, "not a locale id");
         assert_eq!(into.theme, Settings::default().theme);
         assert_eq!(into.mark_read, MarkRead::Never);
@@ -761,16 +1017,133 @@ mod tests {
     fn no_sign_in_goes_in_the_file() {
         let mut settings = set_up();
         settings.accounts[1].oauth = Some("microsoft".into());
+        let mut servers = crate::servers::gmail("bo@example.com");
+        servers.imap =
+            crate::servers::Server::new("127.0.0.1", 1143, Security::StartTls).trusting("ab12cd34");
+        settings.accounts[1].servers = Some(servers);
         let text = String::from_utf8(export(&settings, BTreeMap::new()).unwrap()).unwrap();
         for absent in [
-            "oauth",
-            "servers",
-            "jmap",
+            "certificate",
+            "ab12cd34",
+            "password",
+            "token",
             "recent_searches",
             "invoice",
             "\"id\": \"b1\"",
         ] {
             assert!(!text.contains(absent), "{absent} is in the file");
         }
+    }
+
+    /// Settings with a Gmail, an IMAP (with a certificate trusted here), a Microsoft and a
+    /// JMAP account.
+    fn every_kind() -> Settings {
+        let mut settings = set_up();
+        let mut imap = account("c1", "cy@example.org");
+        imap.servers = Some(crate::servers::Servers {
+            username: "cy".into(),
+            imap: crate::servers::Server::new("127.0.0.1", 1143, Security::StartTls)
+                .trusting("ab12cd34"),
+            smtp: crate::servers::Server::new("smtp.example.org", 465, Security::Tls),
+        });
+        imap.set_nickname("Bridge");
+        let mut microsoft = account("d1", "di@outlook.example");
+        microsoft.servers = Some(crate::servers::Servers {
+            username: "di@outlook.example".into(),
+            imap: crate::servers::Server::new("outlook.office365.com", 993, Security::Tls),
+            smtp: crate::servers::Server::new("smtp.office365.com", 587, Security::StartTls),
+        });
+        microsoft.oauth = Some("microsoft".into());
+        let mut jmap = account("e1", "ed@fastmail.example");
+        jmap.jmap = Some(crate::jmap::Server {
+            session_url: "https://api.fastmail.com/jmap/session".into(),
+            username: "ed@fastmail.example".into(),
+            login: None,
+        });
+        jmap.set_color(Some("#4A86E8"));
+        settings.accounts.extend([imap, microsoft, jmap]);
+        settings
+    }
+
+    #[test]
+    fn accounts_not_here_are_added_signed_out_from_their_connection() {
+        let from = every_kind();
+        let mut into = Settings::default();
+        let plan = round_trip(&from, &mut into);
+        assert!(plan.accounts.is_empty() && plan.missing.is_empty());
+        assert_eq!(plan.added.len(), 5);
+        assert_eq!(into.accounts.len(), 5);
+        let find = |email: &str| into.accounts.iter().find(|a| a.email == email).unwrap();
+        // Each under a new id of its own.
+        for account in &into.accounts {
+            assert!(crate::mail::is_account_id(&account.id) && !account.id.is_empty());
+        }
+        let ana = find("ana@example.com");
+        assert!(ana.servers.is_none() && ana.jmap.is_none() && ana.oauth.is_none());
+        assert_eq!(ana.name, "Ana Ruiz");
+        assert!(ana.owns("ana@work.example"));
+        // Ana's own signature came with her, and Bo is the default account still.
+        assert_eq!(
+            into.signatures
+                .iter()
+                .filter(|s| s.account == ana.id)
+                .count(),
+            2
+        );
+        assert_eq!(
+            into.default_account(),
+            Some(find("bo@example.com").id.as_str())
+        );
+        let cy = find("cy@example.org");
+        let servers = cy.servers.as_ref().unwrap();
+        assert_eq!(servers.username, "cy");
+        assert_eq!(servers.imap.port, 1143);
+        assert_eq!(servers.imap.security, Security::StartTls);
+        // A certificate is trusted on the device that trusted it, never from a file.
+        assert_eq!(servers.imap.certificate, None);
+        assert_eq!(cy.nickname, "Bridge");
+        let di = find("di@outlook.example");
+        assert_eq!(di.oauth.as_deref(), Some("microsoft"));
+        let ed = find("ed@fastmail.example");
+        assert_eq!(
+            ed.jmap.as_ref().unwrap().session_url,
+            "https://api.fastmail.com/jmap/session"
+        );
+        assert_eq!(ed.color.as_deref(), Some("#4a86e8"));
+        // Importing again adds nothing more.
+        let plan = round_trip(&from, &mut into);
+        assert_eq!(plan.accounts.len(), 5);
+        assert!(plan.added.is_empty());
+        assert_eq!(into.accounts.len(), 5);
+    }
+
+    #[test]
+    fn a_connection_edited_by_hand_is_checked_before_an_account_is_added() {
+        let bytes = export(&every_kind(), BTreeMap::new()).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let accounts = value["accounts"].as_array_mut().unwrap();
+        let by = |accounts: &mut Vec<serde_json::Value>, email: &str| {
+            accounts.iter().position(|a| a["email"] == email).unwrap()
+        };
+        let cy = by(accounts, "cy@example.org");
+        accounts[cy]["connection"]["servers"]["imap"]["host"] = "evil host; rm".into();
+        let di = by(accounts, "di@outlook.example");
+        accounts[di]["connection"]["oauth"] = "someone-else".into();
+        let ed = by(accounts, "ed@fastmail.example");
+        accounts[ed]["connection"]["server"]["session_url"] =
+            "http://api.fastmail.com/jmap/session".into();
+        let bo = by(accounts, "bo@example.com");
+        accounts[bo]["connection"] = serde_json::json!({"kind": "carrier-pigeon"});
+        let ana = by(accounts, "ana@example.com");
+        accounts[ana]["connection"] = serde_json::json!({
+            "kind": "jmap",
+            "server": {"session_url": "https://me:secret@jmap.example/session", "username": "ana"}
+        });
+        let backup = Backup::read(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let mut into = Settings::default();
+        let plan = backup.apply(&mut into);
+        assert!(plan.added.is_empty());
+        assert_eq!(plan.missing.len(), 5);
+        assert!(into.accounts.is_empty());
     }
 }

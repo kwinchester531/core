@@ -11,16 +11,14 @@ use base64::Engine as _;
 use mail_parser::{Addr, Address, HeaderValue, MessageParser, MessagePart, MimeHeaders, PartType};
 
 use crate::mail::{
-    self, Attachment, Draft, INLINE_IMAGE_BUDGET, MAX_BODY_CHARS, MAX_HTML_BYTES, Message, Person,
-    ReplyTo, clean_header, inline_image, is_address, is_message_id, paragraphs, prefix,
-    safe_file_name, split_quote, unsubscribe_link,
+    self, Attachment, Draft, INLINE_IMAGE_BUDGET, MAX_BODY_CHARS, MAX_HTML_BYTES,
+    MAX_READ_HTML_BYTES, Message, Person, ReplyTo, clean_header, inline_image, is_address,
+    is_message_id, paragraphs, prefix, safe_file_name, split_quote, unsubscribe_link,
 };
 
 type Parsed<'a> = mail_parser::Message<'a>;
 
 const SNIPPET_CHARS: usize = 200;
-/// A list row needs the first and the latest few, not a whole long chain.
-const MAX_REFERENCES: usize = 200;
 
 /// The headers a thread and its list row are built from.
 pub struct Headers {
@@ -84,6 +82,7 @@ pub fn message(raw: &[u8], message_key: &str, receiver: &mail::Receiver) -> Opti
             .into_iter()
             .next()
             .unwrap_or_default(),
+        references: crate::mail::capped_references(ids(parsed.header("References"))),
         // HTML is read through the blocks: the text converter marks up bold and links.
         snippet: match first_plain(&parsed) {
             Some(text) => preview(text),
@@ -129,6 +128,7 @@ pub fn draft(raw: &[u8], draft_id: &str, message_key: &str, thread_id: &str) -> 
         html: html_of(&parsed),
         reply: in_reply_to.map(|message_id| ReplyTo {
             thread_id: thread_id.to_string(),
+            references: answered_references(ids(parsed.header("References")), &message_id),
             message_id,
         }),
     })
@@ -140,13 +140,8 @@ pub fn headers(raw_header_bytes: &[u8]) -> Option<Headers> {
     if parsed.parts.first()?.headers.is_empty() {
         return None;
     }
-    let mut references = ids(parsed.header("References"));
-    if references.len() > MAX_REFERENCES {
-        // The first names the thread's root; the last are the closest.
-        let tail = references.split_off(references.len() - (MAX_REFERENCES - 1));
-        references.truncate(1);
-        references.extend(tail);
-    }
+    // The first names the thread's root; the last are the closest.
+    let references = crate::mail::capped_references(ids(parsed.header("References")));
     Some(Headers {
         message_id: ids(parsed.header("Message-ID"))
             .into_iter()
@@ -230,7 +225,7 @@ pub fn snippet(partial_raw: &[u8]) -> String {
     }
     html.map(|html| {
         // A tag cut in half would show as text.
-        let html = prefix(&html, MAX_HTML_BYTES);
+        let html = prefix(&html, MAX_READ_HTML_BYTES);
         let html = match html.rfind('<') {
             Some(at) if !html.get(at..).unwrap_or_default().contains('>') => {
                 html.get(..at).unwrap_or_default()
@@ -318,7 +313,7 @@ fn is_html_document(text: &str) -> bool {
 /// text version spells out each link's address, where its HTML version shows only words.
 /// Lines drawn with characters (`-----`, `=====`, `* *`) are no words either.
 fn plain_preview(text: &str, text_version: bool) -> String {
-    let text = without_tags(without_stray_headers(text));
+    let text = without_tags(&without_hidden(without_stray_headers(text)));
     let text = if text_version {
         without_links(&text)
     } else {
@@ -421,6 +416,48 @@ fn without_stray_headers(text: &str) -> &str {
     text
 }
 
+/// A plain part's text without what HTML hides: `<style>` and `<script>` blocks and
+/// `<!-- … -->` comments, which some webmail editors put at the top of a "plain" part
+/// that is HTML. One cut off at the end of the fetched text goes to the end.
+fn without_hidden(text: &str) -> String {
+    // ASCII lowercasing keeps every byte where it is, so its offsets hold in `text`.
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(found) = lower.get(at..).and_then(|rest| rest.find('<')) {
+        let start = at + found;
+        let rest = lower.get(start..).unwrap_or_default();
+        // Where the hidden part ends, from `start`: past `-->`, or past the `>` of its
+        // closing tag (`</style>`, `</style >`).
+        let end = if rest.starts_with("<!--") {
+            Some(rest.find("-->").map_or(rest.len(), |end| end + 3))
+        } else {
+            ["style", "script"].into_iter().find_map(|name| {
+                let after = rest.get(1..)?.strip_prefix(name)?;
+                let is_tag = after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/');
+                is_tag.then(|| {
+                    rest.find(&format!("</{name}"))
+                        .and_then(|close| Some(close + rest.get(close..)?.find('>')? + 1))
+                        .unwrap_or(rest.len())
+                })
+            })
+        };
+        match end {
+            Some(end) => {
+                out.push_str(text.get(at..start).unwrap_or_default());
+                out.push(' ');
+                at = start + end;
+            }
+            None => {
+                out.push_str(text.get(at..=start).unwrap_or_default());
+                at = start + 1;
+            }
+        }
+    }
+    out.push_str(text.get(at..).unwrap_or_default());
+    out
+}
+
 /// A plain part's text without the HTML tags some senders leave in it (a link around a
 /// tracking image after the preview line, say).
 fn without_tags(text: &str) -> String {
@@ -467,6 +504,15 @@ fn parse(raw: &[u8]) -> Option<Parsed<'_>> {
     MessageParser::default()
         .parse(raw)
         .filter(|parsed| !parsed.parts.is_empty())
+}
+
+/// The answered message's References, from a saved reply's own: those, less the answered
+/// message's ID at their end.
+pub(crate) fn answered_references(mut references: Vec<String>, answered: &str) -> Vec<String> {
+    if references.last().is_some_and(|last| last == answered) {
+        references.pop();
+    }
+    references
 }
 
 /// Message-IDs in a header, each in angle brackets; malformed ones are dropped.
@@ -589,14 +635,14 @@ fn first_plain<'a>(parsed: &'a Parsed) -> Option<&'a str> {
 }
 
 fn html_to_text(html: &str) -> String {
-    html2text::from_read(prefix(html, MAX_HTML_BYTES).as_bytes(), 10_000).unwrap_or_default()
+    html2text::from_read(prefix(html, MAX_READ_HTML_BYTES).as_bytes(), 10_000).unwrap_or_default()
 }
 
 /// The message as styled blocks: the HTML alternative when it has one (it carries
 /// the formatting), otherwise the plain text.
 fn body_blocks(parsed: &Parsed) -> Vec<crate::rich::Block> {
     if let Some(html) = first_html(parsed) {
-        let blocks = crate::rich::from_html(prefix(html, MAX_HTML_BYTES));
+        let blocks = crate::rich::from_html(prefix(html, MAX_READ_HTML_BYTES));
         if !blocks.is_empty() {
             return blocks;
         }
@@ -721,9 +767,8 @@ fn inline_images(html: &mut String, parsed: &Parsed) {
             PartType::Binary(bytes) | PartType::InlineBinary(bytes) => bytes.as_ref(),
             _ => continue,
         };
-        if !inline_image(html, &cid, &mime, bytes, &mut budget) {
-            break;
-        }
+        // One image too large for what is left skips it, not the smaller ones after it.
+        let _ = inline_image(html, &cid, &mime, bytes, &mut budget);
     }
 }
 
@@ -1017,6 +1062,55 @@ mod tests {
     }
 
     #[test]
+    fn a_report_of_several_megabytes_is_shown_as_html() {
+        let row = "<tr><td style=\"padding:4px\">cell</td></tr>";
+        let body = row.repeat(3 * 1024 * 1024 / row.len());
+        let raw = crlf(&format!(
+            "From: ana@example.com\n\
+             Content-Type: text/html; charset=utf-8\n\
+             \n\
+             <table>{body}</table><p>end</p>\n"
+        ));
+        let m = message(&raw, "uid-1", &crate::mail::Receiver::Nobody).unwrap();
+        assert!(m.html.unwrap().contains("<p>end</p>"));
+        assert!(!m.blocks.is_empty(), "the start is still read natively");
+    }
+
+    #[test]
+    fn an_image_too_large_to_inline_does_not_stop_the_ones_after_it() {
+        let large =
+            base64::engine::general_purpose::STANDARD.encode(vec![0u8; INLINE_IMAGE_BUDGET]);
+        let raw = crlf(&format!(
+            "From: ana@example.com\n\
+             Content-Type: multipart/related; boundary=\"rel\"\n\
+             \n\
+             --rel\n\
+             Content-Type: text/html; charset=utf-8\n\
+             \n\
+             <img src=\"cid:large\"><img src=\"cid:icon\">\n\
+             --rel\n\
+             Content-Type: image/png\n\
+             Content-ID: <large>\n\
+             Content-Transfer-Encoding: base64\n\
+             \n\
+             {large}\n\
+             --rel\n\
+             Content-Type: image/png\n\
+             Content-ID: <icon>\n\
+             Content-Transfer-Encoding: base64\n\
+             \n\
+             cG5n\n\
+             --rel--\n"
+        ));
+        let html = message(&raw, "uid-1", &crate::mail::Receiver::Nobody)
+            .unwrap()
+            .html
+            .unwrap();
+        assert!(html.contains("cid:large"));
+        assert!(html.contains("data:image/png;base64,cG5n"));
+    }
+
+    #[test]
     fn encoded_words_are_decoded() {
         let raw = crlf(
             "From: =?UTF-8?B?TWlyYSBLb3ZhxI0=?= <mira@example.com>\n\
@@ -1039,6 +1133,7 @@ mod tests {
              Bcc: secret@example.com\n\
              Subject: Re: Plan\n\
              In-Reply-To: <orig.1@example.com>\n\
+             References: <root@example.com> <orig.1@example.com>\n\
              \n\
              Sounds good.\n\
              \n\
@@ -1057,6 +1152,8 @@ mod tests {
             (reply.thread_id.as_str(), reply.message_id.as_str()),
             ("t9", "<orig.1@example.com>")
         );
+        // The answered message's own chain, for the reply's when it is sent.
+        assert_eq!(reply.references, ["<root@example.com>"]);
         assert!(mail::addresses(&d.to).is_ok());
 
         assert_eq!(d.from.unwrap().address, "me@example.com");
@@ -1228,6 +1325,28 @@ mod tests {
                 "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"x\">\
                  <html><head><style>p{color:red}</style></head><body><p>Hello there</p>"
             )),
+            "Hello there"
+        );
+        // A plain part that is HTML without a page around it: what HTML hides stays out
+        // (a webmail editor's styles, a script, comments), whether or not it is the text
+        // version, and with no Content-Type at all.
+        let froala = "<style>.fr-emoticon.fr-emoticon-img { background-repeat: no-repeat \
+                      !important; }</style><!-- a note --><p>Hello</p>\
+                      <SCRIPT type=\"x\">var a = 1 < 2;</script >there";
+        assert_eq!(snippet(&text_version(froala)), "Hello there");
+        assert_eq!(
+            snippet(&crlf(&format!("Subject: x\n\n{froala}"))),
+            "Hello there"
+        );
+        // Cut off inside one at the end of the fetched text; a tag that only starts like
+        // one (`<styles>`) is any other tag.
+        assert_eq!(
+            snippet(&crlf("Subject: x\n\nHello <style>p { color: re")),
+            "Hello"
+        );
+        assert_eq!(snippet(&crlf("Subject: x\n\nHello <!-- n")), "Hello");
+        assert_eq!(
+            snippet(&crlf("Subject: x\n\n<styles>Hello</styles> there")),
             "Hello there"
         );
         // A plain message shows its links as written.
