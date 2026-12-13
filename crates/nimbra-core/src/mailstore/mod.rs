@@ -1099,11 +1099,15 @@ fn add_mailbox(
         stale: false,
         at_window: false,
     };
+    // A label's threads all carry it: only those are read (a store can hold tens of
+    // thousands), then each is asked as any other.
+    let label = matches!(view, View::Label(_)).then_some(label_id).flatten();
     let mut every = tx.prepare(&format!(
-        "SELECT {COLUMNS} FROM threads t LEFT JOIN contents c ON 0"
+        "SELECT {COLUMNS} FROM threads t LEFT JOIN contents c ON 0
+         WHERE ?1 IS NULL OR EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?1)"
     ))?;
     let threads = every
-        .query_map([], read_stored)?
+        .query_map(params![label], read_stored)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for kept in threads {
         if added.takes(&kept.summary) {
