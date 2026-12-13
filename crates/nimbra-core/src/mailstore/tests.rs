@@ -1033,6 +1033,42 @@ fn clearing_gives_the_space_back() {
 }
 
 #[test]
+fn a_shorter_window_gives_the_space_back() {
+    let db = MailStore::temp();
+    let fake = Fake::new("me@example.com");
+    for n in 0..64 {
+        fake.add(Fake::thread(
+            &format!("t{n}"),
+            &["INBOX"],
+            now_ms() - 200 * DAY - n * 60_000,
+        ));
+    }
+    page(&*fake, &db, View::Inbox, None, None, 100).unwrap();
+    db.write(|tx| {
+        let filler = vec![b'x'; 64 * 1024];
+        tx.execute(
+            "INSERT INTO contents (thread, snippet, message_count, data, bytes, opened_ms)
+             SELECT rowid, '', 1, ?1, ?2, 0 FROM threads",
+            params![filler, filler.len() as i64],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(db.flush(Instant::now() + Duration::from_secs(10)));
+    let filled = bytes_on_disk(&db);
+    assert!(filled > 4 * 1024 * 1024, "filled to {filled} bytes");
+    db.set_window(Window::ThreeMonths).unwrap();
+    assert!(db.flush(Instant::now() + Duration::from_secs(10)));
+    let shorter = bytes_on_disk(&db);
+    assert_eq!(db.counts().unwrap(), (0, 0));
+    assert!(
+        shorter < filled / 4,
+        "{filled} bytes before, {shorter} after"
+    );
+    remove_db(&db);
+}
+
+#[test]
 fn kept_counts_threads_messages_and_the_oldest() {
     let db = MailStore::temp();
     assert_eq!(db.kept().unwrap(), KeptMail::default());

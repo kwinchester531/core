@@ -238,15 +238,6 @@ impl MailStore {
         &self.path
     }
 
-    /// How much room the database takes on disk, in bytes. Blocking (disk).
-    pub fn size_on_disk(&self) -> u64 {
-        files_of(&self.path)
-            .iter()
-            .filter_map(|file| std::fs::metadata(file).ok())
-            .map(|meta| meta.len())
-            .sum()
-    }
-
     // ------------------------------------------------------------ the writer and readers
 
     fn hand_over(&self, job: Job) -> u64 {
@@ -602,8 +593,22 @@ impl MailStore {
     /// Changes how long mail is kept. Shorter: what is older goes at once (`prune`).
     /// Longer: the background fill goes further back. Blocking (disk).
     pub fn set_window(&self, window: Window) -> Result<()> {
+        let now = now_ms();
+        let before = self.read(|db| Ok(window_of(db)?.cutoff_ms(now)))?;
         self.write(move |tx| set_value(tx, WINDOW, &window))?;
-        self.prune()
+        self.prune()?;
+        // Shorter: the space of what went is given back, as a clear gives it.
+        if window
+            .cutoff_ms(now)
+            .is_some_and(|cutoff| before.is_none_or(|before| cutoff > before))
+        {
+            self.hand_over(Box::new(|connection| {
+                if let Err(error) = compact(connection) {
+                    eprintln!("nimbra: compacting the mail database failed: {error}");
+                }
+            }));
+        }
+        Ok(())
     }
 
     /// Keeps the store within its window: threads whose latest message is older go
