@@ -530,7 +530,7 @@ impl Query {
             // Only what was found is sure: the rest may be where this cannot see.
             let found = |yes: bool| yes.then_some(true);
             match what {
-                What::Text(word) => found(text.contains(&word.to_lowercase())),
+                What::Text(word) => found(starts_a_word(text, &word.to_lowercase())),
                 What::From(who) => found(people(row, Field::From, who)),
                 What::To(who) => found(people(row, Field::To, who)),
                 What::Cc(who) => found(people(row, Field::Cc, who)),
@@ -590,6 +590,17 @@ impl Query {
         }
         all
     }
+}
+
+/// Whether a word of `text` starts with `word`, as the kept mail's search and the servers'
+/// find it: "x11" finds "X11" and "x11rb", never "libx11".
+pub fn starts_a_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|before| !before.is_alphanumeric())
+    })
 }
 
 /// What a row's words are searched in (`Query::matches`), lowercased: its sender, subject,
@@ -818,6 +829,15 @@ mod tests {
 
     fn day(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    #[test]
+    fn a_word_is_found_where_a_word_starts_never_inside_one() {
+        let found = |text: &str| starts_a_word(text, "x11");
+        assert!(found("linux/x11: menus"));
+        assert!(found("bump x11rb to 0.13"));
+        assert!(found("x11 at the start"));
+        assert!(!found("libx11 and wayland"));
     }
 
     fn read(text: &str) -> Query {
