@@ -1770,6 +1770,13 @@ pub fn can_search(query: &Query) -> bool {
     fts_query(query).is_some()
 }
 
+/// Whether the kept mail answers a search whole, not only surely: all of it is words
+/// the index finds (or leaves out), with nothing left for each row to settle (`MailStore::search`
+/// drops a row it cannot settle). When every message is kept, the servers add nothing.
+pub fn answers_whole(query: &Query) -> bool {
+    fts_query(query).is_some_and(|(_, rest)| rest.is_empty())
+}
+
 /// An FTS5 query for a search's words, and the rest of the search, for each row found: each
 /// word a quoted string (quotes doubled), any word starting so, all of them (`OR` between
 /// words as typed, `NOT` before those left out); the people and subject words as words in

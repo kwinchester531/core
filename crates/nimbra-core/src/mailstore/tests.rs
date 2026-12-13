@@ -500,6 +500,22 @@ fn search_finds_words_in_the_subject_people_and_text() {
     // What the index cannot narrow is not guessed at.
     assert!(!can_search(&Query::parse("is:unread").unwrap()));
     assert!(!can_search(&Query::parse("invoice OR is:unread").unwrap()));
+    // Whole answers: only words (and ones left out); anything a row must settle is not.
+    for (typed, whole) in [
+        ("invoice", true),
+        ("invoice OR body", true),
+        ("invoice -draft", true),
+        ("from:ann", false),
+        ("invoice is:starred", false),
+        ("invoice in:trash", false),
+        ("invoice before:2020-01-01", false),
+    ] {
+        assert_eq!(
+            answers_whole(&Query::parse(typed).unwrap()),
+            whole,
+            "{typed}"
+        );
+    }
     // A deleted thread is not found.
     fake.threads.lock().unwrap().retain(|t| t.id != "a");
     changed(&fake, &["a"]);
