@@ -14,11 +14,13 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Changed
 - **The background fill keeps every thread's messages, not only its row.** Once All Mail is kept down to the window, `Backfill` (and `backfill_step`) fetches the messages of each thread kept without them, ten a step, newest first, and keeps them: a thread opens at once, offline too, and `MailStore::search` finds the words in its messages, not only its subject, people and preview. On IMAP it uses the background connection, so opening a message never waits behind it. A thread the server no longer has is passed over until the next run, never kept without its messages. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **A mailbox never opened opens from the device once the fill has All Mail.** `MailStore::page` (and `page`) keeps a mailbox that is part of All Mail from the threads already kept, as far down as All Mail, instead of asking the server for its first page: a folder or label opened for the first time shows at once, offline too. `sync` keeps it up to date as any other. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- A JMAP mailbox's first page, asked for again, is brought up to date with `Email/queryChanges` and `Email/changes` where the server can, reading again only the threads that changed: one request when nothing did. Older pages are anchored on the last message before them, so new mail doesn't shift or repeat them. A page whose ids the server answers malformed (repeated, or not valid ids) is an error instead of being shown. Thanks, [Tsopic](https://github.com/Tsopic).
 
 ### Fixed
 - **A shorter window gives the space back.** `MailStore::set_window` took out what is older but left the file at its size; the database is now rebuilt without its free pages, as a clear does. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **Clearing the mail kept on the device keeps its window.** `MailStore::clear_soon` forgot it too, so the fill went back a year (the default) until the next launch. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **On an IMAP server without All Mail, the fill keeps mail in every folder.** All Mail read only the first 66 folders, so mail in the others was never kept on the device, opened offline or found by search there. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- Saving or forgetting a secret no longer reads the old one from the Keychain first, which could ask the user for a separate Keychain authorization. Only Windows, which saves a long secret in parts, still reads it to clean them up. Thanks, [Tsopic](https://github.com/Tsopic).
 
 ## [0.1.71] - 2026-12-13
 
