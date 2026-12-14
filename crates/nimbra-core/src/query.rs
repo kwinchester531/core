@@ -529,14 +529,17 @@ impl Query {
         let one = |what: &What| -> Option<bool> {
             // Only what was found is sure: the rest may be where this cannot see.
             let found = |yes: bool| yes.then_some(true);
+            // Its people are all known once every message's headers are (`loaded`); before,
+            // only the latest sender is. Bcc never is: others' copies don't show it.
+            let known = |yes: bool| if row.loaded { Some(yes) } else { found(yes) };
             match what {
                 What::Text(word) => found(starts_a_word(text, &word.to_lowercase())),
-                What::From(who) => found(people(row, Field::From, who)),
-                What::To(who) => found(people(row, Field::To, who)),
-                What::Cc(who) => found(people(row, Field::Cc, who)),
+                What::From(who) => known(people(row, Field::From, who)),
+                What::To(who) => known(people(row, Field::To, who)),
+                What::Cc(who) => known(people(row, Field::Cc, who)),
                 What::Bcc(who) => found(people(row, Field::Bcc, who)),
                 // A whole address, as the servers find it.
-                What::With(who) => found(headers(row).any(|h| {
+                What::With(who) => known(headers(row).any(|h| {
                     std::iter::once(&h.from)
                         .chain(&h.to)
                         .chain(&h.cc)
@@ -1060,5 +1063,30 @@ mod tests {
         // OR: one sure match is enough.
         assert_eq!(matches("budget OR invoice"), Some(true));
         assert_eq!(matches("is:read OR in:trash"), Some(false));
+    }
+
+    #[test]
+    fn a_row_with_its_messages_settles_its_people() {
+        let mut row = row();
+        let today = day(2026, 12, 11);
+        let matches = |row: &Row, q: &str| read(q).matches(row, &haystack(row), today, |_| None);
+        // Only the latest sender is known before its messages are: anyone else may be in them.
+        assert_eq!(matches(&row, "-from:bob"), None);
+        assert_eq!(matches(&row, "invoice -from:bob"), None);
+        row.loaded = true;
+        assert_eq!(matches(&row, "-from:bob"), Some(true));
+        assert_eq!(matches(&row, "invoice -from:bob"), Some(true));
+        assert_eq!(matches(&row, "from:bob"), Some(false));
+        assert_eq!(matches(&row, "-from:ana"), Some(false));
+        assert_eq!(matches(&row, "to:ben -cc:ben"), Some(true));
+        assert_eq!(matches(&row, "-to:ben"), Some(false));
+        assert_eq!(matches(&row, "-with:bob@example.com"), Some(true));
+        assert_eq!(matches(&row, "with:ben@example.com"), Some(true));
+        // OR: a sure no on each side is a sure no, and one sure yes is enough.
+        assert_eq!(matches(&row, "from:bob OR is:read"), Some(false));
+        assert_eq!(matches(&row, "-from:bob OR is:read"), Some(true));
+        assert_eq!(matches(&row, "from:bob OR budget"), None);
+        // Bcc is never all known.
+        assert_eq!(matches(&row, "-bcc:bob"), None);
     }
 }

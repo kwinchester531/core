@@ -536,6 +536,36 @@ fn search_finds_words_in_the_subject_people_and_text() {
 }
 
 #[test]
+fn a_person_left_out_keeps_the_threads_kept_with_their_messages() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 2_000), ("b", &["INBOX"], 1_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    db.keep_thread("a", fake.thread("a").unwrap()).unwrap();
+    db.keep_thread("b", fake.thread("b").unwrap()).unwrap();
+    // A whole answer (the servers are not asked), so the threads must be found here.
+    assert!(answers_whole(&Query::parse("body -from:bob").unwrap()));
+    assert_eq!(ids(&db.typed("body -from:bob", 10).unwrap()), ["a", "b"]);
+    assert_eq!(
+        ids(&db.typed("body -from:\"Sender a\"", 10).unwrap()),
+        ["b"]
+    );
+    assert!(db.typed("body from:bob", 10).unwrap().is_empty());
+    assert_eq!(
+        ids(&db.typed("body -with:a@example.com", 10).unwrap()),
+        ["b"]
+    );
+    assert_eq!(
+        ids(&db.typed("body from:bob OR is:unread", 10).unwrap()),
+        ids(&db.typed("body is:unread", 10).unwrap())
+    );
+    assert_eq!(
+        ids(&db.typed("body -from:bob OR is:starred", 10).unwrap()),
+        ["a", "b"]
+    );
+    remove_db(&db);
+}
+
+#[test]
 fn a_with_search_finds_who_wrote_before_the_last_message() {
     let db = MailStore::temp();
     let fake = fake_with(&[("a", &["INBOX"], 1_000)]);

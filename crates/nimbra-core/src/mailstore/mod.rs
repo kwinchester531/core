@@ -1828,8 +1828,9 @@ pub fn can_search(query: &Query) -> bool {
 /// a row it cannot settle). When every message is kept, the servers add nothing.
 pub fn answers_whole(query: &Query) -> bool {
     use crate::query::{Place, Term};
-    // What each kept row settles for sure: its people, subject, flags, date and folders.
-    // Not Trash, Spam or Done (the kept mail may not hold them), nor files or Gmail words.
+    // What each kept row settles for sure: its people (with its messages kept, as they all
+    // are then), subject, flags, date and folders. Not Bcc (others' copies don't show it),
+    // Trash, Spam or Done (the kept mail may not hold them), nor files or Gmail words.
     let settled = |term: &Term| match &term.what {
         What::In(place) => matches!(
             place,
