@@ -4,17 +4,6 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
-### Breaking
-- **`MailStore::search` takes a parsed search.** It is `search(&Query, count, label)` now, `label` giving a label's id by its name for `in:`; `can_search(&Query)` says whether the kept mail can answer it. Thanks, [kwinchester531](https://github.com/kwinchester531).
-
-### Added
-- **Gmail-style search words on every account.** The new `query` module reads `from:`, `to:`, `cc:`, `bcc:`, `with:`, `subject:`, `in:`, `is:read`, `is:unread`, `is:starred`, `has:attachment`, `filename:`, `before:`, `after:`/`since:`, `"phrases"`, `OR`, `-` (leave out) and grouping, with dates in many forms and month names in every app language (`DateWords`). Gmail gets it as its own query; IMAP as `SEARCH` criteria, in the folders `in:` names; JMAP as an `Email/query` filter; the kept mail from its index. `Query::matches` checks a row and says when it cannot tell. Thanks, [kwinchester531](https://github.com/kwinchester531).
-- `mailstore::answers_whole` says when the kept mail answers a search whole, so an app can skip the servers once everything is kept. Thanks, [kwinchester531](https://github.com/kwinchester531).
-
-### Changed
-- **IMAP search looks in every folder** and indexes only the folders with a match, instead of indexing up to 66 whole folders first (which could run past the app's time limit and miss mail in the rest). Thanks, [kwinchester531](https://github.com/kwinchester531).
-- The kept mail's index has the text of Gmail-style quoted history (`gmail_quote`), which the reader's text leaves out, so a word only quoted is found. Threads kept before are indexed again once. Thanks, [kwinchester531](https://github.com/kwinchester531).
-
 ## [0.1.72] - 2026-12-13
 
 ### Breaking
