@@ -808,6 +808,11 @@ pub struct CustomPalette {
     pub background: String,
     pub sidebar: String,
     pub text: String,
+    /// The sidebar's words and plain icons; none, the text's.
+    pub sidebar_text: String,
+    /// The sidebar's label and folder icons all in the sidebar's text colour, rather than
+    /// each in its own.
+    pub sidebar_icons_plain: bool,
     /// What is selected, links, and where the primary gradient starts.
     pub accent: String,
     /// Where the primary gradient (buttons, the loading bar) ends.
