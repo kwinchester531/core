@@ -1770,11 +1770,33 @@ pub fn can_search(query: &Query) -> bool {
     fts_query(query).is_some()
 }
 
-/// Whether the kept mail answers a search whole, not only surely: all of it is words
-/// the index finds (or leaves out), with nothing left for each row to settle (`MailStore::search`
-/// drops a row it cannot settle). When every message is kept, the servers add nothing.
+/// Whether the kept mail answers a search whole, not only surely: words the index finds
+/// (or leaves out), and nothing each row cannot settle for sure (`MailStore::search` drops
+/// a row it cannot settle). When every message is kept, the servers add nothing.
 pub fn answers_whole(query: &Query) -> bool {
-    fts_query(query).is_some_and(|(_, rest)| rest.is_empty())
+    use crate::query::{Place, Term};
+    // What each kept row settles for sure: its people, subject, flags, date and folders.
+    // Not Trash, Spam or Done (the kept mail may not hold them), nor files or Gmail words.
+    let settled = |term: &Term| match &term.what {
+        What::In(place) => matches!(
+            place,
+            Place::Inbox | Place::Sent | Place::Drafts | Place::Named(_)
+        ),
+        What::From(_)
+        | What::To(_)
+        | What::Cc(_)
+        | What::With(_)
+        | What::Subject(_)
+        | What::Is(_)
+        | What::Since(_)
+        | What::Before(_) => true,
+        _ => false,
+    };
+    fts_query(query).is_some_and(|(_, rest)| {
+        rest.groups
+            .iter()
+            .all(|group| matches!(group.0.as_slice(), [term] if settled(term)))
+    })
 }
 
 /// An FTS5 query for a search's words, and the rest of the search, for each row found: each

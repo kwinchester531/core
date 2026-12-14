@@ -505,10 +505,13 @@ fn search_finds_words_in_the_subject_people_and_text() {
         ("invoice", true),
         ("invoice OR body", true),
         ("invoice -draft", true),
-        ("from:ann", false),
-        ("invoice is:starred", false),
+        ("from:ann", true),
+        ("invoice from:ann", true),
+        ("invoice is:starred", true),
+        ("invoice in:inbox before:2020-01-01", true),
         ("invoice in:trash", false),
-        ("invoice before:2020-01-01", false),
+        ("invoice has:attachment", false),
+        ("invoice OR is:unread", false),
     ] {
         assert_eq!(
             answers_whole(&Query::parse(typed).unwrap()),
