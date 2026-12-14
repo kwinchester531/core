@@ -468,6 +468,14 @@ fn search_finds_words_in_the_subject_people_and_text() {
     assert_eq!(ids(&db.typed("invoice marz", 10).unwrap()), ["a"]);
     assert_eq!(ids(&db.typed("Inv", 10).unwrap()), ["a"]);
     assert_eq!(ids(&db.typed("body", 10).unwrap()), ["b"]);
+    // A word only in a Gmail-style quote, which the reader's text leaves out, is found.
+    let mut quoted = fake.thread("b").unwrap();
+    quoted.last_mut().unwrap().html = Some(
+        "<p>Reply</p><div class='gmail_quote'><blockquote>We are quasar proud</blockquote></div>"
+            .into(),
+    );
+    db.keep_thread("b", quoted).unwrap();
+    assert_eq!(ids(&db.typed("quasar", 10).unwrap()), ["b"]);
     assert_eq!(ids(&db.typed("b@example.com", 10).unwrap()), ["b"]);
     assert_eq!(db.typed("Sender", 10).unwrap().len(), 2);
     // Words are words, never the index's syntax.

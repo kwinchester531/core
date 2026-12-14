@@ -177,6 +177,7 @@ impl MailStore {
             }
         };
         migrate(&mut connection)?;
+        index_quotes(&mut connection)?;
         tidy(&mut connection)?;
         for file in files_of(path) {
             restrict(&file, 0o600);
@@ -999,6 +1000,42 @@ fn leave_spam_and_trash(tx: &Transaction) -> Result<()> {
 /// The state key of the change feed's point.
 const HISTORY: &str = "history";
 
+/// Set once the threads kept before quoted history was indexed (`Content::text_into`) are
+/// indexed again. A mark of its own, not a new schema, so older versions still open the
+/// store.
+const QUOTES_INDEXED: &str = "quotes_indexed";
+
+/// Indexes again, once, the kept threads with Gmail-style quoted history.
+fn index_quotes(connection: &mut Connection) -> Result<()> {
+    let tx = connection.transaction()?;
+    let done: Option<String> = tx
+        .query_row(
+            "SELECT value FROM state WHERE key = ?1",
+            params![QUOTES_INDEXED],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if done.is_some() {
+        return Ok(());
+    }
+    let rows: Vec<i64> = tx
+        .prepare(
+            "SELECT thread FROM contents
+             WHERE html LIKE '%gmail_quote%' OR CAST(data AS TEXT) LIKE '%gmail_quote%'",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for rowid in rows {
+        index(&tx, rowid)?;
+    }
+    tx.execute(
+        "INSERT INTO state (key, value) VALUES (?1, '1')",
+        params![QUOTES_INDEXED],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// The mailbox a view is kept under, when it is kept: one the change feed can keep up to
 /// date (not a search, Snoozed, Reminders or every account's).
 pub fn stored_name(view: View, label_id: Option<&str>) -> Option<String> {
@@ -1578,20 +1615,26 @@ fn delete_thread(tx: &Transaction, id: &str) -> Result<()> {
 /// too, so that a `with:` search finds a thread they wrote to before its last message) and
 /// its text.
 fn index(tx: &Transaction, rowid: i64) -> Result<()> {
-    let (subject, people, snippet, data): (String, String, String, Option<Vec<u8>>) = tx
-        .query_row(
-            "SELECT t.subject, t.sender || ' ' || t.sender_address || ' ' ||
+    #[allow(clippy::type_complexity)]
+    let (subject, people, snippet, data, html): (
+        String,
+        String,
+        String,
+        Option<Vec<u8>>,
+        Option<String>,
+    ) = tx.query_row(
+        "SELECT t.subject, t.sender || ' ' || t.sender_address || ' ' ||
                 coalesce(t.recipient, '') || ' ' || coalesce(t.recipient_address, '') || ' ' ||
                 t.senders,
-                t.snippet, c.data
+                t.snippet, c.data, c.html
          FROM threads t LEFT JOIN contents c ON c.thread = t.rowid WHERE t.rowid = ?1",
-            params![rowid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+        params![rowid],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
     let mut people = people;
     let mut body = snippet;
     if let Some(content) = data.and_then(|d| serde_json::from_slice::<Content>(&d).ok()) {
-        content.text_into(&mut people, &mut body);
+        content.text_into(&mut people, &mut body, html.as_deref());
     }
     tx.execute("DELETE FROM search WHERE rowid = ?1", params![rowid])?;
     tx.execute(
@@ -1736,7 +1779,10 @@ impl Content {
     }
 
     /// Its people and text, for the search index.
-    fn text_into(&self, people: &mut String, body: &mut String) {
+    /// Its people and text, for the index. `html` is its latest message's (kept beside
+    /// it). The quoted history Gmail-style replies wrap (`gmail_quote`), which the reader's
+    /// blocks leave out, is read from each message's HTML, so a word only quoted is found.
+    fn text_into(&self, people: &mut String, body: &mut String, html: Option<&str>) {
         let mut add_people = |header: &Header| {
             for person in std::iter::once(&header.from)
                 .chain(&header.to)
@@ -1759,6 +1805,13 @@ impl Content {
         for block in blocks {
             body.push('\n');
             body.push_str(&block.text);
+        }
+        let pages = html
+            .into_iter()
+            .chain(self.earlier.iter().filter_map(|e| e.html.as_deref()));
+        for page in pages.filter(|page| page.contains("gmail_quote")) {
+            body.push('\n');
+            body.push_str(&crate::signature::to_text(page));
         }
     }
 }
