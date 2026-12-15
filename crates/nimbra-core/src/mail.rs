@@ -457,6 +457,28 @@ impl std::fmt::Display for Answered {
 
 impl std::error::Error for Answered {}
 
+std::thread_local! {
+    static DELIVERED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `send` with `hook` called (at most once, on this thread) as soon as the server has
+/// taken the message, before what follows it (filing it in Sent, deleting its draft), so
+/// the app can say it was sent while that still runs.
+pub fn when_delivered<T>(hook: impl FnMut() + 'static, send: impl FnOnce() -> T) -> T {
+    DELIVERED.with(|d| *d.borrow_mut() = Some(Box::new(hook)));
+    let result = send();
+    DELIVERED.with(|d| d.borrow_mut().take());
+    result
+}
+
+/// The server took the message being sent (see [`when_delivered`]).
+pub(crate) fn delivered() {
+    if let Some(mut hook) = DELIVERED.with(|d| d.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// Whether what was asked for is not on the server (sent or deleted, say).
 pub fn is_gone(error: &anyhow::Error) -> bool {
     error.is::<DraftGone>()
