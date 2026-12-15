@@ -131,6 +131,9 @@ const SIMPLE: &[&str] = &[
     "em",
     "u",
     "s",
+    "strike",
+    "span",
+    "font",
     "a",
     "ul",
     "ol",
@@ -423,11 +426,36 @@ pub fn fits_text_editor(html: &str) -> bool {
         .all(|element| {
             let name = element.value().name();
             SIMPLE.contains(&name)
-                && element
-                    .value()
-                    .attrs()
-                    .all(|(attr, _)| name == "a" && attr == "href")
+                && element.value().attrs().all(|(attr, _)| {
+                    attr == "style" && edited_style(element.value().attr("style").unwrap_or(""))
+                        || name == "a" && attr == "href"
+                        || name == "font" && matches!(attr, "color" | "size" | "face")
+                })
         })
+}
+
+/// Whether the formatted text editor keeps every property of this (cleaned) inline style:
+/// colours, font, size, alignment, lines through, and indents.
+fn edited_style(style: &str) -> bool {
+    style.split(';').all(|declaration| {
+        let property = declaration.split(':').next().unwrap_or("").trim();
+        let side = |p: &str| matches!(p, "" | "-top" | "-right" | "-bottom" | "-left");
+        property.is_empty()
+            || matches!(
+                property,
+                "color"
+                    | "background-color"
+                    | "font-family"
+                    | "font-size"
+                    | "font-weight"
+                    | "font-style"
+                    | "text-align"
+                    | "text-decoration"
+                    | "text-decoration-line"
+            )
+            || property.strip_prefix("margin").is_some_and(side)
+            || property.strip_prefix("padding").is_some_and(side)
+    })
 }
 
 /// The signature as plain text, for the text part of a message: one line per line, links
@@ -780,49 +808,53 @@ fn open_tag(name: &str, element: &scraper::node::Element, profile: Profile) -> O
         let href = element.attr("href").and_then(|h| safe_url(h, true))?;
         tag.push_str(&format!(" href=\"{}\"", escape_attr(&href)));
     }
-    if profile != Profile::Simple {
-        for (attr, value) in element.attrs() {
-            let value = value.trim();
-            if matches!(attr, "width" | "height") {
-                // Written as read (`dimension`), never as it came.
-                if (matches!(name, "table" | "td" | "th" | "hr")
-                    || matches!(name, "col" | "colgroup") && profile == Profile::Message)
-                    && let Some(value) = dimension(value)
-                {
-                    tag.push_str(&format!(" {attr}=\"{value}\""));
-                }
-                continue;
-            }
-            let ok = match attr {
-                "dir" => matches!(value, "ltr" | "rtl" | "auto"),
-                "align" => matches!(value, "left" | "right" | "center" | "justify"),
-                "valign" => matches!(value, "top" | "middle" | "bottom" | "baseline"),
-                "span" => matches!(name, "col" | "colgroup") && digits(value),
-                "border" | "cellpadding" | "cellspacing" => name == "table" && digits(value),
-                "colspan" | "rowspan" => matches!(name, "td" | "th") && digits(value),
-                "bgcolor" => matches!(name, "table" | "tr" | "td" | "th") && color(value),
-                "color" => name == "font" && color(value),
-                "size" => {
-                    name == "font"
-                        && value.len() <= 2
-                        && value
-                            .trim_start_matches(['+', '-'])
-                            .chars()
-                            .all(|c| c.is_ascii_digit())
-                }
-                "face" => name == "font" && font_names(value),
-                "title" => value.chars().count() <= 200,
-                _ => false,
-            };
-            if ok {
-                tag.push_str(&format!(" {attr}=\"{}\"", escape_attr(value)));
-            }
+    // The formatted text editor's toolbar sets fonts, sizes, colours and alignment: as
+    // inline styles, or a `font` tag's own attributes.
+    let simple = profile == Profile::Simple;
+    for (attr, value) in element.attrs() {
+        let value = value.trim();
+        if simple && !matches!(attr, "color" | "size" | "face") {
+            continue;
         }
-        if profile == Profile::Message {
-            push_names(&mut tag, element);
+        if matches!(attr, "width" | "height") {
+            // Written as read (`dimension`), never as it came.
+            if (matches!(name, "table" | "td" | "th" | "hr")
+                || matches!(name, "col" | "colgroup") && profile == Profile::Message)
+                && let Some(value) = dimension(value)
+            {
+                tag.push_str(&format!(" {attr}=\"{value}\""));
+            }
+            continue;
         }
-        push_style(&mut tag, element, profile);
+        let ok = match attr {
+            "dir" => matches!(value, "ltr" | "rtl" | "auto"),
+            "align" => matches!(value, "left" | "right" | "center" | "justify"),
+            "valign" => matches!(value, "top" | "middle" | "bottom" | "baseline"),
+            "span" => matches!(name, "col" | "colgroup") && digits(value),
+            "border" | "cellpadding" | "cellspacing" => name == "table" && digits(value),
+            "colspan" | "rowspan" => matches!(name, "td" | "th") && digits(value),
+            "bgcolor" => matches!(name, "table" | "tr" | "td" | "th") && color(value),
+            "color" => name == "font" && color(value),
+            "size" => {
+                name == "font"
+                    && value.len() <= 2
+                    && value
+                        .trim_start_matches(['+', '-'])
+                        .chars()
+                        .all(|c| c.is_ascii_digit())
+            }
+            "face" => name == "font" && font_names(value),
+            "title" => value.chars().count() <= 200,
+            _ => false,
+        };
+        if ok {
+            tag.push_str(&format!(" {attr}=\"{}\"", escape_attr(value)));
+        }
     }
+    if profile == Profile::Message {
+        push_names(&mut tag, element);
+    }
+    push_style(&mut tag, element, profile);
     tag.push('>');
     Some(tag)
 }
@@ -1529,15 +1561,18 @@ mod tests {
             "<div><img src=\"https://x.co/a.png\"></div>"
         ));
         assert!(!fits_text_editor("<table><tr><td>a</td></tr></table>"));
-        assert!(!fits_text_editor("<div style=\"color:red\">a</div>"));
-        assert!(!fits_text_editor("<span>a</span>"));
+        // What the toolbar sets: colours, fonts, sizes, alignment.
+        assert!(fits_text_editor(
+            "<div style=\"text-align:center\"><span style=\"color:red;font-size:large\">a</span><font face=\"Arial\" size=\"4\" color=\"#f00\">b</font><strike>c</strike></div>"
+        ));
+        assert!(!fits_text_editor("<div style=\"line-height:2\">a</div>"));
         // What it would drop anyway is not counted.
         assert!(fits_text_editor("<div onclick=x>a<script>b</script></div>"));
         assert_eq!(
             clean_simple(
                 "<div style=\"color:red\"><span style=\"font-weight:bold\">a</span> <a href=\"https://x.co\" title=\"t\">b</a></div>"
             ),
-            "<div>a <a href=\"https://x.co/\">b</a></div>"
+            "<div style=\"color:red\"><span style=\"font-weight:bold\">a</span> <a href=\"https://x.co/\">b</a></div>"
         );
     }
 
