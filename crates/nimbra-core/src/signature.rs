@@ -439,23 +439,26 @@ pub fn fits_text_editor(html: &str) -> bool {
 fn edited_style(style: &str) -> bool {
     style.split(';').all(|declaration| {
         let property = declaration.split(':').next().unwrap_or("").trim();
-        let side = |p: &str| matches!(p, "" | "-top" | "-right" | "-bottom" | "-left");
-        property.is_empty()
-            || matches!(
-                property,
-                "color"
-                    | "background-color"
-                    | "font-family"
-                    | "font-size"
-                    | "font-weight"
-                    | "font-style"
-                    | "text-align"
-                    | "text-decoration"
-                    | "text-decoration-line"
-            )
-            || property.strip_prefix("margin").is_some_and(side)
-            || property.strip_prefix("padding").is_some_and(side)
+        property.is_empty() || edited_property(property)
     })
+}
+
+/// A style property the formatted text editor keeps (`edited_style`); a signature from it
+/// is cleaned to these alone (`clean_simple`), so it opens in it again.
+fn edited_property(property: &str) -> bool {
+    let side = |p: &str| matches!(p, "" | "-top" | "-right" | "-bottom" | "-left");
+    matches!(
+        property,
+        "color"
+            | "background-color"
+            | "font-family"
+            | "font-size"
+            | "font-weight"
+            | "font-style"
+            | "text-align"
+            | "text-decoration"
+    ) || property.strip_prefix("margin").is_some_and(side)
+        || property.strip_prefix("padding").is_some_and(side)
 }
 
 /// The signature as plain text, for the text part of a message: one line per line, links
@@ -1065,6 +1068,7 @@ fn clean_style(style: &str, profile: Profile) -> Option<String> {
                 _ => (value, ""),
             };
             let known = STYLE_PROPERTIES.contains(&property.as_str())
+                && (profile != Profile::Simple || edited_property(&property))
                 || message
                     && (MESSAGE_STYLE_PROPERTIES.contains(&property.as_str())
                         || property.starts_with("mso-")
@@ -1706,5 +1710,24 @@ mod tests {
     fn names_are_one_short_line() {
         assert_eq!(clean_name("Work\nsig"), "Work sig");
         assert_eq!(clean_name(&"n".repeat(100)).chars().count(), NAME_LIMIT);
+    }
+
+    #[test]
+    fn a_signature_from_the_text_editor_opens_in_it_again() {
+        for html in [
+            r#"<div><span style="line-height:1.5">a</span></div>"#,
+            r#"<div><span style="white-space:pre">a</span></div>"#,
+            r#"<div><span style="border:1px solid red;width:20px">a</span></div>"#,
+            r#"<div><span style="color:red;line-height:2;font-size:14px">a</span></div>"#,
+        ] {
+            let cleaned = clean_simple(html);
+            assert!(fits_text_editor(&cleaned), "{html} became {cleaned}");
+        }
+        // What the editor keeps stays.
+        let kept = clean_simple(r#"<div><span style="color:red;font-size:14px">a</span></div>"#);
+        assert!(
+            kept.contains("color:red") && kept.contains("font-size:14px"),
+            "{kept}"
+        );
     }
 }
