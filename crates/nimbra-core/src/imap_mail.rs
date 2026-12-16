@@ -4151,6 +4151,69 @@ impl Client {
         true
     }
 
+    /// Test builds only: what the index and the server say of one folder.
+    fn debug_folder(
+        &self,
+        connection: &mut Connection,
+        folder: &Folder,
+        indexed: bool,
+        due: bool,
+        wanted: bool,
+    ) {
+        let known = self
+            .state
+            .lock()
+            .unwrap()
+            .folders
+            .get(&folder.name)
+            .cloned();
+        eprintln!(
+            "nimbra-debug: folder indexed={indexed} due={due} wanted={wanted} condstore={} qresync={}",
+            connection.abilities.condstore, connection.abilities.qresync
+        );
+        if let Some(k) = &known {
+            eprintln!(
+                "nimbra-debug: index validity={} uid_next={} oldest={} complete={} exists={:?} mod_seq={:?} synced={:?} uids={:?}",
+                k.uid_validity,
+                k.uid_next,
+                k.oldest,
+                k.complete,
+                k.exists,
+                k.mod_seq,
+                k.synced.map(|at| now_secs().saturating_sub(at)),
+                k.messages.keys().collect::<Vec<_>>()
+            );
+            let state = self.state.lock().unwrap();
+            for (uid, entry) in &k.messages {
+                let elsewhere: Vec<String> = state
+                    .folders
+                    .iter()
+                    .filter(|(name, other)| {
+                        **name != folder.name
+                            && other.messages.values().any(|e| e.thread == entry.thread)
+                    })
+                    .map(|(name, _)| folder_kind_of(name, &self.folders.lock().unwrap()))
+                    .collect();
+                eprintln!(
+                    "nimbra-debug: uid {uid} seen={} thread copies elsewhere={elsewhere:?}",
+                    entry.seen
+                );
+            }
+        }
+        match Self::select(connection, &folder.name) {
+            Ok(mailbox) => {
+                let all = connection.session.uid_search("ALL");
+                let mut uids: Vec<u32> = all.map(|u| u.into_iter().collect()).unwrap_or_default();
+                uids.sort_unstable();
+                eprintln!(
+                    "nimbra-debug: server validity={:?} uid_next={:?} exists={} mod_seq={:?} uids={uids:?}",
+                    mailbox.uid_validity, mailbox.uid_next, mailbox.exists, mailbox.highest_mod_seq
+                );
+            }
+            Err(error) => eprintln!("nimbra-debug: select failed: {error:#}"),
+        }
+    }
+
     fn sync_watched(&self, everything: bool) -> Result<()> {
         self.with(true, |connection| {
             let folders = self.folders(connection)?;
@@ -4182,6 +4245,11 @@ impl Client {
                         && self.elsewhere.load(std::sync::atomic::Ordering::Relaxed)
                         && self.files_mail(folder)
                         && self.mail_came(connection, folder));
+                if let Ok(wanted_name) = std::env::var("NIMBRA_DEBUG_FOLDER")
+                    && decode_utf7(&folder.name).contains(&wanted_name)
+                {
+                    self.debug_folder(connection, folder, indexed, due, wanted);
+                }
                 if wanted {
                     let changed = match self.sync_folder_changed(connection, folder) {
                         Ok(changed) => changed,
@@ -5903,6 +5971,15 @@ fn take_flags(
         }
     }
     present
+}
+
+/// Test builds only: a folder's kind by name, among those listed.
+fn folder_kind_of(name: &str, folders: &Option<Vec<Folder>>) -> String {
+    folders
+        .iter()
+        .flatten()
+        .find(|f| f.name == name)
+        .map_or_else(|| "?".to_string(), |f| format!("{:?}", f.role))
 }
 
 /// The UIDs a look found in the folder that are not indexed though everything from
