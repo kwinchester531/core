@@ -368,7 +368,8 @@ impl Queue {
             .update("outbox", |outbox: &mut crate::outbox::Outbox| {
                 outbox.changes = all
             });
-        if saved.is_err() {
+        // In the queue now: not for the next run to make again (`outbox::recover`).
+        if saved.is_err() || crate::outbox::all_settled(&self.store).is_err() {
             eprintln!("nimbra: could not save the offline queue");
         }
     }

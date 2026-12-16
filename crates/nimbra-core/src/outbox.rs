@@ -59,6 +59,80 @@ pub fn queue_all(store: &Store, changes: Vec<(String, mail::Change)>) -> anyhow:
     Ok(())
 }
 
+/// The record of changes on their way to the server (`setting_out`).
+pub const ON_THE_WAY: &str = "on-the-way";
+
+/// Changes on their way to the server, each with the run of the app that sent it.
+#[derive(Default, Serialize, Deserialize)]
+struct OnTheWay(Vec<(u64, String, mail::Change)>);
+
+/// This run of the app, to tell the changes it sent from those an earlier run left.
+fn this_run() -> u64 {
+    static RUN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RUN.get_or_init(|| {
+        let mut run = [0u8; 8];
+        getrandom::fill(&mut run).ok();
+        u64::from_le_bytes(run)
+    })
+}
+
+/// Writes changes down before they go to the server, so that one the app never hears back
+/// about (it crashed, was forced to quit, or lost power) is not lost: the next run queues
+/// it (`recover`). The answer comes once it is on disk.
+pub fn setting_out(
+    store: &Arc<Store>,
+    changes: Vec<(String, mail::Change)>,
+) -> futures::channel::oneshot::Receiver<anyhow::Result<()>> {
+    let run = this_run();
+    store.update_soon(ON_THE_WAY, move |on: &mut OnTheWay| {
+        on.0.extend(changes.into_iter().map(|(id, change)| (run, id, change)))
+    })
+}
+
+/// Takes changes that `setting_out` wrote down off the record once they are settled: made,
+/// refused, or in the offline queue (handed to the writer before this).
+pub fn settled(store: &Arc<Store>, changes: Vec<(String, mail::Change)>) {
+    let run = this_run();
+    drop(store.update_soon(ON_THE_WAY, move |on: &mut OnTheWay| {
+        for (id, change) in changes {
+            if let Some(at) =
+                on.0.iter()
+                    .position(|(r, i, c)| *r == run && *i == id && *c == change)
+            {
+                on.0.remove(at);
+            }
+        }
+    }));
+}
+
+/// Takes every change this run wrote down off the record: quitting has put those that are
+/// not through into the offline queue (`leaving`). Blocking (disk).
+pub fn all_settled(store: &Store) -> anyhow::Result<()> {
+    let run = this_run();
+    store.update(ON_THE_WAY, |on: &mut OnTheWay| on.0.retain(|(r, ..)| *r != run))?;
+    Ok(())
+}
+
+/// Puts the changes an earlier run sent but never heard back about into the offline queue,
+/// after what waits there, to be made again: making a change twice does no harm. Call it
+/// as the store opens, before the queue is read. Blocking (disk).
+pub fn recover(store: &Store) -> anyhow::Result<()> {
+    recover_for(store, this_run())
+}
+
+fn recover_for(store: &Store, run: u64) -> anyhow::Result<()> {
+    let Some(on) = store.load::<OnTheWay>(ON_THE_WAY) else {
+        return Ok(());
+    };
+    let left: Vec<_> = on.0.into_iter().filter(|(r, ..)| *r != run).collect();
+    if left.is_empty() {
+        return Ok(());
+    }
+    queue_all(store, left.into_iter().map(|(_, id, c)| (id, c)).collect())?;
+    store.update(ON_THE_WAY, |on: &mut OnTheWay| on.0.retain(|(r, ..)| *r == run))?;
+    Ok(())
+}
+
 /// Catch-ups in a row that stopped at what waited first although the server answered, and
 /// why the last one did. The app keeps one for each account, in memory: a relaunch counts
 /// afresh.
@@ -325,6 +399,42 @@ mod tests {
 
     fn change(id: &str) -> (String, mail::Change) {
         (id.to_string(), mail::Change::Archive)
+    }
+
+    #[test]
+    fn a_change_never_heard_back_about_is_queued_by_the_next_run_and_a_settled_one_is_not() {
+        let store = Arc::new(Store::temp());
+        futures::executor::block_on(setting_out(
+            &store,
+            vec![change("a"), change("b"), change("c")],
+        ))
+        .unwrap()
+        .unwrap();
+        settled(&store, vec![change("b")]);
+        store.save(RECORD, &Outbox {
+            changes: vec![change("z")],
+            mail: Vec::new(),
+        })
+        .unwrap();
+        // This run's own are on their way: left alone.
+        recover(&store).unwrap();
+        assert_eq!(load(&store).changes.len(), 1);
+        // The next run's: queued after what waited, once.
+        recover_for(&store, this_run().wrapping_add(1)).unwrap();
+        recover_for(&store, this_run().wrapping_add(1)).unwrap();
+        let ids: Vec<String> = load(&store).changes.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["z", "a", "c"]);
+    }
+
+    #[test]
+    fn quitting_takes_this_runs_changes_off_the_record() {
+        let store = Arc::new(Store::temp());
+        futures::executor::block_on(setting_out(&store, vec![change("a")]))
+            .unwrap()
+            .unwrap();
+        all_settled(&store).unwrap();
+        recover_for(&store, this_run().wrapping_add(1)).unwrap();
+        assert!(load(&store).changes.is_empty());
     }
 
     #[test]
