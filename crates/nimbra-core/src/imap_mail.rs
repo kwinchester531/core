@@ -41,8 +41,8 @@ use sha2::{Digest, Sha256};
 
 use crate::mail::{
     Change, Changes, Draft, DraftGone, Errors, HistoryExpired, Label, MayHaveArrived, Message, Met,
-    Offline, Outgoing, OutgoingFile, Person, Provider, RateLimited, SavedDraft, SearchCount,
-    SignedOut, Summary, View,
+    Offline, Outgoing, OutgoingFile, Person, Proton, Provider, RateLimited, SavedDraft,
+    SearchCount, SignedOut, Summary, View,
 };
 use crate::query::{Flag, Place, Query, Term, What};
 use crate::servers::{Secret, Security, Server, Servers};
@@ -591,6 +591,8 @@ struct Abilities {
     qresync: bool,
     /// PREVIEW (RFC 8970): the server makes a message's preview from all of it.
     preview: bool,
+    /// LIST-STATUS (RFC 5819): every folder's STATUS in one command (`list_statuses`).
+    list_status: bool,
 }
 
 /// What SELECT said of a folder, as the feed compares it with what is known.
@@ -833,6 +835,38 @@ fn unchanged(known: &Indexed, now: Seen) -> bool {
         && known.mod_seq == now.mod_seq
         && known.uid_next == now.next
         && known.exists == Some(now.exists)
+}
+
+/// Whether a look at a folder can stop at what SELECT (or STATUS) said: numbered as indexed,
+/// every message's attachments looked at, and nothing moved (`unchanged`).
+fn stands(known: &Indexed, validity: u32, now: Seen) -> bool {
+    known.uid_validity == validity
+        && known.uid_next != 0
+        && !known.messages.values().any(|e| e.has_attachments.is_none())
+        && unchanged(known, now)
+}
+
+/// Every folder's STATUS `items` in one LIST-STATUS (RFC 5819), by folder name, where the
+/// server has it; none without it, or when it fails (a broken connection then fails the
+/// next command, as it would have). The selected folder is left out: STATUS is not for it
+/// (RFC 3501), so it goes on its own as before.
+fn list_statuses<S: std::io::Read + std::io::Write>(
+    session: &mut ::imap::Session<S>,
+    can: bool,
+    selected: Option<&str>,
+    items: &str,
+) -> Option<HashMap<String, ::imap::types::Mailbox>> {
+    if !can {
+        return None;
+    }
+    let names = session.list_status(Some(""), Some("*"), items).ok()?;
+    Some(
+        names
+            .iter()
+            .filter(|(name, _)| selected != Some(name.name()))
+            .filter_map(|(name, status)| Some((name.name().to_string(), status.clone()?)))
+            .collect(),
+    )
 }
 
 /// Seconds since 1970, as a folder's last look is kept (0 on a clock set before it).
@@ -1147,6 +1181,13 @@ pub struct Client {
     /// The user's own folders are looked at each time for new mail too, not only every
     /// `SLOW_SYNC` (`Provider::watch_elsewhere`): mail filed there notifies.
     elsewhere: std::sync::atomic::AtomicBool,
+    /// The server is Proton Mail Bridge, as its folders were last listed (`bridge_layout`)
+    /// and as it says itself (`says_proton`): a label there is one of its folders or one of
+    /// its labels (`mail::Proton`).
+    proton: std::sync::atomic::AtomicBool,
+    /// What the server's IMAP ID said, once asked: whether it is Proton's
+    /// (`says_proton`). Asked only of a server laid out as Bridge is.
+    said_proton: Mutex<Option<bool>>,
     /// When each label was last counted (`Provider::count_clock`).
     clock: crate::listing::CountClock,
     /// The log already said Gmail's All Mail is not shown in IMAP (`unread_elsewhere`).
@@ -1367,6 +1408,8 @@ impl Client {
             inbox_heard: Mutex::new(None),
             inbox_retry: Mutex::new(false),
             elsewhere: std::sync::atomic::AtomicBool::new(false),
+            proton: std::sync::atomic::AtomicBool::new(false),
+            said_proton: Mutex::new(None),
             clock: crate::listing::CountClock::default(),
             no_all_mail_said: std::sync::atomic::AtomicBool::new(false),
             elsewhere_kept: Mutex::default(),
@@ -1551,6 +1594,7 @@ impl Client {
                 condstore: c("CONDSTORE") || c("QRESYNC"),
                 qresync: false,
                 preview: c("PREVIEW"),
+                list_status: c("LIST-STATUS"),
             },
             c("IDLE"),
             c("ENABLE"),
@@ -1579,6 +1623,26 @@ impl Client {
         })
     }
 
+    /// The server is Proton Mail Bridge, as its folders were last listed (`Client::proton`).
+    fn is_bridge(&self) -> bool {
+        self.proton.load(Ordering::Relaxed)
+    }
+
+    /// Whether the server's IMAP ID (RFC 2971) says it is Proton's: Bridge answers with
+    /// its name, "Proton Mail Bridge". Asked once it answers; one that does not is not.
+    fn says_proton(&self, connection: &mut Connection) -> bool {
+        if let Some(said) = *self.said_proton.lock().unwrap() {
+            return said;
+        }
+        // Refused or cut off: not Proton's this time, asked again at the next listing.
+        let Ok(answer) = connection.session.run_command_and_read_response("ID NIL") else {
+            return false;
+        };
+        let said = id_says_proton(&answer);
+        *self.said_proton.lock().unwrap() = Some(said);
+        said
+    }
+
     /// The folders and what each is for. Special-use attributes first; names when the
     /// server has none (Sent, Sent Items, Deleted Messages…).
     fn folders(&self, connection: &mut Connection) -> Result<Vec<Folder>> {
@@ -1592,6 +1656,22 @@ impl Client {
                 .filter(|name| folder_name_ok(name.name()))
                 .map(|name| (name.name(), name.delimiter())),
         );
+        // Bridge's layout alone is not Bridge: Dovecot lists "Folders" and "Labels" the
+        // same way when they are only parents (mail copied over from Proton, say), and
+        // there a label's copy is the message itself. The server has to say it is Proton's.
+        let layout = bridge_layout(names.iter().map(|name| {
+            let selectable = !name.attributes().iter().any(|a| {
+                matches!(a, imap_proto::NameAttribute::NoSelect)
+                    || matches!(
+                        a,
+                        imap_proto::NameAttribute::Extension(e)
+                            if e.eq_ignore_ascii_case("\\NonExistent")
+                    )
+            });
+            (name.name(), selectable)
+        }));
+        let proton = layout && self.says_proton(connection);
+        self.proton.store(proton, Ordering::Relaxed);
         let gmail = self.servers.is_gmail();
         let zoho = self.servers.imap.is_zoho();
         let found: Vec<(Folder, bool)> = names
@@ -1669,6 +1749,37 @@ impl Client {
         self.sync_folder_changed(connection, folder).map(|_| ())
     }
 
+    /// Notes a look at `folder` that found nothing moved.
+    fn looked_at(&self, name: &str) {
+        if let Some(known) = self.state.lock().unwrap().folders.get_mut(name) {
+            known.synced = Some(now_secs());
+        }
+    }
+
+    /// Whether LIST-STATUS's `status` of `folder` (`list_statuses`) shows nothing moved since
+    /// its last look, so the look needs no SELECT: only with CONDSTORE, as `unchanged`.
+    fn stands_by_status(&self, folder: &Folder, status: &::imap::types::Mailbox) -> bool {
+        let now = Seen {
+            next: status.uid_next.unwrap_or(0),
+            exists: status.exists,
+            mod_seq: status.highest_mod_seq,
+        };
+        let validity = status.uid_validity.unwrap_or(0);
+        let lock = self.folder_lock(&folder.name);
+        let _indexing = lock.lock().unwrap();
+        let still = self
+            .state
+            .lock()
+            .unwrap()
+            .folders
+            .get(&folder.name)
+            .is_some_and(|known| stands(known, validity, now));
+        if still {
+            self.looked_at(&folder.name);
+        }
+        still
+    }
+
     fn sync_folder_changed(&self, connection: &mut Connection, folder: &Folder) -> Result<bool> {
         let started = std::time::Instant::now();
         let lock = self.folder_lock(&folder.name);
@@ -1691,14 +1802,12 @@ impl Client {
             .get(&folder.name)
             .cloned()
             .unwrap_or_default();
-        let fresh = known.uid_validity != validity || known.uid_next == 0;
-        let uncounted = known.messages.values().any(|e| e.has_attachments.is_none());
-        if !fresh && !uncounted && unchanged(&known, now) {
-            if let Some(known) = self.state.lock().unwrap().folders.get_mut(&folder.name) {
-                known.synced = Some(now_secs());
-            }
+        if stands(&known, validity, now) {
+            self.looked_at(&folder.name);
             return Ok(false);
         }
+        let fresh = known.uid_validity != validity || known.uid_next == 0;
+        let uncounted = known.messages.values().any(|e| e.has_attachments.is_none());
         let mut touched: Vec<(String, bool)> = Vec::new();
         // A folder looked at for the first time: its messages are no change to anything
         // listed, except to threads already indexed elsewhere (a label they have, a reply).
@@ -2317,14 +2426,26 @@ impl Client {
 
     /// Whether `folder` has had mail since it was indexed: its UIDNEXT (STATUS, one line,
     /// no SELECT) is past the index's. Unknown (a failed STATUS) is no.
-    fn mail_came(&self, connection: &mut Connection, folder: &Folder) -> bool {
-        if connection.selected.as_deref() == Some(folder.name.as_str()) {
-            // STATUS is not for the selected folder (RFC 3501).
-            connection.selected = None;
-            let _ = connection.session.close();
-        }
-        let Ok(status) = connection.session.status(&folder.name, "(UIDNEXT)") else {
-            return false;
+    /// `listed` is what LIST-STATUS said of every folder, where it did (`list_statuses`).
+    fn mail_came(
+        &self,
+        connection: &mut Connection,
+        folder: &Folder,
+        listed: Option<&HashMap<String, ::imap::types::Mailbox>>,
+    ) -> bool {
+        let next = match listed.and_then(|listed| listed.get(&folder.name)) {
+            Some(status) => status.uid_next,
+            None => {
+                if connection.selected.as_deref() == Some(folder.name.as_str()) {
+                    // STATUS is not for the selected folder (RFC 3501).
+                    connection.selected = None;
+                    let _ = connection.session.close();
+                }
+                let Ok(status) = connection.session.status(&folder.name, "(UIDNEXT)") else {
+                    return false;
+                };
+                status.uid_next
+            }
         };
         let known = self
             .state
@@ -2333,7 +2454,7 @@ impl Client {
             .folders
             .get(&folder.name)
             .map_or(0, |k| k.uid_next);
-        status.uid_next.is_some_and(|next| next > known)
+        next.is_some_and(|next| next > known)
     }
 
     /// Whether an unread message arriving in `folder` is mail filed away
@@ -3539,12 +3660,24 @@ impl Client {
             let mut add_folders: Vec<Folder> = add.iter().filter_map(|l| by_label(l)).collect();
             let mut remove_folders: Vec<Folder> =
                 remove.iter().filter_map(|l| by_label(l)).collect();
-            // A message's own way back, where it has one.
-            let own_way = |message_id: &str| -> Option<Vec<Folder>> {
+            // Proton Mail Bridge: its labels are copies beside the message's one folder, put
+            // there and taken away on their own (`bridge_labels`); the rest is a change of
+            // folder, as on any server that keeps each message in one.
+            let proton = self.is_bridge();
+            let tag = |f: &Folder| proton && is_bridge_label(f);
+            // A message's own way back, where it has one (on Bridge, its folder).
+            let way_back = |message_id: &str| -> Option<Vec<Folder>> {
                 let folders: Vec<Folder> = back?
                     .get(message_id)?
                     .iter()
                     .filter_map(|l| by_label(l))
+                    .collect();
+                (!folders.is_empty()).then_some(folders)
+            };
+            let own_way = |message_id: &str| -> Option<Vec<Folder>> {
+                let folders: Vec<Folder> = way_back(message_id)?
+                    .into_iter()
+                    .filter(|f| !tag(f))
                     .collect();
                 (!folders.is_empty()).then_some(folders)
             };
@@ -3556,8 +3689,25 @@ impl Client {
                         .map(|f| f.name),
                 );
             }
-            // A server that keeps each message in one folder: a label is a move.
-            let mut one_folder = self.folders_only();
+            let copies: Vec<(Folder, u32, Entry)> = if proton {
+                bridge_labels(
+                    held,
+                    &copies,
+                    &add_folders,
+                    &remove_folders,
+                    back.is_some(),
+                    way_back,
+                    folders.iter().find(|f| f.role == Role::Archive),
+                );
+                add_folders.retain(|f| !tag(f));
+                remove_folders.retain(|f| !tag(f));
+                copies.into_iter().filter(|c| !tag(&c.0)).collect()
+            } else {
+                copies
+            };
+            // A server that keeps each message in one folder: a label is a move. Bridge
+            // keeps each in one folder (its labels aside).
+            let mut one_folder = proton || self.folders_only();
             let mut current: Vec<Folder> = Vec::new();
             for copy in &copies {
                 if !current.iter().any(|f| f.name == copy.0.name) {
@@ -4124,33 +4274,71 @@ impl Client {
             let prev_heard = *self.inbox_heard.lock().unwrap();
             let retrying = *self.inbox_retry.lock().unwrap();
             let quiet = heard.is_some() && prev_heard == heard && !retrying;
-            for folder in &folders {
-                let (indexed, due) = {
-                    let state = self.state.lock().unwrap();
-                    match state.folders.get(&folder.name) {
-                        Some(known) => (true, looked_long_ago(known.synced, now_secs())),
-                        None => (false, false),
-                    }
-                };
-                let look = Look {
-                    role: folder.role,
-                    indexed,
-                    due,
-                    everything,
-                    listening: heard.is_some(),
-                    quiet,
-                };
-                // Watched for filed mail: looked at when new mail came (its UIDNEXT moved).
-                let wanted = look.wanted()
-                    || (indexed
-                        && self.elsewhere.load(std::sync::atomic::Ordering::Relaxed)
-                        && self.files_mail(folder)
-                        && self.mail_came(connection, folder));
+            let elsewhere = self.elsewhere.load(std::sync::atomic::Ordering::Relaxed);
+            // With LIST-STATUS and CONDSTORE a look at a folder where nothing moved costs no
+            // command of its own, so every folder but the inbox (which IDLE watches) is
+            // looked at each time, not every `SLOW_SYNC`.
+            let cheap = connection.abilities.list_status && connection.abilities.condstore;
+            // Each folder: whether it is indexed, whether this look is for it, and whether
+            // it is watched for filed mail (looked at when its UIDNEXT moved).
+            let plan: Vec<(&Folder, bool, bool, bool)> = folders
+                .iter()
+                .map(|folder| {
+                    let (indexed, due) = {
+                        let state = self.state.lock().unwrap();
+                        match state.folders.get(&folder.name) {
+                            Some(known) => (
+                                true,
+                                (cheap && folder.role != Role::Inbox && known.mod_seq.is_some())
+                                    || looked_long_ago(known.synced, now_secs()),
+                            ),
+                            None => (false, false),
+                        }
+                    };
+                    let look = Look {
+                        role: folder.role,
+                        indexed,
+                        due,
+                        everything,
+                        listening: heard.is_some(),
+                        quiet,
+                    };
+                    let filed = indexed && elsewhere && self.files_mail(folder);
+                    (folder, indexed, look.wanted(), filed)
+                })
+                .collect();
+            // Two folders or more to ask (one, where looks are `cheap`): every folder's
+            // numbers in one command where the server can, so a folder where nothing moved
+            // needs no SELECT, and filed mail no STATUS of its own.
+            let asks = plan
+                .iter()
+                .filter(|(_, _, look, filed)| *look || *filed)
+                .count();
+            let items = if connection.abilities.condstore {
+                "(MESSAGES UIDNEXT UIDVALIDITY HIGHESTMODSEQ)"
+            } else {
+                "(UIDNEXT)"
+            };
+            let listed = list_statuses(
+                &mut connection.session,
+                connection.abilities.list_status && asks > usize::from(!cheap),
+                connection.selected.as_deref(),
+                items,
+            );
+            for (folder, indexed, look, filed) in plan {
+                let wanted = look || (filed && self.mail_came(connection, folder, listed.as_ref()));
                 if wanted {
-                    let changed = match self.sync_folder_changed(connection, folder) {
-                        Ok(changed) => changed,
-                        Err(error) if self.passed_over(folder, &error) => continue,
-                        Err(error) => return Err(error),
+                    let still = listed
+                        .as_ref()
+                        .and_then(|listed| listed.get(&folder.name))
+                        .is_some_and(|status| indexed && self.stands_by_status(folder, status));
+                    let changed = match still {
+                        true => false,
+                        false => match self.sync_folder_changed(connection, folder) {
+                            Ok(changed) => changed,
+                            Err(error) if self.passed_over(folder, &error) => continue,
+                            Err(error) => return Err(error),
+                        },
                     };
                     if folder.role == Role::Inbox {
                         let (next_heard, next_retry) = after_inbox_look(prev_heard, heard, changed);
@@ -4824,13 +5012,20 @@ impl Provider for Client {
             self.folders(connection)
         })?;
         let hierarchy = self.hierarchy.lock().unwrap().clone();
+        let proton = self.is_bridge();
         let mut labels: Vec<Label> = folders
             .into_iter()
             .filter(|f| f.role == Role::Label)
-            .map(|f| Label {
-                id: label_id(&f.name),
-                name: hierarchy.path(&f.name),
-                color: None,
+            .map(|f| {
+                let name = hierarchy.path(&f.name);
+                Label {
+                    id: label_id(&f.name),
+                    proton: Proton::part(&name)
+                        .filter(|_| proton)
+                        .map(|(place, _)| place),
+                    name,
+                    color: None,
+                }
             })
             .collect();
         crate::listing::sort_labels(&mut labels);
@@ -4845,18 +5040,28 @@ impl Provider for Client {
     }
 
     /// A new folder, by its path ("Parent/Child" makes it inside Parent, which the server
-    /// makes too when it is not there).
+    /// makes too when it is not there). On Proton Mail Bridge, which makes the user's own
+    /// only inside its Folders or Labels, one named outside them is made a folder.
     fn create_label(&self, name: &str) -> Result<Label> {
-        let encoded = self.with(false, |connection| {
+        let (encoded, name) = self.with(false, |connection| {
             self.folders(connection)?;
-            let encoded = self.hierarchy.lock().unwrap().folder(name)?;
+            let path = label_path(name)?.join("/");
+            let name = if self.is_bridge() {
+                bridge_name(&path, Proton::Folders)?
+            } else {
+                path
+            };
+            let encoded = self.hierarchy.lock().unwrap().folder(&name)?;
             connection.session.create(&encoded)?;
             *self.folders.lock().unwrap() = None;
-            Ok(encoded)
+            Ok((encoded, name))
         })?;
         Ok(Label {
             id: label_id(&encoded),
-            name: label_path(name)?.join("/"),
+            proton: Proton::part(&name)
+                .filter(|_| self.is_bridge())
+                .map(|(place, _)| place),
+            name,
             color: None,
         })
     }
@@ -4869,7 +5074,24 @@ impl Provider for Client {
         let (to, separator) = self.with(false, |connection| {
             self.folders(connection)?;
             let hierarchy = self.hierarchy.lock().unwrap().clone();
-            let to = hierarchy.folder(name)?;
+            // On Proton Mail Bridge, a new path outside its Folders and Labels stays in the
+            // one it was in: a folder stays a folder and a label a label.
+            let place = Proton::part(&hierarchy.path(&from))
+                .filter(|_| self.is_bridge())
+                .map(|(place, _)| place);
+            let name = match place {
+                Some(place) => {
+                    let name = bridge_name(name, place)?;
+                    if Proton::part(&name).map(|(to, _)| to) != Some(place) {
+                        bail!(
+                            "On Proton Mail, a folder cannot become a label, or a label a folder."
+                        );
+                    }
+                    name
+                }
+                None => name.to_string(),
+            };
+            let to = hierarchy.folder(&name)?;
             if to != from && to.starts_with(&format!("{from}{}", hierarchy.separator)) {
                 bail!("A folder cannot go inside itself.");
             }
@@ -4951,8 +5173,7 @@ impl Provider for Client {
         self.relabel_all(&items)
     }
 
-    /// Each folder's STATUS (MESSAGES UNSEEN), one folder at a time (`folder_by_folder`):
-    /// a request someone is waiting for goes between two.
+    /// Each folder's STATUS (MESSAGES UNSEEN) (`folder_by_folder`).
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
         let Ok(folders) = self.with(true, |connection| self.folders(connection)) else {
             return HashMap::new();
@@ -4996,8 +5217,8 @@ impl Provider for Client {
     /// Junk and Archive are not the user's own, and Blocked's mail is put away. On Gmail's
     /// servers a message is in the folder of each of its labels, so there it is one search
     /// of All Mail instead; without All Mail (unticked in Gmail's "Show in IMAP"), the same
-    /// search in each label's folder (`gmail_elsewhere_by_folder`). One folder at a time:
-    /// a request someone is waiting for goes between two.
+    /// search in each label's folder (`gmail_elsewhere_by_folder`). Elsewhere, each
+    /// folder's STATUS UNSEEN (`folder_by_folder`).
     fn unread_elsewhere(&self) -> Result<u32> {
         let (folders, hierarchy) = self.with(true, |connection| {
             Ok((
@@ -5057,18 +5278,36 @@ impl Provider for Client {
 }
 
 impl Client {
-    /// STATUS `items` of each of `folders`, handed to `found` as it comes: each folder's on
-    /// the connection on its own (`with`), so a request someone is waiting for (the next
-    /// page, a change) goes between two folders rather than after all of them; opening a
-    /// message does not wait at all (`with_free`). A folder whose STATUS fails is left out;
-    /// a connection that fails stops it (what was found stays).
+    /// STATUS `items` of each of `folders`, handed to `found` as it comes: all in one
+    /// LIST-STATUS where the server has it, else each folder's on the connection on its own
+    /// (`with`), so a request someone is waiting for (the next page, a change) goes between
+    /// two folders rather than after all of them; opening a message does not wait at all
+    /// (`with_free`). A folder whose STATUS fails is left out; a connection that fails
+    /// stops it (what was found stays).
     fn folder_by_folder<'a>(
         &self,
         folders: impl IntoIterator<Item = &'a Folder>,
         items: &str,
         mut found: impl FnMut(&Folder, &::imap::types::Mailbox),
     ) {
+        // Every folder at once where the server can (`list_statuses`); the rest on their own.
+        let mut listed = self
+            .with(true, |connection| {
+                Ok(list_statuses(
+                    &mut connection.session,
+                    connection.abilities.list_status,
+                    connection.selected.as_deref(),
+                    items,
+                ))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         for folder in folders {
+            if let Some(status) = listed.remove(&folder.name) {
+                found(folder, &status);
+                continue;
+            }
             let status = self.with(true, |connection| {
                 if connection.selected.as_deref() == Some(folder.name.as_str()) {
                     // STATUS is not for the selected folder (RFC 3501).
@@ -6698,6 +6937,108 @@ fn one_per_role(found: Vec<(Folder, bool)>) -> Vec<Folder> {
         .collect()
 }
 
+/// A path for a new or renamed mailbox on Proton Mail Bridge: inside `place` unless it
+/// names Folders or Labels itself ("Labels/Todo"). Proton's labels do not nest.
+fn bridge_name(path: &str, place: Proton) -> Result<String> {
+    let name = place.inside(path);
+    if let Some((Proton::Labels, rest)) = Proton::part(&name)
+        && rest.contains('/')
+    {
+        bail!("On Proton Mail, a label cannot go inside another label.");
+    }
+    Ok(name)
+}
+
+/// Whether an answer to IMAP ID (`* ID ("name" "Proton Mail Bridge" …)`) is Proton's.
+fn id_says_proton(answer: &[u8]) -> bool {
+    String::from_utf8_lossy(answer).lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.starts_with("* id ") && line.contains("proton")
+    })
+}
+
+/// Whether a folder is one of Proton Mail Bridge's labels ("Labels/Todo", `mail::Proton`),
+/// on a server that is Bridge.
+fn is_bridge_label(folder: &Folder) -> bool {
+    folder.role == Role::Label && matches!(Proton::part(&folder.name), Some((Proton::Labels, _)))
+}
+
+/// A change's part in Proton Mail Bridge's labels (`is_bridge_label`), held in `held`: each
+/// message is copied into the labels it is given, from its copy in its folder (which it
+/// keeps, as Bridge keeps a message where it is when it is copied into a label), and its
+/// copy in each label it loses is expunged, which Bridge takes as that label taken off it.
+/// The message stays in its folder either way. With `back` (out of Trash or Spam), a
+/// message leaving the bin gets its own labels back (`way_back`), where it has them.
+///
+/// A copy is never expunged when it is the last one known of its message (its folder's
+/// copy not here): it moves to `archive` instead, or stays where it is without one, so
+/// no change of labels can take mail away.
+fn bridge_labels(
+    held: &mut Held,
+    copies: &[(Folder, u32, Entry)],
+    add: &[Folder],
+    remove: &[Folder],
+    back: bool,
+    way_back: impl Fn(&str) -> Option<Vec<Folder>>,
+    archive: Option<&Folder>,
+) {
+    let mut by_message: BTreeMap<&str, Vec<&(Folder, u32, Entry)>> = BTreeMap::new();
+    for copy in copies {
+        by_message.entry(&copy.2.message_id).or_default().push(copy);
+    }
+    let removed = |name: &str| remove.iter().any(|f| f.name == name);
+    for (message_id, copies) in by_message {
+        let leaves_bin = copies.iter().any(|c| removed(&c.0.name));
+        if back && !leaves_bin {
+            continue;
+        }
+        let wanted = match way_back(message_id) {
+            Some(way) => way,
+            None => add.to_vec(),
+        };
+        let source = copies
+            .iter()
+            .find(|c| !is_bridge_label(&c.0))
+            .unwrap_or(&copies[0]);
+        for target in wanted.iter().filter(|f| is_bridge_label(f)) {
+            let there = copies.iter().any(|c| c.0.name == target.name);
+            if !there && !removed(&target.name) {
+                held.copy(source, &target.name);
+            }
+        }
+        let (leaving, staying): (Vec<_>, Vec<_>) = copies
+            .iter()
+            .partition(|c| is_bridge_label(&c.0) && removed(&c.0.name));
+        let mut leaving = leaving.into_iter();
+        if staying.is_empty() {
+            // Its last copies: one goes to Archive, so the message is still somewhere.
+            match (leaving.next(), archive) {
+                (Some(last), Some(archive)) => held.move_to(last, &archive.name),
+                _ => continue,
+            }
+        }
+        for copy in leaving {
+            held.delete(copy);
+        }
+    }
+}
+
+/// Whether the folders listed (each name with whether it can be selected) are laid out as
+/// Proton Mail Bridge lists them (`mail::Proton`): "Folders" and "Labels" at the top, neither
+/// of them selectable. Elsewhere folders named so are folders like any.
+fn bridge_layout<'a>(listed: impl IntoIterator<Item = (&'a str, bool)>) -> bool {
+    let mut found = [false; 2];
+    for (name, selectable) in listed {
+        if let Some(place) = Proton::named(name) {
+            if selectable {
+                return false;
+            }
+            found[place as usize] = true;
+        }
+    }
+    found == [true, true]
+}
+
 /// Zoho's own folders that are not mail of the user's to sort: message templates, and the
 /// snoozed mail Zoho brings back by itself (Nimbra snoozes its own way).
 fn zoho_own_folder(name: &str) -> bool {
@@ -8232,6 +8573,165 @@ mod tests {
     }
 
     #[test]
+    fn proton_bridge_is_known_by_its_folders_and_labels_that_cannot_be_opened() {
+        let listed = |names: &[(&'static str, bool)]| bridge_layout(names.iter().copied());
+        assert!(listed(&[
+            ("INBOX", true),
+            ("Folders", false),
+            ("Folders/Work", true),
+            ("Labels", false),
+            ("Archive", true),
+        ]));
+        // Bridge with none of the user's own yet.
+        assert!(listed(&[
+            ("INBOX", true),
+            ("Folders", false),
+            ("Labels", false)
+        ]));
+        // Elsewhere: one of them alone, or ones that can be opened, are folders like any.
+        assert!(!listed(&[("INBOX", true), ("Folders", false)]));
+        assert!(!listed(&[("Folders", true), ("Labels", false)]));
+        assert!(!listed(&[("INBOX", true), ("Work", true)]));
+        assert!(is_bridge_label(&folder("Labels/Todo", Role::Label)));
+        assert!(!is_bridge_label(&folder("Folders/Work", Role::Label)));
+        assert!(!is_bridge_label(&folder("Labels", Role::Label)));
+        assert!(!is_bridge_label(&folder("INBOX", Role::Inbox)));
+    }
+
+    #[test]
+    fn on_proton_bridge_a_label_is_a_copy_and_its_folder_stays() {
+        let inbox = folder("INBOX", Role::Inbox);
+        let work = folder("Folders/Work", Role::Label);
+        let todo = folder("Labels/Todo", Role::Label);
+        let waiting = folder("Labels/Waiting", Role::Label);
+        let copy = |f: &Folder, uid: u32, id: &str| (f.clone(), uid, entry(id, "t", 0, true));
+        let copies = [
+            copy(&inbox, 7, "<a@x>"),
+            copy(&waiting, 3, "<a@x>"),
+            copy(&inbox, 8, "<b@x>"),
+        ];
+        let none = |_: &str| None;
+
+        // Given Todo, taken off Waiting: copied from the inbox, Waiting's copy expunged;
+        // nothing moves, and the folders (Work) are not this part's.
+        let mut held = Held::default();
+        bridge_labels(
+            &mut held,
+            &copies,
+            &[todo.clone(), work.clone()],
+            std::slice::from_ref(&waiting),
+            false,
+            none,
+            None,
+        );
+        assert_eq!(
+            held.copies,
+            [(("INBOX".to_string(), "Labels/Todo".to_string()), vec![7, 8])]
+        );
+        assert_eq!(held.deletes, [("Labels/Waiting".to_string(), vec![3])]);
+        assert!(held.moves.is_empty());
+
+        // A message with the label already is not copied there again.
+        let mut held = Held::default();
+        bridge_labels(
+            &mut held,
+            &copies,
+            std::slice::from_ref(&waiting),
+            &[],
+            false,
+            none,
+            None,
+        );
+        assert_eq!(
+            held.copies,
+            [(("INBOX".to_string(), "Labels/Waiting".to_string()), vec![8])]
+        );
+
+        // Out of Trash: a message leaving it gets its own labels back; one not in it is
+        // left as it is.
+        let trash = folder("Trash", Role::Trash);
+        let copies = [copy(&trash, 4, "<a@x>"), copy(&inbox, 9, "<b@x>")];
+        let mut held = Held::default();
+        let way = |id: &str| (id == "<a@x>").then(|| vec![inbox.clone(), todo.clone()]);
+        bridge_labels(
+            &mut held,
+            &copies,
+            &[],
+            std::slice::from_ref(&trash),
+            true,
+            way,
+            None,
+        );
+        assert_eq!(
+            held.copies,
+            [(("Trash".to_string(), "Labels/Todo".to_string()), vec![4])]
+        );
+        assert!(held.deletes.is_empty());
+
+        // A label's copy that is all there is of its message (its folder's not here) is
+        // never expunged: it goes to Archive, or stays without one.
+        let archive = folder("Archive", Role::Archive);
+        let copies = [copy(&waiting, 5, "<c@x>"), copy(&todo, 6, "<c@x>")];
+        let mut held = Held::default();
+        bridge_labels(
+            &mut held,
+            &copies,
+            &[],
+            &[waiting.clone(), todo.clone()],
+            false,
+            none,
+            Some(&archive),
+        );
+        assert_eq!(
+            held.moves,
+            [(
+                ("Labels/Waiting".to_string(), "Archive".to_string()),
+                vec![5]
+            )]
+        );
+        assert_eq!(held.deletes, [("Labels/Todo".to_string(), vec![6])]);
+        let mut held = Held::default();
+        bridge_labels(
+            &mut held,
+            &copies[..1],
+            &[],
+            std::slice::from_ref(&waiting),
+            false,
+            none,
+            None,
+        );
+        assert!(held.moves.is_empty() && held.deletes.is_empty());
+    }
+
+    #[test]
+    fn proton_is_known_by_what_its_imap_id_says() {
+        assert!(id_says_proton(
+            b"* ID (\"name\" \"Proton Mail Bridge\" \"version\" \"3.27.2\" \"vendor\" \"Proton AG\")\r\n"
+        ));
+        assert!(!id_says_proton(
+            b"* ID (\"name\" \"Dovecot\")\r\n* OK Labels/Proton\r\n"
+        ));
+        assert!(!id_says_proton(b"* ID NIL\r\n"));
+        assert!(!id_says_proton(b""));
+    }
+
+    #[test]
+    fn on_proton_bridge_new_names_go_inside_folders_and_labels_do_not_nest() {
+        let name = |path: &str, place| bridge_name(path, place).ok();
+        assert_eq!(
+            name("Work/Clients", Proton::Folders).as_deref(),
+            Some("Folders/Work/Clients")
+        );
+        assert_eq!(name("Todo", Proton::Labels).as_deref(), Some("Labels/Todo"));
+        assert_eq!(
+            name("Labels/Todo", Proton::Folders).as_deref(),
+            Some("Labels/Todo")
+        );
+        assert_eq!(name("Todo/Soon", Proton::Labels), None);
+        assert_eq!(name("Labels/Todo/Soon", Proton::Folders), None);
+    }
+
+    #[test]
     fn zohos_own_templates_and_snoozed_are_not_labels() {
         assert!(zoho_own_folder("Templates"));
         assert!(zoho_own_folder("snoozed"));
@@ -8292,6 +8792,66 @@ mod tests {
         assert!(!unchanged(&known, plain));
         assert!(!unchanged(&unknown, plain));
         assert!(!unchanged(&unknown, now));
+    }
+
+    #[test]
+    fn a_folder_stands_only_as_indexed_with_every_attachment_looked_at() {
+        let mut counted = entry("<a@x>", "t1", 1, true);
+        counted.has_attachments = Some(false);
+        let known = Indexed {
+            uid_validity: 7,
+            uid_next: 50,
+            exists: Some(1),
+            mod_seq: Some(900),
+            messages: BTreeMap::from([(49, counted.clone())]),
+            ..Default::default()
+        };
+        let now = Seen {
+            next: 50,
+            exists: 1,
+            mod_seq: Some(900),
+        };
+        assert!(stands(&known, 7, now));
+        // Numbered anew, never looked at, a message's files not looked at, or a change.
+        assert!(!stands(&known, 8, now));
+        let unlooked = Indexed {
+            uid_next: 0,
+            ..known.clone()
+        };
+        assert!(!stands(&unlooked, 7, now));
+        let mut uncounted = known.clone();
+        uncounted.messages.get_mut(&49).unwrap().has_attachments = None;
+        assert!(!stands(&uncounted, 7, now));
+        assert!(!stands(&known, 7, Seen { next: 51, ..now }));
+    }
+
+    #[test]
+    fn every_folder_status_comes_in_one_list_status_where_the_server_has_it() {
+        let (mut session, sent) = scripted(
+            "* LIST () \"/\" INBOX\r\n* STATUS INBOX (MESSAGES 3 UIDNEXT 10 HIGHESTMODSEQ 5)\r\n\
+             * LIST () \"/\" Work\r\n* STATUS Work (MESSAGES 1 UIDNEXT 4 HIGHESTMODSEQ 2)\r\n\
+             * LIST (\\Noselect) \"/\" Old\r\na3 OK done\r\n",
+        );
+        let items = "(MESSAGES UIDNEXT HIGHESTMODSEQ)";
+        let listed = list_statuses(&mut session, true, Some("INBOX"), items).unwrap();
+        assert_eq!(
+            sent_after_sign_in(&sent),
+            "a3 LIST \"\" * RETURN (STATUS (MESSAGES UIDNEXT HIGHESTMODSEQ))"
+        );
+        // The selected folder goes on its own (STATUS is not for it); one with no STATUS too.
+        assert_eq!(listed.len(), 1);
+        let work = &listed["Work"];
+        assert_eq!(
+            (work.exists, work.uid_next, work.highest_mod_seq),
+            (1, Some(4), Some(2))
+        );
+
+        // Without LIST-STATUS nothing is sent; a refusal is none, for the folder-by-folder way.
+        let (mut session, sent) = scripted("");
+        assert!(list_statuses(&mut session, false, None, items).is_none());
+        assert_eq!(sent_after_sign_in(&sent), "");
+        let (mut session, _) = scripted("a3 BAD unknown\r\n");
+        assert!(list_statuses(&mut session, true, None, items).is_none());
     }
 
     #[test]
@@ -10186,6 +10746,68 @@ mod live {
         assert!(counts.contains_key("INBOX"));
     }
 
+    /// A look at every folder asks each one's numbers in one LIST-STATUS where the server
+    /// has it, and opens only the folders where something moved: a flag changed elsewhere
+    /// and mail filed there still come.
+    #[test]
+    #[ignore]
+    fn live_a_look_opens_only_the_folders_where_something_moved() {
+        let user = format!("ls{}@example.org", std::process::id());
+        let c = client(&user);
+        let names: Vec<String> = (0..10).map(|n| format!("Pile {n}")).collect();
+        c.with(false, |connection| {
+            for name in &names {
+                connection.session.create(name)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (n, name) in names.iter().enumerate() {
+            put(
+                &c,
+                name,
+                &mail(&format!("<ls{n}@x>"), "Filed", "", "Hi."),
+                false,
+            );
+        }
+        c.with(false, |connection| {
+            for folder in c.folders(connection)? {
+                c.sync_folder(connection, &folder)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        c.sync_watched(true).unwrap();
+        let before = commands_sent(&c);
+        c.sync_watched(true).unwrap();
+        let quiet = commands_since(&c, before);
+        assert!(
+            quiet <= 2,
+            "{quiet} commands for a look where nothing moved"
+        );
+
+        // Read on another device, and new mail filed: both come with the next look, as
+        // looks at folders where nothing moved cost nothing (not only every `SLOW_SYNC`).
+        let other = client(&user);
+        other
+            .with(false, |connection| {
+                connection.session.select("Pile 3")?;
+                connection.session.uid_store("1:*", "+FLAGS (\\Seen)")?;
+                Ok(())
+            })
+            .unwrap();
+        put(
+            &other,
+            "Pile 7",
+            &mail("<ls-new@x>", "Filed later", "", "Hi."),
+            false,
+        );
+        c.sync_watched(false).unwrap();
+        let state = c.state.lock().unwrap();
+        assert!(state.folders["Pile 3"].messages.values().all(|e| e.seen));
+        assert_eq!(state.folders["Pile 7"].messages.len(), 2);
+    }
+
     /// A message just sent comes with the next look for changes, also while IDLE listens
     /// (when Sent is otherwise looked at only every `SLOW_SYNC`).
     #[test]
@@ -10326,6 +10948,106 @@ mod live {
                 ("<u4@x>".to_string(), true)
             ]
         );
+    }
+
+    /// Proton Mail Bridge's layout, here Dovecot with "Folders" and "Labels" only the parents
+    /// of the user's own (so they cannot be opened), and the kind set as Bridge has it seen
+    /// once a copy into a folder moved: a label is a copy beside the message's folder, a
+    /// folder a move, and neither takes the other away.
+    #[test]
+    #[ignore]
+    fn live_proton_bridge_labels_are_copies_and_folders_are_moves() {
+        let user = format!("bridge{}", std::process::id());
+        let c = client(&user);
+        put(
+            &c,
+            "INBOX",
+            "From: Ana <ana@example.com>\r\nTo: me@example.com\r\nSubject: Plans\r\nMessage-ID: <plans@example.com>\r\nDate: Mon, 1 Dec 2025 10:00:00 +0000\r\n\r\nHello\r\n",
+            false,
+        );
+        c.with(false, |x| {
+            for name in ["Folders/Work", "Labels/Todo", "Labels/Waiting"] {
+                x.session.create(name)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        c.state.lock().unwrap().one_folder = true;
+        // Dovecot's layout is Bridge's, but Dovecot does not say it is Proton's: it is
+        // taken here as having said so (`says_proton`).
+        *c.said_proton.lock().unwrap() = Some(true);
+        let labels = c.labels().unwrap();
+        assert!(
+            c.is_bridge(),
+            "Dovecot's Folders and Labels are not Bridge's"
+        );
+        let by = |name: &str| {
+            labels
+                .iter()
+                .find(|l| l.name == name)
+                .unwrap_or_else(|| panic!("no {name}"))
+                .clone()
+        };
+        let (work, todo, waiting) = (by("Folders/Work"), by("Labels/Todo"), by("Labels/Waiting"));
+        assert_eq!(work.proton, Some(Proton::Folders));
+        assert_eq!(todo.proton, Some(Proton::Labels));
+        // One named outside them is made a folder; renamed, it stays one.
+        let plans = c.create_label("Plans").unwrap();
+        assert_eq!(plans.name, "Folders/Plans");
+        assert_eq!(plans.proton, Some(Proton::Folders));
+        c.rename_label(&plans.id, "Ideas").unwrap();
+        assert!(
+            c.labels()
+                .unwrap()
+                .iter()
+                .any(|l| l.name == "Folders/Ideas")
+        );
+
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let id = inbox[0].id.clone();
+        let count = |folder: &str| {
+            c.with(false, |x| {
+                Ok(x.session.status(folder, "(MESSAGES)")?.exists)
+            })
+            .unwrap()
+        };
+        let counts = || {
+            [
+                "INBOX",
+                "Folders/Work",
+                "Labels/Todo",
+                "Labels/Waiting",
+                "Archive",
+                "Trash",
+            ]
+            .map(count)
+        };
+
+        // Labels: copies, the message staying in the inbox.
+        c.add_label(&id, &todo.id).unwrap();
+        c.add_label(&id, &waiting.id).unwrap();
+        assert_eq!(counts(), [1, 0, 1, 1, 0, 0]);
+        let row = c.summary(&id, false).unwrap();
+        assert!(row.labels.contains(&"INBOX".to_string()) && row.labels.contains(&todo.id));
+        // A folder: a move out of the inbox, the labels kept.
+        c.add_label(&id, &work.id).unwrap();
+        assert_eq!(counts(), [0, 1, 1, 1, 0, 0]);
+        // A label taken off: that label alone.
+        c.remove_label(&id, &waiting.id).unwrap();
+        assert_eq!(counts(), [0, 1, 1, 0, 0, 0]);
+        // Out of its folder: back into the inbox, still labelled.
+        c.remove_label(&id, &work.id).unwrap();
+        assert_eq!(counts(), [1, 0, 1, 0, 0, 0]);
+        // Done: moved to Archive, never deleted from the inbox, still labelled.
+        c.change(&id, Change::Archive).unwrap();
+        assert_eq!(counts(), [0, 0, 1, 0, 1, 0]);
+        let row = c.summary(&id, false).unwrap();
+        assert!(row.labels.contains(&todo.id));
+        // Trash: moved there, its label taken off; back out, to Archive with its label.
+        c.change(&id, Change::Trash).unwrap();
+        assert_eq!(counts(), [0, 0, 0, 0, 0, 1]);
+        c.change(&id, Change::Untrash).unwrap();
+        assert_eq!(counts(), [0, 0, 1, 0, 1, 0]);
     }
 
     /// A server that keeps each message in one folder (as Zoho does), here Dovecot with the
@@ -11152,12 +11874,13 @@ mod live {
         assert!(!c.wait_for_change(Duration::from_secs(3)));
 
         // While IDLE listens and has heard nothing, a look opens no folder: only the NOOP
-        // that reads the tag is sent between the two.
+        // that reads the tag is sent between the two, and the LIST-STATUS that looks at
+        // the other folders.
         let at = changes.latest;
         let before = c.with(false, tag).unwrap();
         assert_eq!(c.history(&at).unwrap().latest, at);
         let after = c.with(false, tag).unwrap();
-        assert_eq!(after - before, 1, "the look sent commands");
+        assert_eq!(after - before, 2, "the look sent commands");
 
         // The client gone, the thread ends (and lets go of what it shared).
         let watch = c.watch.clone();
