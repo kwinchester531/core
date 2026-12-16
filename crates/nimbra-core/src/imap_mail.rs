@@ -1697,7 +1697,12 @@ impl Client {
             .unwrap_or_default();
         let fresh = known.uid_validity != validity || known.uid_next == 0;
         let uncounted = known.messages.values().any(|e| e.has_attachments.is_none());
-        if !fresh && !uncounted && unchanged(&known, now) {
+        // Fewer indexed than a folder indexed whole holds: one was missed (`strays`).
+        let missed = |known: &Indexed, answered: &HashSet<u32>| {
+            known.whole()
+                && known.messages.len() + strays(known, answered).len() < now.exists as usize
+        };
+        if !fresh && !uncounted && !missed(&known, &HashSet::new()) && unchanged(&known, now) {
             if let Some(known) = self.state.lock().unwrap().folders.get_mut(&folder.name) {
                 known.synced = Some(now_secs());
             }
@@ -1805,7 +1810,11 @@ impl Client {
                     }
                 }
                 // Mail moved in under a UID below UIDNEXT (some servers keep a message's UID
-                // when it is moved): new all the same.
+                // when it is moved): new all the same. Where flags changed since are all that
+                // was asked, a whole folder short of messages is asked for every UID.
+                if missed(&known, &answered) {
+                    answered.extend(connection.session.uid_search("ALL")?);
+                }
                 let strays = strays(&known, &answered);
                 came += strays.len();
                 self.index_new(connection, folder, &strays, &mut known, &mut touched)?;
@@ -9847,6 +9856,24 @@ mod live {
         }
         sync(&c, &db, &[]).unwrap();
         assert_eq!(listed(&db), ["Filed", "Moved"]);
+        // Missed by an earlier look, with nothing changed since: found all the same.
+        let missed = |c: &Client| {
+            let mut state = c.state.lock().unwrap();
+            let known = state.folders.get_mut("Ideas").unwrap();
+            known.synced = None;
+            known.messages.len()
+        };
+        c.state
+            .lock()
+            .unwrap()
+            .folders
+            .get_mut("Ideas")
+            .unwrap()
+            .messages
+            .pop_last();
+        assert_eq!(missed(&c), 1);
+        c.sync_watched(false).unwrap();
+        assert_eq!(missed(&c), 2);
         std::fs::remove_file(db.path()).ok();
     }
 
