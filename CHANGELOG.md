@@ -4,6 +4,14 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+- `watching::jittered` and `watching::Refusals`: a retry's wait give or take a fifth, and refused sign-ins in a row. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+- IMAP and JMAP: after a server refuses an account's password or token (on IMAP, a NO at sign-in that is not a busy server's), no sign-in or request is tried for 10 minutes, then 20, 40, and an hour at most, until one works: a wrong password is no longer sent on every check, which some servers answer by locking the account. Calls meanwhile are `SignedOut` at once. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- IMAP IDLE and JMAP push reconnect after a random fifth more or less of their wait (5 seconds to 5 minutes), so clients that lost a server together do not all come back in the same instant. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- IMAP: a sign-in a server turns down for the moment (`[UNAVAILABLE]`, `[LIMIT]`, `[THROTTLED]`, `[OVERQUOTA]`, too many connections) is `RateLimited` on every server, as it was on Gmail's, not a refused password. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ### Fixed
 - IMAP: NetEase mail (163.com, 126.com, yeah.net, 188.com, and their VIP and business mail) opens its folders. Its servers refused every SELECT with "Unsafe Login" until the client named itself with IMAP ID (RFC 2971), so the account signed in but showed no mail. Right after signing in to one of these hosts, every connection (IDLE's too) now sends `ID ("name" "Nimbra" "version" "<nimbra-core's version>")`, nothing of the device or the account. Other servers are told nothing.
 

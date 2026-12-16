@@ -926,6 +926,9 @@ pub struct Client {
     /// Admits API requests within the server's limit, shared with the account's other
     /// clients (`scheduler::Scheduler::for_owner`).
     scheduler: Arc<scheduler::Scheduler>,
+    /// Refused tokens or passwords in a row: no request goes until the wait after the last
+    /// ends (`authorization`).
+    refusals: crate::watching::Refusals,
     /// Held while the session is fetched, so callers that find none fetch it once.
     loading_session: Mutex<()>,
     /// Held while the mailboxes are fetched, so at most one `Mailbox/get` is out at a time
@@ -966,6 +969,7 @@ impl Client {
     pub fn new(account: String, email: String, server: Server, secret: String) -> Self {
         Client {
             scheduler: scheduler::Scheduler::for_owner(&account),
+            refusals: crate::watching::Refusals::default(),
             loading_session: Mutex::new(()),
             loading_mailboxes: Mutex::new(()),
             account,
@@ -996,13 +1000,37 @@ impl Client {
         if let Some(session) = self.session.lock().unwrap().clone() {
             return Ok(session);
         }
-        let session = Arc::new(fetch_session(
+        let session = fetch_session(
             &self.server.session_url,
-            &self.authorization,
+            self.authorization()?,
             &self.account,
-        )?);
+        );
+        let session = Arc::new(self.heard(session)?);
         *self.session.lock().unwrap() = Some(session.clone());
         Ok(session)
+    }
+
+    /// The `Authorization` header, unless the server refused it a moment ago: then
+    /// `SignedOut` without asking, so a wrong password is not sent on every look (servers
+    /// lock an account that keeps failing).
+    fn authorization(&self) -> Result<&str> {
+        if self.refusals.holding() {
+            return Err(SignedOut {
+                account: self.account.clone(),
+            }
+            .into());
+        }
+        Ok(&self.authorization)
+    }
+
+    /// A request's answer, with what it says of the sign-in noted (`refusals`).
+    fn heard<T>(&self, answer: Result<T>) -> Result<T> {
+        match &answer {
+            Ok(_) => self.refusals.accepted(),
+            Err(error) if error.is::<SignedOut>() => self.refusals.refused(),
+            Err(_) => {}
+        }
+        answer
     }
 
     /// The account's S/MIME certificates.
@@ -1037,11 +1065,11 @@ impl Client {
         let answer = crate::http::direct()
             .post(&session.api_url)
             .timeout(TIMEOUT)
-            .set("Authorization", &self.authorization)
+            .set("Authorization", self.authorization()?)
             .set("Content-Type", "application/json")
             .set("Accept", "application/json")
             .send_bytes(&body);
-        let response = answer.map_err(|error| failed(error, &self.account))?;
+        let response = self.heard(answer.map_err(|error| failed(error, &self.account)))?;
         let body = read_capped(response, MAX_ANSWER_BYTES).context(MayHaveArrived)?;
         drop(permit);
         let value: Value = serde_json::from_slice(&body)
@@ -1104,9 +1132,9 @@ impl Client {
         let answer = crate::http::direct()
             .get(&url)
             .timeout(UPLOAD_TIMEOUT)
-            .set("Authorization", &self.authorization)
+            .set("Authorization", self.authorization()?)
             .call();
-        let response = answer.map_err(|error| failed(error, &self.account))?;
+        let response = self.heard(answer.map_err(|error| failed(error, &self.account)))?;
         read_capped(response, MAX_BLOB_BYTES)
     }
 
@@ -1123,10 +1151,10 @@ impl Client {
         let answer = crate::http::direct()
             .post(&url)
             .timeout(UPLOAD_TIMEOUT)
-            .set("Authorization", &self.authorization)
+            .set("Authorization", self.authorization()?)
             .set("Content-Type", kind)
             .send_bytes(bytes);
-        let response = answer.map_err(|error| failed(error, &self.account))?;
+        let response = self.heard(answer.map_err(|error| failed(error, &self.account)))?;
         let body = read_capped(response, MAX_SESSION_BYTES)?;
         let value: Value =
             serde_json::from_slice(&body).context("reading the mail server's answer")?;
