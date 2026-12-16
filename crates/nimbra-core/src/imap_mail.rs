@@ -304,6 +304,10 @@ impl Indexed {
     /// would otherwise be taken for gone. Those are at most `UIDS_AT_ONCE` (`cap_below`),
     /// so the set stays one short command.
     fn looked_at(&self) -> String {
+        // Indexed to its first message: mail moved in with an old UID is looked for too.
+        if self.complete {
+            return "1:*".to_string();
+        }
         let below: Vec<u32> = self
             .messages
             .range(..self.oldest)
@@ -1747,16 +1751,12 @@ impl Client {
                     .collect();
                 max_found = uids.iter().copied().max();
                 came = uids.len();
-                let filing = self.files_mail(folder);
-                for (uid, entry) in self.fetch_rows(connection, &folder.name, &uids)? {
-                    let arrival = !entry.seen
-                        && (folder.role == Role::Inbox || (filing && !in_gmail_inbox(&entry)));
-                    touched.push((entry.thread.clone(), arrival));
-                    known.messages.insert(uid, entry);
-                }
+                self.index_new(connection, folder, &uids, &mut known, &mut touched)?;
             }
             if known.oldest > 0 && !known.messages.is_empty() {
                 let range = known.looked_at();
+                // The UIDs the server answered for, to find any not indexed (`strays`).
+                let mut answered = HashSet::new();
                 // On Gmail's servers a label added or taken off is a change too.
                 let flags = if self.servers.is_gmail() {
                     "(UID FLAGS X-GM-LABELS)"
@@ -1773,7 +1773,7 @@ impl Client {
                                 &range,
                                 format!("{flags} (CHANGEDSINCE {since} VANISHED)"),
                             )?;
-                            take_flags(&mut known, &fetched, &mut touched);
+                            answered.extend(take_flags(&mut known, &fetched, &mut touched));
                             let gone = vanished(connection.session.take_all_unsolicited());
                             drop_vanished(&mut known, &gone, &mut touched);
                         }
@@ -1784,13 +1784,14 @@ impl Client {
                             let fetched = connection
                                 .session
                                 .uid_fetch(&range, format!("{flags} (CHANGEDSINCE {since})"))?;
-                            take_flags(&mut known, &fetched, &mut touched);
+                            answered.extend(take_flags(&mut known, &fetched, &mut touched));
                             if falls_short(&fetched, highest) {
                                 let fetched = connection.session.uid_fetch(&range, flags)?;
-                                take_flags(&mut known, &fetched, &mut touched);
+                                answered.extend(take_flags(&mut known, &fetched, &mut touched));
                             }
                         }
-                        if may_have_gone(known.exists, came, now.exists) {
+                        let moved_in = strays(&known, &answered).len();
+                        if may_have_gone(known.exists, came + moved_in, now.exists) {
                             let present = connection.session.uid_search(format!("UID {range}"))?;
                             drop_gone(&mut known, &present, &mut touched);
                         }
@@ -1800,8 +1801,14 @@ impl Client {
                         let fetched = connection.session.uid_fetch(&range, flags)?;
                         let present = take_flags(&mut known, &fetched, &mut touched);
                         drop_gone(&mut known, &present, &mut touched);
+                        answered = present;
                     }
                 }
+                // Mail moved in under a UID below UIDNEXT (some servers keep a message's UID
+                // when it is moved): new all the same.
+                let strays = strays(&known, &answered);
+                came += strays.len();
+                self.index_new(connection, folder, &strays, &mut known, &mut touched)?;
             }
             if uncounted {
                 recheck_attachments(self, connection, &folder.name, &mut known, &mut touched)?;
@@ -1837,6 +1844,26 @@ impl Client {
             }
         }
         Ok(changed)
+    }
+
+    /// Indexes messages new to a folder, each a change to its thread, and an arrival when
+    /// unread in the inbox or in a folder mail is filed to.
+    fn index_new(
+        &self,
+        connection: &mut Connection,
+        folder: &Folder,
+        uids: &[u32],
+        known: &mut Indexed,
+        touched: &mut Vec<(String, bool)>,
+    ) -> Result<()> {
+        let filing = self.files_mail(folder);
+        for (uid, entry) in self.fetch_rows(connection, &folder.name, uids)? {
+            let arrival =
+                !entry.seen && (folder.role == Role::Inbox || (filing && !in_gmail_inbox(&entry)));
+            touched.push((entry.thread.clone(), arrival));
+            known.messages.insert(uid, entry);
+        }
+        Ok(())
     }
 
     /// Makes the previews of the rows whose own were short (`preview_due`) again, on the
@@ -5869,6 +5896,18 @@ fn take_flags(
     present
 }
 
+/// The UIDs a look found in the folder that are not indexed though everything from
+/// `oldest` up is (`Indexed::looked_at`), lowest first.
+fn strays(known: &Indexed, answered: &HashSet<u32>) -> Vec<u32> {
+    let mut strays: Vec<u32> = answered
+        .iter()
+        .copied()
+        .filter(|uid| !known.messages.contains_key(uid))
+        .collect();
+    strays.sort_unstable();
+    strays
+}
+
 /// A CHANGEDSINCE answer that does not reach HIGHESTMODSEQ: the server moved it but left
 /// the change out (some do, for one just made), so every flag is asked for instead.
 fn falls_short(fetched: &::imap::types::Fetches, highest: u64) -> bool {
@@ -8906,6 +8945,20 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_indexed_to_its_first_message_is_looked_at_whole_and_strays_found() {
+        let mut known = Indexed {
+            oldest: 500,
+            complete: true,
+            ..Default::default()
+        };
+        known.messages.insert(500, entry("<a@x>", "t", 2_000, true));
+        // Mail moved in keeping an older UID is below `oldest`.
+        assert_eq!(known.looked_at(), "1:*");
+        let answered = HashSet::from([500, 42, 7]);
+        assert_eq!(strays(&known, &answered), [7, 42]);
+    }
+
+    #[test]
     fn replies_found_below_the_index_are_looked_at_and_not_its_edge() {
         let mut known = Indexed {
             oldest: 500,
@@ -9749,6 +9802,51 @@ mod live {
         assert_eq!(found.len(), 1);
         assert!(found[0].loaded);
         assert_eq!(db.counts().unwrap(), (2, 2));
+        std::fs::remove_file(db.path()).ok();
+    }
+
+    /// Mail moved into a folder under a UID below the folder's UIDNEXT (as servers that
+    /// keep a message's UID on a move do) is found at the next look, and the kept folder
+    /// lists it.
+    #[test]
+    #[ignore]
+    fn live_mail_moved_in_with_an_old_uid_is_found() {
+        use crate::mailstore::{MailStore, Step, backfill_step, page, sync};
+        let user = format!("u{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        c.create_label("Ideas").unwrap();
+        put(&c, "Ideas", &mail("<a@x>", "Filed", "", "."), false);
+        put(&c, "INBOX", &mail("<b@x>", "Moved", "", "."), false);
+        let db = MailStore::temp();
+        db.set_window(crate::mailstore::Window::Everything).unwrap();
+        crate::mailstore::initial_page(&c, &db, View::Inbox, None, 30).unwrap();
+        while backfill_step(&c, &db).unwrap() == Step::More {}
+        let label = label_id("Ideas");
+        let listed = |db: &MailStore| -> Vec<String> {
+            let rows = page(&c, db, View::Label(0), Some(&label), None, 50)
+                .unwrap()
+                .rows;
+            let mut subjects: Vec<String> = rows.into_iter().map(|r| r.subject).collect();
+            subjects.sort();
+            subjects
+        };
+        assert_eq!(listed(&db), ["Filed"]);
+        // The server's next UID is taken as further on than it is: the one moved in gets a
+        // lower UID than the index expects new mail to have.
+        if let Some(known) = c.state.lock().unwrap().folders.get_mut("Ideas") {
+            known.uid_next += 100;
+        }
+        c.with(false, |s| {
+            s.session.select("INBOX")?;
+            s.session.uid_mv("1:*", "Ideas")?;
+            Ok(())
+        })
+        .unwrap();
+        for known in c.state.lock().unwrap().folders.values_mut() {
+            known.synced = None;
+        }
+        sync(&c, &db, &[]).unwrap();
+        assert_eq!(listed(&db), ["Filed", "Moved"]);
         std::fs::remove_file(db.path()).ok();
     }
 
