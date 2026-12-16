@@ -4201,6 +4201,10 @@ impl Client {
             let retrying = *self.inbox_retry.lock().unwrap();
             let quiet = heard.is_some() && prev_heard == heard && !retrying;
             let elsewhere = self.elsewhere.load(std::sync::atomic::Ordering::Relaxed);
+            // With LIST-STATUS and CONDSTORE a look at a folder where nothing moved costs no
+            // command of its own, so every folder but the inbox (which IDLE watches) is
+            // looked at each time, not every `SLOW_SYNC`.
+            let cheap = connection.abilities.list_status && connection.abilities.condstore;
             // Each folder: whether it is indexed, whether this look is for it, and whether
             // it is watched for filed mail (looked at when its UIDNEXT moved).
             let plan: Vec<(&Folder, bool, bool, bool)> = folders
@@ -4209,7 +4213,11 @@ impl Client {
                     let (indexed, due) = {
                         let state = self.state.lock().unwrap();
                         match state.folders.get(&folder.name) {
-                            Some(known) => (true, looked_long_ago(known.synced, now_secs())),
+                            Some(known) => (
+                                true,
+                                (cheap && folder.role != Role::Inbox && known.mod_seq.is_some())
+                                    || looked_long_ago(known.synced, now_secs()),
+                            ),
                             None => (false, false),
                         }
                     };
@@ -4225,9 +4233,9 @@ impl Client {
                     (folder, indexed, look.wanted(), filed)
                 })
                 .collect();
-            // Two folders or more to ask: every folder's numbers in one command where the
-            // server can, so a folder where nothing moved needs no SELECT, and filed mail
-            // no STATUS of its own.
+            // Two folders or more to ask (one, where looks are `cheap`): every folder's
+            // numbers in one command where the server can, so a folder where nothing moved
+            // needs no SELECT, and filed mail no STATUS of its own.
             let asks = plan
                 .iter()
                 .filter(|(_, _, look, filed)| *look || *filed)
@@ -4239,7 +4247,7 @@ impl Client {
             };
             let listed = list_statuses(
                 &mut connection.session,
-                connection.abilities.list_status && asks > 1,
+                connection.abilities.list_status && asks > usize::from(!cheap),
                 connection.selected.as_deref(),
                 items,
             );
@@ -10409,7 +10417,8 @@ mod live {
             "{quiet} commands for a look where nothing moved"
         );
 
-        // Read on another device, and new mail filed: both folders are opened and seen.
+        // Read on another device, and new mail filed: both come with the next look, as
+        // looks at folders where nothing moved cost nothing (not only every `SLOW_SYNC`).
         let other = client(&user);
         other
             .with(false, |connection| {
@@ -10424,7 +10433,7 @@ mod live {
             &mail("<ls-new@x>", "Filed later", "", "Hi."),
             false,
         );
-        c.sync_watched(true).unwrap();
+        c.sync_watched(false).unwrap();
         let state = c.state.lock().unwrap();
         assert!(state.folders["Pile 3"].messages.values().all(|e| e.seen));
         assert_eq!(state.folders["Pile 7"].messages.len(), 2);
@@ -11396,12 +11405,13 @@ mod live {
         assert!(!c.wait_for_change(Duration::from_secs(3)));
 
         // While IDLE listens and has heard nothing, a look opens no folder: only the NOOP
-        // that reads the tag is sent between the two.
+        // that reads the tag is sent between the two, and the LIST-STATUS that looks at
+        // the other folders.
         let at = changes.latest;
         let before = c.with(false, tag).unwrap();
         assert_eq!(c.history(&at).unwrap().latest, at);
         let after = c.with(false, tag).unwrap();
-        assert_eq!(after - before, 1, "the look sent commands");
+        assert_eq!(after - before, 2, "the look sent commands");
 
         // The client gone, the thread ends (and lets go of what it shared).
         let watch = c.watch.clone();
