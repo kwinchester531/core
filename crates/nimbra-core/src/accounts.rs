@@ -432,6 +432,7 @@ pub fn clear_kept_mail(store: &Arc<store::Store>, client: &mail::Client) {
 /// account.
 pub fn remove(settings: &mut Settings, id: &str) {
     settings.accounts.retain(|a| a.id != id);
+    settings.off_accounts.retain(|a| a.id != id);
     settings.muted_accounts.remove(id);
     settings.forget_signatures(id);
     settings.forget_label_colors(id);
@@ -440,6 +441,34 @@ pub fn remove(settings: &mut Settings, id: &str) {
     if settings.default_account.as_deref() == Some(id) {
         settings.default_account = None;
     }
+}
+
+/// Turns an account off: it moves to `off_accounts`, with its sign-in, kept mail and
+/// settings, and another account is shown in its place. The last account on stays on.
+/// Whether it was turned off.
+pub fn turn_off(settings: &mut Settings, id: &str) -> bool {
+    let Some(at) = settings.accounts.iter().position(|a| a.id == id) else {
+        return false;
+    };
+    if settings.accounts.len() < 2 {
+        return false;
+    }
+    let account = settings.accounts.remove(at);
+    settings.off_accounts.push(account);
+    if settings.active == id {
+        settings.active = settings.accounts[0].id.clone();
+    }
+    true
+}
+
+/// Turns an account that was off on again, after the accounts on. Whether it was off.
+pub fn turn_on(settings: &mut Settings, id: &str) -> bool {
+    let Some(at) = settings.off_accounts.iter().position(|a| a.id == id) else {
+        return false;
+    };
+    let account = settings.off_accounts.remove(at);
+    settings.accounts.push(account);
+    true
 }
 
 /// Another account with this address than `id`: a second sign-in to an account already
@@ -469,6 +498,40 @@ mod tests {
             jmap: None,
             own: Default::default(),
         }
+    }
+
+    #[test]
+    fn an_account_turned_off_keeps_its_settings_until_it_is_on_again() {
+        let mut settings = Settings {
+            accounts: vec![
+                account("a1", "a@example.com"),
+                account("b1", "b@example.com"),
+            ],
+            active: "b1".into(),
+            default_account: Some("b1".into()),
+            ..Settings::default()
+        };
+        let id = settings.add_signature("b1").unwrap();
+        assert!(turn_off(&mut settings, "b1"));
+        // Another is shown and is the default meanwhile; the last one on stays on.
+        assert_eq!(settings.active, "a1");
+        assert_eq!(settings.default_account(), Some("a1"));
+        assert!(!turn_off(&mut settings, "a1"));
+        assert_eq!(settings.off_accounts, [account("b1", "b@example.com")]);
+        let mut back =
+            crate::settings::from_file(&crate::settings::to_file(&settings).unwrap()).unwrap();
+        assert_eq!(back.off_accounts, settings.off_accounts);
+        assert!(turn_on(&mut back, "b1"));
+        assert!(!turn_on(&mut back, "b1"));
+        assert_eq!(back.accounts.len(), 2);
+        assert!(back.off_accounts.is_empty());
+        assert_eq!(back.default_account(), Some("b1"));
+        assert!(back.signature(&id).is_some());
+        // Removed while off, it goes for good.
+        turn_off(&mut back, "b1");
+        remove(&mut back, "b1");
+        assert!(back.off_accounts.is_empty());
+        assert!(back.signature(&id).is_none());
     }
 
     #[test]

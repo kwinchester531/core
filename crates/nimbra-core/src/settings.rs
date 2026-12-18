@@ -54,6 +54,11 @@ pub struct Settings {
     /// The Gmail accounts signed in on this Mac (ids and addresses; the sign-ins themselves
     /// are in the keychain).
     pub accounts: Vec<AccountRef>,
+    /// Accounts turned off in Settings › Accounts (`accounts::turn_off`): their sign-ins and
+    /// kept mail stay, but nothing checks, lists or sends from them until they are turned on
+    /// again. Kept apart from `accounts`, so whatever goes through those leaves them alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off_accounts: Vec<AccountRef>,
     /// The account shown.
     pub active: String,
     /// The account that is yours by default: its profile at the bottom of the sidebar, and
@@ -1051,6 +1056,7 @@ impl Default for Settings {
             theme_colors: ThemeColors::Nimbra,
             custom_colors: None,
             accounts: Vec::new(),
+            off_accounts: Vec::new(),
             active: String::new(),
             default_account: None,
             collapsed: Vec::new(),
@@ -1654,7 +1660,7 @@ struct FileIn {
 }
 
 /// The file's bytes for `settings`, JMAP accounts kept apart (`FileOut`).
-fn to_file(settings: &Settings) -> Result<Vec<u8>> {
+pub(crate) fn to_file(settings: &Settings) -> Result<Vec<u8>> {
     let mut plain = settings.clone();
     let mut jmap_accounts = Vec::new();
     let mut at = 0;
@@ -1677,7 +1683,7 @@ fn to_file(settings: &Settings) -> Result<Vec<u8>> {
 
 /// The settings in a file's bytes, JMAP accounts back in their places (`FileOut`). `None`
 /// when they cannot be read.
-fn from_file(bytes: &[u8]) -> Option<Settings> {
+pub(crate) fn from_file(bytes: &[u8]) -> Option<Settings> {
     let FileIn {
         mut settings,
         mut jmap_accounts,
