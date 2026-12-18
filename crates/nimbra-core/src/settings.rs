@@ -1394,7 +1394,7 @@ impl Settings {
     /// Gives a new account its first signature: `line` (a translation of "Sent with
     /// Nimbra"), with the word "Nimbra" a link to nimbra.me (`?ref=signature`: the same for
     /// everyone, it only counts visits from signatures). Only when the account has no
-    /// signature yet (a shared one is its already), and only as it is added: one the person
+    /// signature yet (a shared one counts), and only as it is added: one the person
     /// edits or deletes is never put back.
     pub fn add_sent_with_signature(&mut self, account: &str, line: &str) {
         if self.signatures_of(account).next().is_some() {
