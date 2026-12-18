@@ -669,6 +669,10 @@ pub(crate) struct Email {
     pub(crate) subject: String,
     pub(crate) preview: String,
     pub(crate) has_attachment: Option<bool>,
+    /// Whether one of its `attachments` is a calendar invitation (`Summary::has_invite`):
+    /// a calendar part (named or not; RFC 8621 lists one beside the text there) or an
+    /// `.ics` file. `None` when not asked for.
+    pub(crate) has_invite: Option<bool>,
     /// A body that can be read without fetching the files (thread reads only).
     projection: Option<Box<read::Projection>>,
     /// Its `Authentication-Results`, topmost first.
@@ -692,6 +696,7 @@ pub(crate) const ROW: &[&str] = &[
     "subject",
     "preview",
     "hasAttachment",
+    "attachments",
     "header:Authentication-Results:asText:all",
     "messageId",
 ];
@@ -777,6 +782,17 @@ impl Email {
             subject: crate::mail::one_line(&text("subject")),
             preview: crate::mail::one_line(&text("preview")),
             has_attachment: value.get("hasAttachment").and_then(Value::as_bool),
+            has_invite: value
+                .get("attachments")
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts.iter().any(|part| {
+                        let field =
+                            |key| part[key].as_str().unwrap_or_default().to_ascii_lowercase();
+                        ["text/calendar", "application/ics"].contains(&field("type").as_str())
+                            || field("name").trim_end().ends_with(".ics")
+                    })
+                }),
             projection: value
                 .get("bodyStructure")
                 .and_then(read::Projection::plan)

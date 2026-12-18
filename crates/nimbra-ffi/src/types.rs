@@ -385,6 +385,18 @@ pub struct ThreadRow {
     /// files), for a paperclip on the row. `None` when not known: Gmail's rows do not say
     /// until `attachment_flags` is asked for them.
     pub has_attachments: Option<bool>,
+    /// Whether any of its messages carries a calendar invitation (a `text/calendar` part or
+    /// an `.ics` file), for a calendar on the row. `None` when not known, as
+    /// `has_attachments` (Gmail's rows do not say until `attachment_flags` is asked).
+    pub has_invite: Option<bool>,
+}
+
+/// What `attachment_flags` found of one row: files (`ThreadRow::has_attachments`) and an
+/// invitation (`ThreadRow::has_invite`), each `nil` when not known.
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct AttachmentFlags {
+    pub files: Option<bool>,
+    pub invite: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -1369,6 +1381,7 @@ impl From<&listing::Row> for ThreadRow {
             brand_domain: row.brand_domain.clone(),
             authenticity: row.authenticity.into(),
             has_attachments: row.has_attachments,
+            has_invite: row.has_invite,
         }
     }
 }

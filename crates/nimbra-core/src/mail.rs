@@ -2006,6 +2006,29 @@ impl Proton {
     }
 }
 
+/// What a thread's row says is attached (`Provider::attachment_flags`): files
+/// (`Summary::has_attachments`) and an invitation (`Summary::has_invite`), each `None` when
+/// not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attached {
+    pub files: Option<bool>,
+    pub invite: Option<bool>,
+}
+
+/// A thread's side of what each of its messages says (`Summary::has_attachments`,
+/// `Summary::has_invite`): any one is enough; none only once every message says.
+pub(crate) fn any_of(each: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut known = true;
+    for one in each {
+        match one {
+            Some(true) => return Some(true),
+            None => known = false,
+            Some(false) => {}
+        }
+    }
+    known.then_some(false)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Summary {
     pub id: String,
@@ -2041,6 +2064,11 @@ pub struct Summary {
     /// message's parts. `None` when not known: not answered yet, or a row kept before it was.
     #[serde(default)]
     pub has_attachments: Option<bool>,
+    /// Whether any of its messages carries a calendar invitation (a `text/calendar` part
+    /// or an `.ics` file), for a calendar on its row. Known and asked as `has_attachments`
+    /// is (Gmail: `filename:ics`).
+    #[serde(default)]
+    pub has_invite: Option<bool>,
     /// Who each message was from and to, for address suggestions (`contacts.rs`), which
     /// learn them as the row is fetched. Not kept with the row: what was learnt is kept.
     #[serde(skip)]
@@ -2500,21 +2528,22 @@ pub trait Provider: Send + Sync {
     fn search_count(&self, _query: &str) -> Result<Option<SearchCount>> {
         Ok(None)
     }
-    /// Whether threads have files attached (`Summary::has_attachments`), for rows that do
-    /// not say: `ids` are a run of a mailbox's rows (`view`, and `label_id` as for
+    /// Whether threads have files attached and invitations (`Summary::has_attachments`,
+    /// `Summary::has_invite`), for rows that do not say: `ids` are a run of a mailbox's rows (`view`, and `label_id` as for
     /// `threads_page`) in their listed order, the newest of them dated `newest_ms`. Each
-    /// `None` when not known. Asked apart from the rows, so a page never waits for it.
+    /// not known. Asked apart from the rows, so a page never waits for it.
     /// - Gmail: one `has:attachment` list of the same mailbox (`gmail::Client::
-    ///   attachment_flags`), at most two (network, 10 quota units each).
-    /// - Others: their rows already say (IMAP reads each message's parts with it): `None`.
+    ///   attachment_flags`), then a `filename:ics` one when any has files, at most two
+    ///   pages each (network, 10 quota units a page).
+    /// - Others: their rows already say (IMAP reads each message's parts with it).
     fn attachment_flags(
         &self,
         _view: View,
         _label_id: Option<&str>,
         ids: &[String],
         _newest_ms: i64,
-    ) -> Result<Vec<Option<bool>>> {
-        Ok(vec![None; ids.len()])
+    ) -> Result<Vec<Attached>> {
+        Ok(vec![Attached::default(); ids.len()])
     }
     /// A thread's messages, oldest first.
     fn thread(&self, id: &str) -> Result<Vec<Message>>;

@@ -863,6 +863,7 @@ fn a_thread_is_read_from_its_raw_mail_with_its_attachments() {
     let client = fake.client();
     let (rows, _) = client.threads_page(View::Inbox, None, 10, None).unwrap();
     assert_eq!(rows[0].has_attachments, Some(true));
+    assert_eq!(rows[0].has_invite, Some(false));
     let messages = client.thread(&rows[0].id).unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].address, "ana@x.test");
