@@ -1663,7 +1663,8 @@ impl Client {
     /// Which threads of a run of listed rows have files attached and invitations
     /// (`Provider::attachment_flags`), as Gmail's `has:attachment` and `filename:ics` say
     /// (`listed_with`): the second only when any has files, as Gmail counts an invitation's
-    /// calendar as a file. Blocking (network: 10 units a page, as any list).
+    /// calendar as a file, then the parts of each with both (`other_files`). Blocking
+    /// (network: 10 units a page or thread).
     pub fn attachment_flags(
         &self,
         view: View,
@@ -1677,11 +1678,38 @@ impl Client {
         } else {
             files.clone()
         };
-        Ok(files
-            .into_iter()
-            .zip(invites)
-            .map(|(files, invite)| Attached { files, invite })
+        Ok(page
+            .iter()
+            .zip(files.into_iter().zip(invites))
+            .map(|(id, (files, invite))| Attached {
+                // With an invitation: whether there are files other than it, from its parts.
+                files: if files == Some(true) && invite == Some(true) {
+                    self.other_files(id).ok().or(files)
+                } else {
+                    files
+                },
+                invite,
+            })
             .collect())
+    }
+
+    /// Whether a thread has files attached other than an invitation's calendar
+    /// (`Summary::has_attachments`), from its messages' parts. Blocking (network: 10 units).
+    fn other_files(&self, id: &str) -> Result<bool> {
+        let thread: Thread = self.send(
+            http()
+                .get(&format!("{API}/threads/{id}"))
+                .query("format", "full")
+                .query("fields", "id,messages(id,payload)"),
+            None,
+        )?;
+        Ok(thread.messages.iter().any(|m| {
+            m.payload.as_ref().is_some_and(|payload| {
+                attachments(payload, &m.id)
+                    .iter()
+                    .any(|a| !is_invite_file(&a.name, &a.mime))
+            })
+        }))
     }
 
     /// Which threads of a run of listed rows Gmail finds with `words`: one more

@@ -822,22 +822,28 @@ fn recheck_attachments(
 /// reader lists one (`mime::is_attachment`).
 fn has_invite(structure: &imap_proto::BodyStructure) -> bool {
     use imap_proto::BodyStructure as Part;
-    let common = match structure {
-        Part::Multipart { bodies, .. } => return bodies.iter().any(has_invite),
-        Part::Basic { common, .. } | Part::Text { common, .. } => common,
-        Part::Message { .. } => return false,
-    };
-    let ty = &common.ty;
-    let ics = |params: &imap_proto::BodyParams| {
-        params.iter().flatten().any(|(key, value)| {
-            ["name", "filename"].contains(&key.to_ascii_lowercase().as_str())
-                && value.trim().to_ascii_lowercase().ends_with(".ics")
+    match structure {
+        Part::Multipart { bodies, .. } => bodies.iter().any(has_invite),
+        Part::Basic { common, .. } | Part::Text { common, .. } => is_calendar(common),
+        Part::Message { .. } => false,
+    }
+}
+
+/// One part's side of `has_invite` (`mail::is_invite_file`), which `has_attachment` leaves
+/// out.
+fn is_calendar(common: &imap_proto::BodyContentCommon) -> bool {
+    let name = |params: &imap_proto::BodyParams| {
+        params.iter().flatten().find_map(|(key, value)| {
+            ["name", "filename"]
+                .contains(&key.to_ascii_lowercase().as_str())
+                .then(|| value.to_string())
         })
     };
-    (ty.ty.eq_ignore_ascii_case("text") && ty.subtype.eq_ignore_ascii_case("calendar"))
-        || (ty.ty.eq_ignore_ascii_case("application") && ty.subtype.eq_ignore_ascii_case("ics"))
-        || ics(&ty.params)
-        || common.disposition.as_ref().is_some_and(|d| ics(&d.params))
+    let name = name(&common.ty.params)
+        .or_else(|| common.disposition.as_ref().and_then(|d| name(&d.params)))
+        .unwrap_or_default();
+    let mime = format!("{}/{}", common.ty.ty, common.ty.subtype);
+    crate::mail::is_invite_file(&name, &mime)
 }
 
 /// Whether files are attached to a message, from its BODYSTRUCTURE, by the rule a message
@@ -871,6 +877,7 @@ fn any_attached(structure: &imap_proto::BodyStructure, related: bool) -> bool {
             is_attached(common, other)
                 && !(related && other.id.is_some())
                 && !is_signature(&common.ty)
+                && !is_calendar(common)
         }
         Part::Message { common, other, .. } => is_attached(common, other),
     }
@@ -13704,6 +13711,13 @@ mod tests {
         assert!(invite(
             r#"(("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)("APPLICATION" "OCTET-STREAM" ("NAME" "Meeting.ICS") NIL NIL "BASE64" 900 NIL ("ATTACHMENT" ("FILENAME" "Meeting.ICS")) NIL NIL) "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#
         ));
+        // A lone invitation is not a file for the paperclip; beside a PDF, the PDF is.
+        let ics = r#"("APPLICATION" "OCTET-STREAM" ("NAME" "Meeting.ICS") NIL NIL "BASE64" 900 NIL ("ATTACHMENT" ("FILENAME" "Meeting.ICS")) NIL NIL)"#;
+        let pdf = r#"("APPLICATION" "PDF" ("NAME" "Plan.pdf") NIL NIL "BASE64" 4200 NIL ("ATTACHMENT" ("FILENAME" "Plan.pdf")) NIL NIL)"#;
+        let text = r#"("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)"#;
+        let mixed = |parts: &str| format!(r#"({parts} "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#);
+        assert!(!attached(&mixed(&format!("{text}{ics}"))));
+        assert!(attached(&mixed(&format!("{text}{ics}{pdf}"))));
         // Text and a PDF: none.
         assert!(!invite(
             r#"(("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)("APPLICATION" "PDF" ("NAME" "Plan.pdf") NIL NIL "BASE64" 4200 NIL ("ATTACHMENT" ("FILENAME" "Plan.pdf")) NIL NIL) "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#

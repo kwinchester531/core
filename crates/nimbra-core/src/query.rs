@@ -551,7 +551,12 @@ impl Query {
                 What::Is(Flag::Unread) => Some(row.unread),
                 What::Is(Flag::Read) => Some(!row.unread),
                 What::Is(Flag::Starred) => Some(row.starred),
-                What::Attachment => row.has_attachments,
+                // An invitation is a file too, though its row shows only its calendar.
+                What::Attachment => match (row.has_attachments, row.has_invite) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                },
                 What::Filename(name) => {
                     let name = name.to_lowercase();
                     found(attachments(row).any(|a| a.to_lowercase().contains(&name)))

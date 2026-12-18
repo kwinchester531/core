@@ -2015,6 +2015,15 @@ pub struct Attached {
     pub invite: Option<bool>,
 }
 
+/// Whether a file is a calendar invitation (`Summary::has_invite`): a calendar's type or an
+/// `.ics` name.
+pub fn is_invite_file(name: &str, mime: &str) -> bool {
+    let mime = mime.trim();
+    mime.eq_ignore_ascii_case("text/calendar")
+        || mime.eq_ignore_ascii_case("application/ics")
+        || name.trim().to_ascii_lowercase().ends_with(".ics")
+}
+
 /// A thread's side of what each of its messages says (`Summary::has_attachments`,
 /// `Summary::has_invite`): any one is enough; none only once every message says.
 pub(crate) fn any_of(each: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
@@ -2059,9 +2068,11 @@ pub struct Summary {
     /// Each message's sender, as a bare lowercase address (for blocked senders).
     #[serde(default)]
     pub senders: Vec<String>,
-    /// Whether any of its messages has files attached (images shown in the body are not
-    /// files). Gmail answers it for a page at a time (`has:attachment`), IMAP from each
-    /// message's parts. `None` when not known: not answered yet, or a row kept before it was.
+    /// Whether any of its messages has files attached other than an invitation's calendar
+    /// (`is_invite_file`; images shown in the body are not files either), for a paperclip:
+    /// an invitation alone shows only its calendar (`has_invite`). Gmail answers it for a
+    /// page at a time (`has:attachment`), IMAP from each message's parts. `None` when not
+    /// known: not answered yet, or a row kept before it was.
     #[serde(default)]
     pub has_attachments: Option<bool>,
     /// Whether any of its messages carries a calendar invitation (a `text/calendar` part

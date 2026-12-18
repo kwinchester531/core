@@ -66,7 +66,8 @@ none left out between them, about 50 at a time) and the newest one's `timestampM
 (`AttachmentFlags.files`, `.invite`) on the rows. It goes to the network (one `has:attachment` list, then a
 `filename:ics` one when any has files, 10 quota units each), apart from the list, so the rows never wait for it.
 `ThreadRow.hasInvite` says the same way whether a message carries a calendar invitation (a `text/calendar` part or
-an `.ics` file), for a calendar on the row. A thread that changes (a new message) comes back `nil`: ask again. Code that builds a `ThreadRow`
+an `.ics` file), for a calendar on the row; `hasAttachments` leaves the invitation out, so an invitation alone
+shows only its calendar. A thread that changes (a new message) comes back `nil`: ask again. Code that builds a `ThreadRow`
 with its initializer (sample data, tests) passes `hasAttachments:` and `hasInvite:` too.
 
 ## Editing a saved draft
