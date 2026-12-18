@@ -4,8 +4,16 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- In the crate, `mail::Summary` and `listing::Row` have a new field `has_invite` (`Option<bool>`, below): code that builds one as a struct literal adds `has_invite: None`. `Provider::attachment_flags` and `mailstore::attachment_flags` return a `mail::Attached` (`files`, `invite`) for each thread instead of an `Option<bool>`, and `MailStore::keep_attachment_flags` takes them. The Swift and Kotlin API only gain (below).
+
 ### Added
+- List rows say whether a thread carries a calendar invitation (`Summary::has_invite`, `Row::has_invite`, Swift `ThreadRow.hasInvite`, `nil` by default in its initializer), for a calendar on the row: a part named `.ics`, or a nameless `text/calendar` (or `application/ics`) part as Outlook and Exchange send one. IMAP reads it from the BODYSTRUCTURE it already fetches; messages indexed before this are looked at again from their BODYSTRUCTURE alone, at most 500 a folder a look, as when files were first read, and a thread is listed again only when its paperclip or calendar changes. JMAP reads each message's `attachments` with the rows, only their name and type. Gmail answers it with the files, apart from the rows: a `filename:ics` list of the same mailbox when any row has files, then for a thread on both lists its parts alone, no bodies (10 quota units each); a list or a look that fails leaves it not known, to be asked again. The store keeps it in a new nullable column `threads.invite`, added once on opening as `threads.attachments` was. Swift: `attachmentFacts(accountId:mailbox:threadIds:newestMs:)` (network) answers both for a run of rows, an `AttachmentFacts` (`files`, `invite`) each. `has:attachment` still finds an invitation. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - `Settings::add_sent_with_signature(account, line)`: a new account's first signature, `line` (the app's translation of "Sent with Nimbra") with "Nimbra" linked to nimbra.me, only when the account has no signature yet. For an app to call as it adds an account; one the person edits or deletes is never put back. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+- `has_attachments` (Swift `ThreadRow.hasAttachments`) leaves a calendar invitation out: a thread whose only file is an invitation has none, and shows its calendar (`has_invite`) instead of a paperclip. Rows kept before this are told apart as they are asked (Gmail) or looked at (IMAP) again.
+- Swift: `attachmentFlags(accountId:mailbox:threadIds:newestMs:)` is deprecated: it answers `attachmentFacts`'s `files` alone, and costs as much. Use `attachmentFacts`.
 
 ### Fixed
 - Linux: a process could crash with SIGSEGV as it exited while a `MailStore` writer was committing. OpenSSL's cleanup at exit freed the locks SQLCipher's encryption takes; OpenSSL is now initialized without it (`OPENSSL_INIT_NO_ATEXIT`) before the first database opens.

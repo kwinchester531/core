@@ -669,9 +669,9 @@ pub(crate) struct Email {
     pub(crate) subject: String,
     pub(crate) preview: String,
     pub(crate) has_attachment: Option<bool>,
-    /// Whether one of its `attachments` is a calendar invitation (`Summary::has_invite`):
-    /// a calendar part (named or not; RFC 8621 lists one beside the text there) or an
-    /// `.ics` file. `None` when not asked for. `has_attachment` leaves those out.
+    /// Whether one of its `attachments` is a calendar invitation (`Summary::has_invite`,
+    /// `mail::is_invite_file`): an `.ics` file, or a nameless calendar (RFC 8621 lists one
+    /// beside the text there). `None` when not asked for. `has_attachment` leaves those out.
     pub(crate) has_invite: Option<bool>,
     /// A body that can be read without fetching the files (thread reads only).
     projection: Option<Box<read::Projection>>,
@@ -700,6 +700,19 @@ pub(crate) const ROW: &[&str] = &[
     "header:Authentication-Results:asText:all",
     "messageId",
 ];
+
+/// `Email/get`'s arguments `args` asking for `properties`, and of the parts they read only
+/// what is used: a thread read's `bodyStructure` no blob ids, a row's `attachments` their
+/// name and type alone (`Email::has_invite`).
+fn email_get(mut args: Value, properties: &[&str]) -> Value {
+    args["properties"] = json!(properties);
+    if properties.contains(&"bodyStructure") {
+        args["bodyProperties"] = json!(["partId", "type", "name", "disposition", "size", "cid"]);
+    } else if properties.contains(&"attachments") {
+        args["bodyProperties"] = json!(["name", "type"]);
+    }
+    args
+}
 
 /// A time as JMAP writes it (RFC 3339), in milliseconds.
 pub(crate) fn time_ms(value: Option<&Value>) -> Option<i64> {

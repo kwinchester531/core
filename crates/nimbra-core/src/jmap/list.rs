@@ -15,7 +15,9 @@ use anyhow::{Context as _, Result, anyhow};
 use serde_json::{Value, json};
 
 use super::mapping::Mailboxes;
-use super::{Batch, Client, Email, ROW, back, checked_thread, emails_in, ids_in, refused_for};
+use super::{
+    Batch, Client, Email, ROW, back, checked_thread, email_get, emails_in, ids_in, refused_for,
+};
 use crate::mail::{Met, Person, SearchCount, Summary, View};
 
 /// Messages of a page of people (`people_page`).
@@ -44,7 +46,7 @@ impl Client {
                 .map(|chunk| {
                     batch.add(
                         "Email/get",
-                        json!({ "accountId": account, "ids": chunk, "properties": properties }),
+                        email_get(json!({ "accountId": account, "ids": chunk }), properties),
                     )
                 })
                 .collect();
@@ -76,9 +78,11 @@ impl Client {
             let threads = batch.add("Thread/get", json!({ "accountId": account, "ids": part }));
             let emails = batch.add(
                 "Email/get",
-                json!({ "accountId": account,
-                    "#ids": back(&threads, "Thread/get", "/list/*/emailIds"),
-                    "properties": properties }),
+                email_get(
+                    json!({ "accountId": account,
+                        "#ids": back(&threads, "Thread/get", "/list/*/emailIds") }),
+                    properties,
+                ),
             );
             let answers = self.call(&batch)?;
             let listed = answers.of(&threads, "Thread/get")?;
@@ -183,9 +187,11 @@ impl Client {
         );
         let emails = batch.add(
             "Email/get",
-            json!({ "accountId": account,
-                "#ids": back(&threads, "Thread/get", "/list/*/emailIds"),
-                "properties": ROW }),
+            email_get(
+                json!({ "accountId": account,
+                    "#ids": back(&threads, "Thread/get", "/list/*/emailIds") }),
+                ROW,
+            ),
         );
         let answers = self.call(&batch)?;
         let answer = match answers.of(&query, "Email/query") {
@@ -287,8 +293,10 @@ impl Client {
         let query = batch.add("Email/query", args);
         let emails = batch.add(
             "Email/get",
-            json!({ "accountId": account, "#ids": back(&query, "Email/query", "/ids"),
-                "properties": ROW }),
+            email_get(
+                json!({ "accountId": account, "#ids": back(&query, "Email/query", "/ids") }),
+                ROW,
+            ),
         );
         let answers = self.call(&batch)?;
         let answer = match answers.of(&query, "Email/query") {
@@ -481,15 +489,9 @@ impl Client {
         let account = self.account_id()?;
         let mut batch = Batch::new();
         let thread = batch.add("Thread/get", json!({ "accountId": account, "ids": [id] }));
-        let mut args = json!({ "accountId": account,
-            "#ids": back(&thread, "Thread/get", "/list/*/emailIds"),
-            "properties": properties });
-        if properties.contains(&"bodyStructure") {
-            // Omit blob ids and the other unused fields on every part.
-            args["bodyProperties"] =
-                json!(["partId", "type", "name", "disposition", "size", "cid"]);
-        }
-        let emails = batch.add("Email/get", args);
+        let args = json!({ "accountId": account,
+            "#ids": back(&thread, "Thread/get", "/list/*/emailIds") });
+        let emails = batch.add("Email/get", email_get(args, properties));
         let answers = self.call(&batch)?;
         let emails = match answers.of(&emails, "Email/get") {
             Ok(answer) => emails_in(answer),

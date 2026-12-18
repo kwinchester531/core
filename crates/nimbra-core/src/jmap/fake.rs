@@ -871,15 +871,25 @@ fn email_json(mail: &Mail, properties: &[String]) -> Value {
                     .to_ascii_lowercase()
                     .contains("content-disposition: attachment")
             ),
-            // Only what a row reads of them: an invitation's calendar.
-            "attachments" => json!(if String::from_utf8_lossy(&mail.raw)
-                .to_ascii_lowercase()
-                .contains("content-type: text/calendar")
-            {
-                vec![json!({ "type": "text/calendar" })]
-            } else {
-                vec![]
-            }),
+            // As a server finds them (RFC 8621 4.1.4: what is not the text or HTML, a
+            // nameless calendar beside them too), each part's name and type, all a row asks.
+            "attachments" => json!(
+                mail_parser::MessageParser::default()
+                    .parse(&mail.raw)
+                    .map(|parsed| {
+                        parsed
+                            .attachments()
+                            .map(|part| {
+                                let ty = part.content_type().map(|t| match t.subtype() {
+                                    Some(sub) => format!("{}/{sub}", t.ctype()),
+                                    None => t.ctype().to_string(),
+                                });
+                                json!({ "name": part.attachment_name(), "type": ty })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            ),
             "messageId" => {
                 let id = mail
                     .message_id
