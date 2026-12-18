@@ -153,8 +153,8 @@ impl Engine {
         })
     }
 
-    /// Whether threads have files attached, for rows shown whose `hasAttachments` is `nil`,
-    /// one answer for each of `thread_ids` in the same order (`nil` when not known). The ids
+    /// Whether threads have files attached and invitations, for rows shown whose
+    /// `hasAttachments` (or `hasInvite`) is `nil`, one answer for each of `thread_ids` in the same order (`nil` when not known). The ids
     /// are a run of `mailbox`'s rows as listed, newest first with none left out between
     /// them (ask with the rows around the ones that do not know, not those alone), the
     /// newest dated `newest_ms`. Asked apart from the list so the rows never wait for it:
@@ -168,12 +168,18 @@ impl Engine {
         mailbox: Mailbox,
         thread_ids: Vec<String>,
         newest_ms: i64,
-    ) -> Result<Vec<Option<bool>>> {
+    ) -> Result<Vec<AttachmentFlags>> {
         let open = self.connect(&account_id)?;
         let (view, label) = mailbox.view();
         Ok(open
             .client
-            .attachment_flags(view, label, &thread_ids, newest_ms)?)
+            .attachment_flags(view, label, &thread_ids, newest_ms)?
+            .into_iter()
+            .map(|a| AttachmentFlags {
+                files: a.files,
+                invite: a.invite,
+            })
+            .collect())
     }
 
     /// All inboxes as kept: every account's inbox, newest first, each row with its account.

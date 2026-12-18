@@ -871,6 +871,15 @@ fn email_json(mail: &Mail, properties: &[String]) -> Value {
                     .to_ascii_lowercase()
                     .contains("content-disposition: attachment")
             ),
+            // Only what a row reads of them: an invitation's calendar.
+            "attachments" => json!(if String::from_utf8_lossy(&mail.raw)
+                .to_ascii_lowercase()
+                .contains("content-type: text/calendar")
+            {
+                vec![json!({ "type": "text/calendar" })]
+            } else {
+                vec![]
+            }),
             "messageId" => {
                 let id = mail
                     .message_id

@@ -619,22 +619,18 @@ pub(crate) fn row(
             )
         })
         .unwrap_or_default();
-    // A message has files when any copy says so.
-    let looked: Vec<Option<bool>> = groups
-        .iter()
-        .map(|copies| {
-            if copies.iter().any(|copy| copy.has_attachment == Some(true)) {
+    // A message has files (or an invitation) when any copy says so.
+    let looked = |of: fn(&Email) -> Option<bool>| {
+        crate::mail::any_of(groups.iter().map(|copies| {
+            if copies.iter().any(|copy| of(copy) == Some(true)) {
                 Some(true)
             } else {
-                copies[0].has_attachment
+                of(copies[0])
             }
-        })
-        .collect();
-    let has_attachments = if looked.contains(&Some(true)) {
-        Some(true)
-    } else {
-        looked.iter().all(Option::is_some).then_some(false)
+        }))
     };
+    let has_attachments = looked(|e| e.has_attachment);
+    let has_invite = looked(|e| e.has_invite);
     Summary {
         id: id.to_string(),
         sender,
@@ -657,6 +653,7 @@ pub(crate) fn row(
             .map(|m| first_from(m).address.trim().to_lowercase())
             .collect(),
         has_attachments,
+        has_invite,
         people,
     }
 }

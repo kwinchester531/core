@@ -669,6 +669,10 @@ pub(crate) struct Email {
     pub(crate) subject: String,
     pub(crate) preview: String,
     pub(crate) has_attachment: Option<bool>,
+    /// Whether one of its `attachments` is a calendar invitation (`Summary::has_invite`):
+    /// a calendar part (named or not; RFC 8621 lists one beside the text there) or an
+    /// `.ics` file. `None` when not asked for. `has_attachment` leaves those out.
+    pub(crate) has_invite: Option<bool>,
     /// A body that can be read without fetching the files (thread reads only).
     projection: Option<Box<read::Projection>>,
     /// Its `Authentication-Results`, topmost first.
@@ -692,6 +696,7 @@ pub(crate) const ROW: &[&str] = &[
     "subject",
     "preview",
     "hasAttachment",
+    "attachments",
     "header:Authentication-Results:asText:all",
     "messageId",
 ];
@@ -757,6 +762,20 @@ impl Email {
             None => String::new(),
             Some(id) => Some(id).filter(|id| is_thread_id(id))?.to_string(),
         };
+        // Each of its `attachments`: whether it is an invitation (`mail::is_invite_file`).
+        let invites: Option<Vec<bool>> =
+            value
+                .get("attachments")
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .map(|part| {
+                            let field = |key| part[key].as_str().unwrap_or_default();
+                            crate::mail::is_invite_file(field("name"), field("type"))
+                        })
+                        .collect()
+                });
         Some(Email {
             id,
             thread_id,
@@ -776,7 +795,16 @@ impl Email {
             cc: people(value.get("cc")),
             subject: crate::mail::one_line(&text("subject")),
             preview: crate::mail::one_line(&text("preview")),
-            has_attachment: value.get("hasAttachment").and_then(Value::as_bool),
+            // Files other than an invitation's calendar (`Summary::has_attachments`).
+            has_attachment: value
+                .get("hasAttachment")
+                .and_then(Value::as_bool)
+                .map(|has| {
+                    has && !invites
+                        .as_ref()
+                        .is_some_and(|i| !i.is_empty() && i.iter().all(|&i| i))
+                }),
+            has_invite: invites.map(|i| i.contains(&true)),
             projection: value
                 .get("bodyStructure")
                 .and_then(read::Projection::plan)

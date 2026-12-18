@@ -1660,8 +1660,59 @@ impl Client {
         self.send(scope.apply(request, None), None)
     }
 
-    /// Which threads of a run of listed rows have files attached (`Summary::has_attachments`),
-    /// as Gmail's `has:attachment` says (`Provider::attachment_flags`): one more
+    /// Which threads of a run of listed rows have files attached and invitations
+    /// (`Provider::attachment_flags`), as Gmail's `has:attachment` and `filename:ics` say
+    /// (`listed_with`): the second only when any has files, as Gmail counts an invitation's
+    /// calendar as a file, then the parts of each with both (`other_files`). Blocking
+    /// (network: 10 units a page or thread).
+    pub fn attachment_flags(
+        &self,
+        view: View,
+        label_id: Option<&str>,
+        page: &[String],
+        newest_ms: i64,
+    ) -> Result<Vec<Attached>> {
+        let files = self.listed_with("has:attachment", view, label_id, page, newest_ms)?;
+        let invites = if files.contains(&Some(true)) {
+            self.listed_with("filename:ics", view, label_id, page, newest_ms)?
+        } else {
+            files.clone()
+        };
+        Ok(page
+            .iter()
+            .zip(files.into_iter().zip(invites))
+            .map(|(id, (files, invite))| Attached {
+                // With an invitation: whether there are files other than it, from its parts.
+                files: if files == Some(true) && invite == Some(true) {
+                    self.other_files(id).ok().or(files)
+                } else {
+                    files
+                },
+                invite,
+            })
+            .collect())
+    }
+
+    /// Whether a thread has files attached other than an invitation's calendar
+    /// (`Summary::has_attachments`), from its messages' parts. Blocking (network: 10 units).
+    fn other_files(&self, id: &str) -> Result<bool> {
+        let thread: Thread = self.send(
+            http()
+                .get(&format!("{API}/threads/{id}"))
+                .query("format", "full")
+                .query("fields", "id,messages(id,payload)"),
+            None,
+        )?;
+        Ok(thread.messages.iter().any(|m| {
+            m.payload.as_ref().is_some_and(|payload| {
+                attachments(payload, &m.id)
+                    .iter()
+                    .any(|a| !is_invite_file(&a.name, &a.mime))
+            })
+        }))
+    }
+
+    /// Which threads of a run of listed rows Gmail finds with `words`: one more
     /// `threads.list` of the same mailbox, threads dated up to a day past the newest row
     /// (`newest_ms`; a day, as Gmail may read a date in its own time zone), newest first as
     /// the rows are. No earlier bound: a thread whose only file came long before its latest
@@ -1669,10 +1720,10 @@ impl Client {
     /// among them after one that is: the rows are a run of the mailbox's threads in the
     /// same order), at most `ATTACHMENT_PAGES` pages of `ATTACHMENT_PAGE`. Each of `page`
     /// (their ids, in order): `Some(true)` when listed, `Some(false)` when the list was
-    /// read past the rows and it was not, else `None`. Blocking (network: 10 units a page,
-    /// as any list).
-    pub fn attachment_flags(
+    /// read past the rows and it was not, else `None`.
+    fn listed_with(
         &self,
+        words: &str,
         view: View,
         label_id: Option<&str>,
         page: &[String],
@@ -1685,7 +1736,7 @@ impl Client {
             return Ok(vec![None; page.len()]);
         };
         let before = newest_ms.div_euclid(1000) + DAY_SECONDS;
-        let words = format!("has:attachment before:{before}");
+        let words = format!("{words} before:{before}");
         page_with_files(page, |token| {
             let mut request = http()
                 .get(&format!("{API}/threads"))
@@ -3051,7 +3102,7 @@ impl Provider for Client {
         label_id: Option<&str>,
         ids: &[String],
         newest_ms: i64,
-    ) -> Result<Vec<Option<bool>>> {
+    ) -> Result<Vec<Attached>> {
         Client::attachment_flags(self, view, label_id, ids, newest_ms)
     }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
@@ -3228,8 +3279,7 @@ impl Scope {
     }
 }
 
-/// `Client::attachment_flags` without the network: `list` gives each page of the
-/// `has:attachment` list after the one whose token it is given (`None`: the first).
+/// `Client::listed_with` without the network: `list` gives each page of the list after the one whose token it is given (`None`: the first).
 fn page_with_files(
     page: &[String],
     mut list: impl FnMut(Option<&str>) -> Result<Listing>,
@@ -3270,9 +3320,9 @@ fn page_with_files(
         .collect())
 }
 
-/// Threads a page of `has:attachment` asks for (`Client::attachment_flags`).
+/// Threads a page of `has:attachment` (or `filename:ics`) asks for (`Client::listed_with`).
 const ATTACHMENT_PAGE: usize = 100;
-/// The most pages of `has:attachment` read for one run of rows: past them, what is not
+/// The most pages of `has:attachment` (or `filename:ics`) read for one run of rows: past them, what is not
 /// listed is left not known.
 const ATTACHMENT_PAGES: usize = 2;
 const DAY_SECONDS: i64 = 24 * 60 * 60;
@@ -4084,6 +4134,7 @@ fn summary_of(thread: Thread, recipient: bool) -> Summary {
             .collect(),
         // Not in the metadata: asked for a run of rows at a time (`Client::attachment_flags`).
         has_attachments: None,
+        has_invite: None,
         people: thread.messages.iter().map(met).collect(),
     }
 }
@@ -5605,6 +5656,7 @@ mod tests {
                 .collect(),
             senders: Vec::new(),
             has_attachments: None,
+            has_invite: None,
             people: Vec::new(),
         };
         let done = |messages: &[&[&str]]| View::Done.takes(&thread(messages), None);
@@ -5737,6 +5789,7 @@ mod tests {
                 .collect(),
             senders: Vec::new(),
             has_attachments: None,
+            has_invite: None,
             people: Vec::new(),
         };
         let takes = |view: View, messages: &[&[&str]]| view.takes(&thread(messages), None);
