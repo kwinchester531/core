@@ -6,6 +6,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ### Added
 - `Settings::add_sent_with_signature(account, line)`: a new account's first signature, `line` (the app's translation of "Sent with Nimbra") with "Nimbra" linked to nimbra.me, only when the account has no signature yet. For an app to call as it adds an account; one the person edits or deletes is never put back. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- Accounts can be turned off and on again, keeping their sign-in, kept mail and settings: `accounts::turn_off` (never the last account on; the account shown moves to another) and `accounts::turn_on`, with `Settings::off_accounts` (their ids, beside `muted_accounts`), `Settings::is_off` and `Settings::on_accounts`, the accounts an app checks, lists, counts, notifies about and sends from. One turned off stays in `accounts`, so backups and an older version (which has it on) still see it. `default_account()` passes over one that is off; `accounts::remove` forgets the mark and turns the first account on when the last one on goes; a settings file is read with an account on. Not in the Swift API. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ### Fixed
 - Linux: a process could crash with SIGSEGV as it exited while a `MailStore` writer was committing. OpenSSL's cleanup at exit freed the locks SQLCipher's encryption takes; OpenSSL is now initialized without it (`OPENSSL_INIT_NO_ATEXIT`) before the first database opens.
