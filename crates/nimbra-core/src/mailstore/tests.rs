@@ -1689,7 +1689,7 @@ fn attachment_flags_are_kept_until_the_thread_changes_and_an_older_database_gain
         let old = connect(&path, &key, true).unwrap();
         old.execute_batch(
             "ALTER TABLE threads DROP COLUMN attachments;
-             ALTER TABLE threads DROP COLUMN invites;",
+             ALTER TABLE threads DROP COLUMN invite;",
         )
         .unwrap();
         let version: i32 = old

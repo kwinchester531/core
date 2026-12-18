@@ -324,7 +324,7 @@ struct Entry {
     /// Whether it carries a calendar invitation (`has_invite`), `None` until looked at as
     /// `has_attachments` is.
     #[serde(default)]
-    has_invite: Option<bool>,
+    invite: Option<bool>,
     /// On Gmail's servers, the message's labels as the app knows them (INBOX, SENT, DRAFT,
     /// a label's id), read with X-GM-LABELS: one copy says all of them, so the folders of
     /// every label need not be looked at. `None` elsewhere.
@@ -360,7 +360,7 @@ impl Entry {
     /// Indexed before its parts were looked at for files or an invitation
     /// (`recheck_attachments`).
     fn unlooked(&self) -> bool {
-        self.has_attachments.is_none() || self.has_invite.is_none()
+        self.has_attachments.is_none() || self.invite.is_none()
     }
 
     /// `Pass` with a `dmarc_domain`, which is only read when DMARC passed for the sender.
@@ -798,7 +798,7 @@ fn recheck_attachments(
                 if let Some(entry) = known.messages.get_mut(&uid) {
                     let (has, invite) = (has_attachment(structure), has_invite(structure));
                     entry.has_attachments = Some(has);
-                    entry.has_invite = Some(invite);
+                    entry.invite = Some(invite);
                     if has || invite {
                         touched.push((entry.thread.clone(), false));
                     }
@@ -811,7 +811,7 @@ fn recheck_attachments(
     for uid in uids {
         if let Some(entry) = known.messages.get_mut(&uid) {
             entry.has_attachments.get_or_insert(false);
-            entry.has_invite.get_or_insert(false);
+            entry.invite.get_or_insert(false);
         }
     }
     Ok(())
@@ -2861,7 +2861,7 @@ impl Client {
                         dmarc_domain,
                         authenticity,
                         has_attachments: fetch.bodystructure().map(has_attachment),
-                        has_invite: fetch.bodystructure().map(has_invite),
+                        invite: fetch.bodystructure().map(has_invite),
                         labels: fetch.gmail_labels().map(gmail_labels),
                         preview_due: preview_due(
                             preview,
@@ -4830,7 +4830,7 @@ impl Client {
                 dmarc_domain: None,
                 authenticity: Default::default(),
                 has_attachments: None,
-                has_invite: None,
+                invite: None,
                 labels: None,
                 preview_due: None,
             };
@@ -7669,7 +7669,7 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
         }))
     };
     let has_attachments = looked(|e| e.has_attachments);
-    let has_invite = looked(|e| e.has_invite);
+    let has_invite = looked(|e| e.invite);
     Summary {
         id: id.to_string(),
         sender,
@@ -10157,7 +10157,7 @@ mod tests {
             dmarc_domain: None,
             authenticity: Default::default(),
             has_attachments: None,
-            has_invite: None,
+            invite: None,
             labels: None,
             preview_due: None,
         };
@@ -10264,7 +10264,7 @@ mod tests {
             dmarc_domain: None,
             authenticity: Default::default(),
             has_attachments: None,
-            has_invite: None,
+            invite: None,
             labels: None,
             preview_due: None,
         };
@@ -11989,7 +11989,7 @@ mod tests {
     fn a_folder_stands_only_as_indexed_with_every_attachment_looked_at() {
         let mut counted = entry("<a@x>", "t1", 1, true);
         counted.has_attachments = Some(false);
-        counted.has_invite = Some(false);
+        counted.invite = Some(false);
         let known = Indexed {
             uid_validity: 7,
             uid_next: 50,
@@ -12398,7 +12398,7 @@ mod tests {
             dmarc_domain: None,
             authenticity: Default::default(),
             has_attachments: Some(false),
-            has_invite: Some(false),
+            invite: Some(false),
             labels: None,
             preview_due: None,
         }

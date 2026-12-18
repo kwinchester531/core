@@ -493,7 +493,7 @@ impl MailStore {
         self.write(move |tx| {
             let mut statement = tx.prepare_cached(
                 "UPDATE threads SET attachments = coalesce(?2, attachments),
-                   invites = coalesce(?3, invites) WHERE id = ?1",
+                   invite = coalesce(?3, invite) WHERE id = ?1",
             )?;
             for (id, found) in &flags {
                 statement.execute(params![id, found.files, found.invite])?;
@@ -1028,7 +1028,7 @@ fn migrate(connection: &mut Connection) -> Result<()> {
            brand_domain TEXT,
            authenticity TEXT,
            attachments INTEGER,
-           invites INTEGER,
+           invite INTEGER,
            recipient TEXT,
            recipient_address TEXT,
            subject TEXT NOT NULL,
@@ -1134,13 +1134,13 @@ fn forget_misnamed(connection: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// Adds `threads.attachments` and `threads.invites` (`Summary::has_attachments`,
+/// Adds `threads.attachments` and `threads.invite` (`Summary::has_attachments`,
 /// `Summary::has_invite`: 1, 0, or NULL when not known) to a database made before they
 /// were, once. Columns older versions do not name, so the database still opens in them.
 /// Rows kept before them are NULL until an app asks for them (`attachment_flags`), as it
 /// does for any row shown that does not know.
 fn keep_attachments(connection: &mut Connection) -> Result<()> {
-    for column in ["attachments", "invites"] {
+    for column in ["attachments", "invite"] {
         let has: bool = connection.query_row(
             "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
             [column],
@@ -1791,7 +1791,7 @@ fn prune_listed(tx: &Transaction) -> Result<()> {
 const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain, t.recipient,
     t.recipient_address, t.subject, t.snippet, t.timestamp_ms, t.message_count, t.unread,
     t.starred, t.labels, t.message_labels, t.senders, t.history,
-    c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invites";
+    c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite";
 
 /// How `threads.authenticity` keeps it (NULL, for rows kept before it was, is `Unknown`).
 fn authenticity_text(authenticity: mail::Authenticity) -> Option<&'static str> {
@@ -1917,7 +1917,7 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,
            labels, message_labels, senders, fetched_ms, authenticity, attachments,
-           invites)
+           invite)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
            ?19)
          ON CONFLICT (id) DO UPDATE SET
@@ -1934,10 +1934,10 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
              WHEN excluded.timestamp_ms <> timestamp_ms
                OR excluded.message_count <> message_count THEN excluded.attachments
              ELSE coalesce(excluded.attachments, attachments) END,
-           invites = CASE
+           invite = CASE
              WHEN excluded.timestamp_ms <> timestamp_ms
-               OR excluded.message_count <> message_count THEN excluded.invites
-             ELSE coalesce(excluded.invites, invites) END
+               OR excluded.message_count <> message_count THEN excluded.invite
+             ELSE coalesce(excluded.invite, invite) END
          RETURNING rowid",
         params![
             summary.id,
