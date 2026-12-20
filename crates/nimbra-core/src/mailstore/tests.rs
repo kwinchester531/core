@@ -1205,6 +1205,7 @@ fn a_woken_fill_tries_again_at_once() {
     let pace = Pace {
         pause: Duration::from_secs(600),
         longest_wait: Duration::from_secs(600),
+        ..Pace::DEFAULT
     };
     db.set_window(Window::Everything).unwrap();
     let job = Backfill::start(fake.clone(), db.clone(), pace);

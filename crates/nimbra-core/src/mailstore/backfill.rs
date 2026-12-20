@@ -214,6 +214,8 @@ pub enum Stalled {
     SlowDown,
     /// Anything else: the server did not answer, or answered with an error.
     NoAnswer,
+    /// The day's download budget is used (`Pace::daily_bytes`).
+    DailyLimit,
 }
 
 impl Stalled {
@@ -240,6 +242,7 @@ impl Stalled {
             Stalled::SignedOut => "signed out",
             Stalled::SlowDown => "the server asked to slow down",
             Stalled::NoAnswer => "the server did not answer",
+            Stalled::DailyLimit => "the day's download budget is used",
         }
     }
 }
@@ -604,7 +607,9 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
                 "nimbra: older mail: the day's download budget is used; going on in {} min",
                 wait.as_secs().div_ceil(60)
             );
-            let control = locked(&shared.control);
+            let mut control = locked(&shared.control);
+            control.progress.stalled = Some(Stalled::DailyLimit);
+            control.progress.retry_at = Some(SystemTime::now() + wait);
             let (control, _) = shared
                 .wake
                 .wait_timeout_while(control, wait, |c| !c.stop && !c.paused)
