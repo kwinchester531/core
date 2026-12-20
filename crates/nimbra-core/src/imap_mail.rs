@@ -110,8 +110,8 @@ const FILL_FOR: Duration = Duration::from_secs(5);
 const RAW_KEPT: usize = 40;
 /// At most this much of them: one with large attachments is fetched again instead.
 const RAW_KEPT_BYTES: usize = 64 * 1024 * 1024;
-/// The background fill's threads (`Provider::threads`) fetched together: in a request of
-/// at most this many bytes of messages each, this many in all, the rest one by one.
+/// The background fill's threads (`Provider::threads`) fetched together: in requests of
+/// at most this many bytes of messages each, and threads of this many in all a step.
 const RAWS_AT_ONCE: usize = 4 * 1024 * 1024;
 const RAWS_A_STEP: usize = 32 * 1024 * 1024;
 /// Why a shared mailbox's folder is not renamed or deleted here.
@@ -1681,25 +1681,16 @@ impl<S: Read + Write> Fetcher<'_, S> {
         Ok(body_of(&fetched, uid))
     }
 
-    /// `raw` for many messages of `folder`, in a few requests: their sizes, then their
-    /// content in parts of `RAWS_AT_ONCE` bytes at most (a larger message alone), while
-    /// `budget` lasts. Those it leaves out (past the budget, not in the folder, or all of
-    /// them when the folder has another UIDVALIDITY now) are for `raw` to fetch one by one.
-    fn raws(
-        &mut self,
-        folder: &str,
-        validity: u32,
-        uids: &[u32],
-        budget: &mut usize,
-    ) -> Result<HashMap<u32, Vec<u8>>> {
-        let mut raws = HashMap::new();
+    /// The sizes of these messages of `folder`, in a few requests: none when the folder
+    /// has another UIDVALIDITY now (or they are gone), for `raw` to fetch one by one.
+    fn sizes(&mut self, folder: &str, validity: u32, uids: &[u32]) -> Result<Vec<(u32, usize)>> {
+        let mut sizes = Vec::new();
         if self.selected.as_deref() != Some(folder) {
             self.select(folder)?;
         }
         if *self.validity != 0 && *self.validity != validity {
-            return Ok(raws);
+            return Ok(sizes);
         }
-        let mut sizes = Vec::new();
         for set in uid_sets(uids.to_vec()) {
             let fetched = self.session.uid_fetch(set, "(UID RFC822.SIZE)")?;
             sizes.extend(
@@ -1708,14 +1699,28 @@ impl<S: Read + Write> Fetcher<'_, S> {
                     .filter_map(|f| Some((f.uid?, f.size? as usize))),
             );
         }
+        Ok(sizes)
+    }
+
+    /// `raw` for many messages of `folder` (with their `sizes`), in parts of
+    /// `RAWS_AT_ONCE` bytes at most (a larger message alone). Any it leaves out are for
+    /// `raw` to fetch one by one.
+    fn raws(
+        &mut self,
+        folder: &str,
+        validity: u32,
+        sizes: &[(u32, usize)],
+    ) -> Result<HashMap<u32, Vec<u8>>> {
+        let mut raws = HashMap::new();
+        if self.selected.as_deref() != Some(folder) {
+            self.select(folder)?;
+        }
+        if *self.validity != 0 && *self.validity != validity {
+            return Ok(raws);
+        }
         let mut parts: Vec<Vec<u32>> = Vec::new();
         let mut bytes = 0;
-        for (uid, size) in sizes {
-            // Past the budget: left for `raw`, one by one; smaller ones still fit.
-            if size > *budget {
-                continue;
-            }
-            *budget -= size;
+        for &(uid, size) in sizes {
             if parts.is_empty() || bytes + size > RAWS_AT_ONCE {
                 parts.push(Vec::new());
                 bytes = 0;
@@ -6748,12 +6753,18 @@ impl Provider for Client {
     }
 
     /// In the background (the fill), each thread's copies as `thread` finds them, then
-    /// their messages a few requests for each folder (`Fetcher::raws`) rather than one or
-    /// two for each message. Otherwise one thread at a time, as `thread`.
+    /// their messages a few requests for each folder (`Fetcher::sizes`, `Fetcher::raws`)
+    /// rather than one or two for each message. Only as many threads as come within
+    /// `RAWS_A_STEP` bytes (the first always): the rest are for the next step. Otherwise
+    /// one thread at a time, as `thread`.
     fn threads(&self, ids: &[String]) -> Vec<Result<Vec<Message>>> {
         if crate::quota::current() != crate::quota::Priority::Background {
             return ids.iter().map(|id| self.thread(id)).collect();
         }
+        let all_fail = |error: anyhow::Error| {
+            let mut errors = crate::mail::Errors::new(error);
+            ids.iter().map(|_| Err(errors.next())).collect()
+        };
         let looked = self.with_free(|connection| {
             let folders = self.folders(connection)?;
             let mut all = Vec::new();
@@ -6776,64 +6787,75 @@ impl Provider for Client {
         });
         let copies = match looked {
             Ok(copies) => copies,
-            Err(error) => {
-                let mut errors = crate::mail::Errors::new(error);
-                return ids.iter().map(|_| Err(errors.next())).collect();
-            }
+            Err(error) => return all_fail(error),
         };
-        let mut wanted: Vec<(Folder, Vec<u32>)> = Vec::new();
-        for copies in copies.iter().flatten() {
-            for (folder, uid, _) in one_copy_each(copies.clone()).into_values() {
-                match wanted.iter_mut().find(|(f, _)| f.name == folder.name) {
-                    Some((_, uids)) => uids.push(uid),
-                    None => wanted.push((folder, vec![uid])),
+        let chosen: Vec<Vec<(Folder, u32)>> = copies
+            .iter()
+            .map(|copies| {
+                let copies = copies.clone().unwrap_or_default();
+                one_copy_each(copies)
+                    .into_values()
+                    .map(|(folder, uid, _)| (folder, uid))
+                    .collect()
+            })
+            .collect();
+        let validity = |folder: &Folder| {
+            let state = self.state.lock().unwrap();
+            state
+                .folders
+                .get(&folder.name)
+                .map_or(0, |k| k.uid_validity)
+        };
+        let mut sizes: HashMap<(String, u32), usize> = HashMap::new();
+        for (folder, uids) in by_folder(&chosen) {
+            let validity = validity(&folder);
+            match self.with_free(|c| c.fetcher().sizes(&folder.name, validity, &uids)) {
+                Ok(got) => sizes.extend(
+                    got.into_iter()
+                        .map(|(uid, size)| ((folder.name.clone(), uid), size)),
+                ),
+                Err(error) => {
+                    if let Some(error) = fails_all(error) {
+                        return all_fail(error);
+                    }
                 }
             }
         }
+        let size = |folder: &Folder, uid: u32| sizes.get(&(folder.name.clone(), uid)).copied();
+        let mut bytes = 0;
+        let taken = chosen
+            .iter()
+            .position(|messages| {
+                bytes += messages
+                    .iter()
+                    .filter_map(|(folder, uid)| size(folder, *uid))
+                    .sum::<usize>();
+                bytes > RAWS_A_STEP
+            })
+            .map_or(chosen.len(), |past| past.max(1));
         let mut fetched = HashMap::new();
-        let mut budget = RAWS_A_STEP;
-        for (folder, uids) in wanted {
-            let validity = self
-                .state
-                .lock()
-                .unwrap()
-                .folders
-                .get(&folder.name)
-                .map_or(0, |k| k.uid_validity);
-            let raws = self.with_free(|connection| {
-                connection
-                    .fetcher()
-                    .raws(&folder.name, validity, &uids, &mut budget)
-            });
-            match raws {
+        for (folder, uids) in by_folder(&chosen[..taken]) {
+            let validity = validity(&folder);
+            let sized: Vec<(u32, usize)> = uids
+                .into_iter()
+                .filter_map(|uid| Some((uid, size(&folder, uid)?)))
+                .collect();
+            match self.with_free(|c| c.fetcher().raws(&folder.name, validity, &sized)) {
                 Ok(raws) => fetched.extend(raws.into_iter().map(|(uid, raw)| {
                     self.downloaded
                         .fetch_add(raw.len() as u64, Ordering::Relaxed);
                     (message_key(&folder.name, validity, uid), Arc::new(raw))
                 })),
-                // Paused, offline, signed out, the rate limit: every thread waits.
-                Err(error)
-                    if error.is::<crate::quota::Held>()
-                        || error.is::<Offline>()
-                        || error.is::<SignedOut>()
-                        || crate::mail::retry_later(&error) =>
-                {
-                    let mut errors = crate::mail::Errors::new(error);
-                    return ids.iter().map(|_| Err(errors.next())).collect();
+                Err(error) => {
+                    if let Some(error) = fails_all(error) {
+                        return all_fail(error);
+                    }
                 }
-                // The server's limit on what an account downloads (Gmail's "command or
-                // bandwidth limits", answered without ending the connection): the fill
-                // waits rather than asks for each message alone.
-                Err(error) if limited(&error) => {
-                    let mut errors = crate::mail::Errors::new(error.context(RateLimited));
-                    return ids.iter().map(|_| Err(errors.next())).collect();
-                }
-                // A message the server could not give with the others: each one by one.
-                Err(_) => {}
             }
         }
         copies
             .into_iter()
+            .take(taken)
             .map(|copies| match copies {
                 Some(copies) => self.read_copies_from(copies, &mut fetched),
                 None => Err(anyhow!("unexpected thread id")),
@@ -8184,9 +8206,37 @@ fn select_folder<S: Read + Write>(
     Ok(mailbox)
 }
 
-/// The body of message `uid` in `fetched`. The server may tell of the same message's
-/// flags in a reply of its own first (`FETCH (UID … FLAGS …)`), with no body: the one with
-/// the body is taken.
+/// The background fill's messages (`Provider::threads`), by folder.
+fn by_folder(threads: &[Vec<(Folder, u32)>]) -> Vec<(Folder, Vec<u32>)> {
+    let mut wanted: Vec<(Folder, Vec<u32>)> = Vec::new();
+    for (folder, uid) in threads.iter().flatten() {
+        match wanted.iter_mut().find(|(f, _)| f.name == folder.name) {
+            Some((_, uids)) => uids.push(*uid),
+            None => wanted.push((folder.clone(), vec![*uid])),
+        }
+    }
+    wanted
+}
+
+/// What every thread of a background step fails with when fetching their messages
+/// together fails: paused, offline, signed out, the rate limit, or the server's limit on
+/// what an account downloads (Gmail's "command or bandwidth limits", answered without
+/// ending the connection), so the fill waits rather than asks for each message alone.
+/// `None` for a message the server could not give with the others: each one by one.
+fn fails_all(error: anyhow::Error) -> Option<anyhow::Error> {
+    if error.is::<crate::quota::Held>()
+        || error.is::<Offline>()
+        || error.is::<SignedOut>()
+        || crate::mail::retry_later(&error)
+    {
+        Some(error)
+    } else if limited(&error) {
+        Some(error.context(RateLimited))
+    } else {
+        None
+    }
+}
+
 /// One copy of each message of a thread, by Message-ID: not the one in Trash when there is
 /// another.
 fn one_copy_each(copies: Vec<(Folder, u32, Entry)>) -> BTreeMap<String, (Folder, u32, Entry)> {
@@ -8202,6 +8252,9 @@ fn one_copy_each(copies: Vec<(Folder, u32, Entry)>) -> BTreeMap<String, (Folder,
     chosen
 }
 
+/// The body of message `uid` in `fetched`. The server may tell of the same message's
+/// flags in a reply of its own first (`FETCH (UID … FLAGS …)`), with no body: the one with
+/// the body is taken.
 fn body_of(fetched: &::imap::types::Fetches, uid: u32) -> Option<Vec<u8>> {
     fetched
         .iter()
@@ -18978,6 +19031,36 @@ mod live {
             assert_eq!(found.len(), THREADS, "{words}");
             assert!(found.iter().all(|row| row.loaded && row.message_count == 3));
         }
+        std::fs::remove_file(db.path()).ok();
+    }
+
+    /// A step takes only as many conversations as come within `RAWS_A_STEP` (the first
+    /// always): the others wait for the next step, not fetched one by one in this one.
+    #[test]
+    #[ignore]
+    fn live_a_fill_step_leaves_what_is_past_its_size_for_the_next() {
+        use crate::mailstore::{MailStore, Step, backfill_progress as progress, backfill_step};
+        let user = format!("m{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let big = "x".repeat(RAWS_A_STEP * 2 / 3);
+        for t in 0..3 {
+            put(
+                &c,
+                "INBOX",
+                &mail(&format!("<big{t}@x>"), &format!("Big {t}"), "", &big),
+                true,
+            );
+        }
+        let db = MailStore::temp();
+        db.set_window(crate::mailstore::Window::Everything).unwrap();
+        while !progress(&db).unwrap().listed || !progress(&db).unwrap().messages_listed {
+            assert_eq!(backfill_step(&c, &db).unwrap(), Step::More);
+        }
+        for kept in 1..=3 {
+            assert_eq!(backfill_step(&c, &db).unwrap(), Step::More);
+            assert_eq!(db.counts().unwrap(), (3, kept));
+        }
+        assert_eq!(backfill_step(&c, &db).unwrap(), Step::Done);
         std::fs::remove_file(db.path()).ok();
     }
 }
