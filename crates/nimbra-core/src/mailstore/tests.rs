@@ -1144,10 +1144,13 @@ fn a_fill_job_runs_on_its_own_and_stops_when_told() {
     let db = MailStore::temp();
     fake.offline.store(true, Ordering::SeqCst);
     let job = Backfill::start(fake.clone(), db.clone(), pace);
-    while job.progress().error.is_none() && Instant::now() < deadline {
+    while job.progress().stalled.is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(job.progress().error.as_deref(), Some("offline"));
+    // With when it tries again.
+    let stalled = job.progress();
+    assert_eq!(stalled.stalled, Some(Stalled::Offline));
+    assert!(stalled.retry_at.is_some(), "{stalled:?}");
     job.stop();
     while job.progress().running && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
