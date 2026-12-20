@@ -394,6 +394,8 @@ pub fn progress(db: &MailStore) -> Result<Progress> {
 struct Control {
     stop: bool,
     paused: bool,
+    /// Ends the wait before the next step (`Backfill::wake`).
+    woken: bool,
     progress: Progress,
 }
 
@@ -434,6 +436,7 @@ impl Backfill {
             control: Mutex::new(Control {
                 stop: false,
                 paused: false,
+                woken: false,
                 progress: Progress {
                     running: true,
                     ..progress(&db).unwrap_or_default()
@@ -472,6 +475,13 @@ impl Backfill {
         control.paused = false;
         control.progress.paused = false;
         self.shared.hold.store(false, Ordering::SeqCst);
+        self.shared.wake.notify_all();
+    }
+
+    /// Takes the next step now, not after the wait: the network went or came back, so it
+    /// says so (`Progress::stalled`) or goes on at once. Not while paused.
+    pub fn wake(&self) {
+        locked(&self.shared.control).woken = true;
         self.shared.wake.notify_all();
     }
 
@@ -588,11 +598,12 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
                 );
             }
         }
-        let (control, _) = shared
+        let (mut control, _) = shared
             .wake
             // A pause ends the wait too: the loop then waits for `resume`.
-            .wait_timeout_while(control, wait, |c| !c.stop && !c.paused)
+            .wait_timeout_while(control, wait, |c| !c.stop && !c.paused && !c.woken)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        control.woken = false;
         if control.stop {
             break;
         }
