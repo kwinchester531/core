@@ -4,6 +4,16 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- `mailstore::Pace` has `daily_bytes`, the most the background fill downloads in a day (`None`: no limit), and `Pace::DEFAULT` is the default pace. Code that builds a `Pace` sets it, or takes the rest from `..Pace::DEFAULT`.
+
+### Added
+- A daily download budget for the background fill (`Pace::daily_bytes`, `Provider::downloaded`). Over it, the fill waits until the oldest hours of the last 24 drop out. What it downloaded is kept by hour in the store's state (`fill_bytes`, kept by `clear_soon`), so a restart does not start the day over. Over IMAP this keeps Gmail's servers under their daily download limit.
+
+### Changed
+- The background fill fetches many conversations at once (`Provider::threads`, by default one at a time, and `Provider::fill_threads`, by default 10). IMAP fetches up to 50 conversations a step in a few requests for each folder, and leaves those past 32 MB for the next step. Gmail fetches 50 in one batch request, and JMAP fetches 50 in one request. On a link with 150 ms round trips, 60 conversations of three messages took 46 s over IMAP before and take 2 s now.
+- Over IMAP the fill fetches a message over 256 KB without its large files: its header, each part's MIME header and every part but the files, with each file left empty and its size in an `X-Nimbra-Left-Out` header, so a file keeps its id and size. Only a file's name and size were ever kept, and opening it fetches the message again. Messages signed or encrypted as a whole are fetched whole.
+
 ## [0.1.106] - 2026-12-20
 
 ### Added
