@@ -114,6 +114,11 @@ const RAW_KEPT_BYTES: usize = 64 * 1024 * 1024;
 /// at most this many bytes of messages each, and threads of this many in all a step.
 const RAWS_AT_ONCE: usize = 4 * 1024 * 1024;
 const RAWS_A_STEP: usize = 32 * 1024 * 1024;
+/// The fill's messages larger than this are fetched without their large files
+/// (`Slim`): the app keeps only a file's name and size, and fetches it when opened.
+const SLIM_FROM: usize = 256 * 1024;
+/// A part of a message fetched `Slim` that is fetched all the same, whatever it is.
+const SLIM_KEEPS: usize = 16 * 1024;
 /// Why a shared mailbox's folder is not renamed or deleted here.
 const SHARED_FOLDER: &str = "A shared mailbox's folders are changed by whoever shares it.";
 /// Why one of the server's own folders (an Inbox, a Trash, `NETEASE_FOLDERS`) is not
@@ -1740,6 +1745,33 @@ impl<S: Read + Write> Fetcher<'_, S> {
             }
         }
         Ok(raws)
+    }
+
+    /// Message `uid` of `folder` as `slim` says: its header, the MIME header of each part
+    /// and the content of those it keeps, put together again with each one left out
+    /// empty. `None` when the server does not give it so, for `raw` to fetch it whole.
+    fn slim(
+        &mut self,
+        folder: &str,
+        validity: u32,
+        uid: u32,
+        slim: &Slim,
+    ) -> Result<Option<Vec<u8>>> {
+        if self.selected.as_deref() != Some(folder) {
+            self.select(folder)?;
+        }
+        if *self.validity != 0 && *self.validity != validity {
+            return Ok(None);
+        }
+        let mut items = vec!["UID".to_string(), "BODY.PEEK[HEADER]".to_string()];
+        slim.part.items(&mut items);
+        let fetched = self
+            .session
+            .uid_fetch(uid.to_string(), format!("({})", items.join(" ")))?;
+        Ok(fetched
+            .iter()
+            .filter(|fetch| fetch.uid == Some(uid))
+            .find_map(|fetch| slim.put_together(fetch)))
     }
 
     /// The newest message in `folder` with this Message-ID: its UID there.
@@ -6807,6 +6839,7 @@ impl Provider for Client {
                 .map_or(0, |k| k.uid_validity)
         };
         let mut sizes: HashMap<(String, u32), usize> = HashMap::new();
+        let mut slims: HashMap<(String, u32), Slim> = HashMap::new();
         for (folder, uids) in by_folder(&chosen) {
             let validity = validity(&folder);
             match self.with_free(|c| c.fetcher().sizes(&folder.name, validity, &uids)) {
@@ -6820,8 +6853,48 @@ impl Provider for Client {
                     }
                 }
             }
+            // The large ones: how to fetch each without its large files.
+            let large: Vec<u32> = uids
+                .iter()
+                .copied()
+                .filter(|uid| sizes.get(&(folder.name.clone(), *uid)) > Some(&SLIM_FROM))
+                .collect();
+            if large.is_empty() {
+                continue;
+            }
+            let looked = self.with_free(|connection| {
+                let take = &mut |at: u32, fetched: &::imap::types::Fetches| {
+                    for fetch in fetched.iter().filter(|_| at == validity) {
+                        if let (Some(uid), Some(structure)) = (fetch.uid, fetch.bodystructure())
+                            && let Some(slim) = Slim::of(structure)
+                        {
+                            slims.insert((folder.name.clone(), uid), slim);
+                        }
+                    }
+                };
+                self.fetch_readable(
+                    connection,
+                    &folder.name,
+                    &large,
+                    "(UID BODYSTRUCTURE)",
+                    None,
+                    &[],
+                    take,
+                )
+            });
+            if let Err(error) = looked
+                && let Some(error) = fails_all(error)
+            {
+                return all_fail(error);
+            }
         }
-        let size = |folder: &Folder, uid: u32| sizes.get(&(folder.name.clone(), uid)).copied();
+        let size = |folder: &Folder, uid: u32| {
+            let key = (folder.name.clone(), uid);
+            slims
+                .get(&key)
+                .map(|slim| slim.bytes)
+                .or(sizes.get(&key).copied())
+        };
         let mut bytes = 0;
         let taken = chosen
             .iter()
@@ -6836,11 +6909,25 @@ impl Provider for Client {
         let mut fetched = HashMap::new();
         for (folder, uids) in by_folder(&chosen[..taken]) {
             let validity = validity(&folder);
-            let sized: Vec<(u32, usize)> = uids
+            let (slim, whole): (Vec<u32>, Vec<u32>) = uids
+                .into_iter()
+                .partition(|uid| slims.contains_key(&(folder.name.clone(), *uid)));
+            let sized: Vec<(u32, usize)> = whole
                 .into_iter()
                 .filter_map(|uid| Some((uid, size(&folder, uid)?)))
                 .collect();
-            match self.with_free(|c| c.fetcher().raws(&folder.name, validity, &sized)) {
+            let raws = self.with_free(|c| {
+                let mut raws = c.fetcher().raws(&folder.name, validity, &sized)?;
+                for uid in &slim {
+                    crate::quota::go_on()?;
+                    let plan = &slims[&(folder.name.clone(), *uid)];
+                    if let Some(raw) = c.fetcher().slim(&folder.name, validity, *uid, plan)? {
+                        raws.insert(*uid, raw);
+                    }
+                }
+                Ok(raws)
+            });
+            match raws {
                 Ok(raws) => fetched.extend(raws.into_iter().map(|(uid, raw)| {
                     self.downloaded
                         .fetch_add(raw.len() as u64, Ordering::Relaxed);
@@ -8204,6 +8291,224 @@ fn select_folder<S: Read + Write>(
     // the news, and the library would keep it all for as long as the connection lasts.
     session.take_all_unsolicited().for_each(drop);
     Ok(mailbox)
+}
+
+/// How the fill fetches a large message (`SLIM_FROM`) without its large files: every
+/// part of it but those left out, which are put back empty with their size in a
+/// `mime::LEFT_OUT` header. The parts stay in place, so a file's id is the same as in the
+/// whole message, which opening it fetches.
+#[derive(Debug)]
+struct Slim {
+    part: SlimPart,
+    /// About what it takes to fetch it so.
+    bytes: usize,
+}
+
+#[derive(Debug)]
+enum SlimPart {
+    One {
+        path: Vec<u32>,
+        /// Its size when it is left out.
+        left_out: Option<usize>,
+    },
+    Many {
+        path: Vec<u32>,
+        boundary: String,
+        parts: Vec<SlimPart>,
+    },
+}
+
+impl Slim {
+    /// `None` when the message is better fetched whole: signed or encrypted as a whole
+    /// (what is signed must be as sent), a part the server describes oddly, or nothing
+    /// large to leave out.
+    fn of(structure: &::imap_proto::types::BodyStructure) -> Option<Slim> {
+        use ::imap_proto::types::BodyStructure;
+        let common = match structure {
+            BodyStructure::Basic { common, .. }
+            | BodyStructure::Text { common, .. }
+            | BodyStructure::Message { common, .. }
+            | BodyStructure::Multipart { common, .. } => common,
+        };
+        let kind = format!("{}/{}", common.ty.ty, common.ty.subtype).to_ascii_lowercase();
+        if crate::mime::is_smime_type(&kind) || kind == "multipart/encrypted" {
+            return None;
+        }
+        let mut bytes = 0;
+        let mut pictures = crate::mail::INLINE_IMAGE_BUDGET;
+        let part = SlimPart::of(structure, Vec::new(), &mut bytes, &mut pictures)?;
+        part.leaves_out().then_some(Slim { part, bytes })
+    }
+
+    /// The message from what `Fetcher::slim` asked.
+    fn put_together(&self, fetch: &::imap::types::Fetch) -> Option<Vec<u8>> {
+        use ::imap_proto::types::{MessageSection, SectionPath};
+        let header = fetch.section(&SectionPath::Full(MessageSection::Header))?;
+        let mut raw = Vec::with_capacity(self.bytes);
+        match &self.part {
+            // A message of one part: its header is the message's.
+            SlimPart::One { left_out, .. } => header_with(&mut raw, header, *left_out),
+            SlimPart::Many { .. } => raw.extend_from_slice(header),
+        }
+        self.part.content(fetch, &mut raw)?;
+        Some(raw)
+    }
+}
+
+impl SlimPart {
+    fn of(
+        structure: &::imap_proto::types::BodyStructure,
+        path: Vec<u32>,
+        bytes: &mut usize,
+        pictures: &mut usize,
+    ) -> Option<SlimPart> {
+        use ::imap_proto::types::BodyStructure;
+        // A MIME header, about.
+        *bytes += 512;
+        let (common, other) = match structure {
+            BodyStructure::Multipart { common, bodies, .. } => {
+                let boundary = common
+                    .ty
+                    .params
+                    .iter()
+                    .flatten()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("boundary"))
+                    .map(|(_, value)| value.to_string())
+                    .filter(|b| !b.is_empty() && !b.contains(['\r', '\n']))?;
+                let mut parts = Vec::new();
+                for (at, body) in bodies.iter().enumerate() {
+                    let mut place = path.clone();
+                    place.push(at as u32 + 1);
+                    parts.push(SlimPart::of(body, place, bytes, pictures)?);
+                }
+                return Some(SlimPart::Many {
+                    path,
+                    boundary,
+                    parts,
+                });
+            }
+            // Text (the message itself, an invite) and attached messages: always.
+            BodyStructure::Text { other, .. } | BodyStructure::Message { other, .. } => {
+                (None, other)
+            }
+            BodyStructure::Basic { common, other, .. } => (Some(common), other),
+        };
+        let path = if path.is_empty() { vec![1] } else { path };
+        let size = other.octets as usize;
+        let keep = match common {
+            None => true,
+            Some(common) => {
+                let kind = format!("{}/{}", common.ty.ty, common.ty.subtype).to_ascii_lowercase();
+                // A picture the message shows (`cid:`), while it fits what the reader
+                // inlines.
+                let picture = kind.starts_with("image/") && other.id.is_some() && size <= *pictures;
+                if picture {
+                    *pictures -= size;
+                }
+                size <= SLIM_KEEPS
+                    || picture
+                    || kind == "application/ics"
+                    || kind.contains("pkcs7")
+                    || kind.contains("pgp")
+            }
+        };
+        if keep {
+            *bytes += size;
+        }
+        let left_out = (!keep).then(|| decoded_size(size, &other.transfer_encoding));
+        Some(SlimPart::One { path, left_out })
+    }
+
+    fn leaves_out(&self) -> bool {
+        match self {
+            SlimPart::One { left_out, .. } => left_out.is_some(),
+            SlimPart::Many { parts, .. } => parts.iter().any(SlimPart::leaves_out),
+        }
+    }
+
+    /// What to ask for this part's parts: their MIME headers, and the content of each kept.
+    fn items(&self, items: &mut Vec<String>) {
+        match self {
+            SlimPart::One { path, left_out } => {
+                if left_out.is_none() {
+                    items.push(format!("BODY.PEEK[{}]", section(path)));
+                }
+            }
+            SlimPart::Many { parts, .. } => {
+                for part in parts {
+                    let path = match part {
+                        SlimPart::One { path, .. } | SlimPart::Many { path, .. } => path,
+                    };
+                    items.push(format!("BODY.PEEK[{}.MIME]", section(path)));
+                    part.items(items);
+                }
+            }
+        }
+    }
+
+    /// This part's content, put together as sent (but for what is left out).
+    fn content(&self, fetch: &::imap::types::Fetch, raw: &mut Vec<u8>) -> Option<()> {
+        use ::imap_proto::types::{MessageSection, SectionPath};
+        match self {
+            SlimPart::One { path, left_out } => {
+                if left_out.is_none() {
+                    // A part the server has as empty may come as NIL.
+                    let content = fetch.section(&SectionPath::Part(path.clone(), None));
+                    raw.extend_from_slice(content.unwrap_or_default());
+                }
+            }
+            SlimPart::Many {
+                boundary, parts, ..
+            } => {
+                for part in parts {
+                    let (path, left_out) = match part {
+                        SlimPart::One { path, left_out } => (path, *left_out),
+                        SlimPart::Many { path, .. } => (path, None),
+                    };
+                    let mime = SectionPath::Part(path.clone(), Some(MessageSection::Mime));
+                    raw.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+                    header_with(raw, fetch.section(&mime)?, left_out);
+                    part.content(fetch, raw)?;
+                }
+                raw.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            }
+        }
+        Some(())
+    }
+}
+
+/// A header block as the server gave it, with `mime::LEFT_OUT` when the part's content is
+/// left out, ending in its blank line.
+fn header_with(raw: &mut Vec<u8>, header: &[u8], left_out: Option<usize>) {
+    let end = header
+        .iter()
+        .rposition(|b| !matches!(b, b'\r' | b'\n'))
+        .map_or(0, |at| at + 1);
+    if end > 0 {
+        raw.extend_from_slice(&header[..end]);
+        raw.extend_from_slice(b"\r\n");
+    }
+    if let Some(size) = left_out {
+        raw.extend_from_slice(format!("{}: {size}\r\n", crate::mime::LEFT_OUT).as_bytes());
+    }
+    raw.extend_from_slice(b"\r\n");
+}
+
+/// A part's section number (`1.2`).
+fn section(path: &[u32]) -> String {
+    path.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// About the size of a part's content once decoded, from what it takes as sent.
+fn decoded_size(octets: usize, encoding: &::imap_proto::types::ContentEncoding) -> usize {
+    match encoding {
+        // Four characters for three bytes, and a line break each 76.
+        ::imap_proto::types::ContentEncoding::Base64 => octets / 78 * 57 + octets % 78 * 3 / 4,
+        _ => octets,
+    }
 }
 
 /// The background fill's messages (`Provider::threads`), by folder.
@@ -19032,6 +19337,69 @@ mod live {
             assert!(found.iter().all(|row| row.loaded && row.message_count == 3));
         }
         std::fs::remove_file(db.path()).ok();
+    }
+
+    /// The fill fetches a large message without its large file (`Slim`): the same text,
+    /// pictures and attachment list as the whole message, for a few kilobytes; the file
+    /// itself comes when opened.
+    #[test]
+    #[ignore]
+    fn live_the_fill_leaves_large_files_for_when_they_are_opened() {
+        use base64::Engine as _;
+        let user = format!("m{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        let b64 = |bytes: &[u8]| {
+            let text = base64::engine::general_purpose::STANDARD.encode(bytes);
+            text.as_bytes()
+                .chunks(76)
+                .map(|line| String::from_utf8_lossy(line).into_owned())
+                .collect::<Vec<_>>()
+                .join("\r\n")
+        };
+        let pdf: Vec<u8> = (0..600_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let logo: Vec<u8> = (0..2_000u32).map(|i| (i % 13) as u8).collect();
+        let raw = format!(
+            "From: Ana <ana@example.com>\r\nTo: me@example.org\r\nSubject: Report\r\n\
+             Date: Mon, 23 Nov 2026 10:00:00 +0000\r\nMessage-ID: <report@x>\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+             --m\r\nContent-Type: multipart/related; boundary=\"r\"\r\n\r\n\
+             --r\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
+             --a\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nThe report is attached.\r\n\
+             --a\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n\
+             <p>The report is attached.</p><img src=\"cid:logo@x\">\r\n--a--\r\n\
+             --r\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--r--\r\n\
+             --m\r\nContent-Type: application/pdf; name=\"report.pdf\"\r\n\
+             Content-Disposition: attachment; filename=\"report.pdf\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--m--\r\n",
+            b64(&logo),
+            b64(&pdf)
+        );
+        put(&c, "INBOX", &raw, true);
+        let (rows, _) = c.threads_page(View::Inbox, None, 10, None).unwrap();
+        let id = rows[0].id.clone();
+        let whole = c.thread(&id).unwrap();
+        let before = c.downloaded();
+        let slim = crate::quota::with(crate::quota::Priority::Background, || {
+            c.threads(std::slice::from_ref(&id))
+        })
+        .pop()
+        .unwrap()
+        .unwrap();
+        let took = c.downloaded() - before;
+        assert!(took < 20_000, "{took} bytes");
+        let (whole, slim) = (&whole[0], &slim[0]);
+        assert_eq!(slim.blocks, whole.blocks);
+        assert_eq!(slim.html, whole.html);
+        assert!(slim.html.as_deref().unwrap().contains("data:image/png"));
+        assert_eq!(slim.attachments.len(), 1);
+        let (a, b) = (&slim.attachments[0], &whole.attachments[0]);
+        assert_eq!(
+            (&a.name, &a.attachment_id, &a.mime),
+            (&b.name, &b.attachment_id, &b.mime)
+        );
+        assert!(a.size.abs_diff(b.size) < 1_000, "{} vs {}", a.size, b.size);
+        assert_eq!(c.download(&slim.key, &a.attachment_id).unwrap(), pdf);
     }
 
     /// A step takes only as many conversations as come within `RAWS_A_STEP` (the first
