@@ -812,8 +812,6 @@ impl MailStore {
         self.write(move |tx| delete_thread(tx, &id))
     }
 
-    /// How long mail is kept on the device (the setting "Keep mail on this Mac for").
-    /// Blocking (disk).
     /// What the background fill downloaded (`Provider::downloaded`), in bytes by hour
     /// (hours since 1970), for its daily budget (`Pace::daily_bytes`). Kept through a clear,
     /// so mail downloaded again counts too. Blocking (disk).
@@ -821,10 +819,13 @@ impl MailStore {
         self.read(|db| Ok(get_value(db, FILL_BYTES)?.unwrap_or_default()))
     }
 
+    /// Keeps what the background fill downloaded (`fill_bytes`). Blocking (disk).
     pub(crate) fn set_fill_bytes(&self, by_hour: Vec<(u64, u64)>) -> Result<()> {
         self.write(move |tx| set_value(tx, FILL_BYTES, &by_hour))
     }
 
+    /// How long mail is kept on the device (the setting "Keep mail on this Mac for").
+    /// Blocking (disk).
     pub fn window(&self) -> Result<Window> {
         self.read(window_of)
     }

@@ -6887,7 +6887,12 @@ impl Provider for Client {
         });
         let copies = match looked {
             Ok(copies) => copies,
-            Err(error) => return all_fail(error),
+            // Paused, offline, signed out, the rate limit: every thread waits. Any other
+            // failure: one thread at a time, so only the one that fails is passed over.
+            Err(error) => match fails_all(error) {
+                Some(error) => return all_fail(error),
+                None => return ids.iter().map(|id| self.thread(id)).collect(),
+            },
         };
         let chosen: Vec<Vec<(Folder, u32)>> = copies
             .iter()

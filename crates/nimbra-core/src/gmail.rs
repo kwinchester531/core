@@ -2075,8 +2075,9 @@ impl Client {
 
     /// `thread` for several threads (`Provider::threads`), in batch requests
     /// (`read_batched`): as many in a request as the rate limit's bucket holds, rather than
-    /// a request each. One gone has no messages. Fails for them all as `summaries` does.
-    /// Blocking (network).
+    /// a request each. One gone has no messages. Paused, offline, signed out or rate
+    /// limited, it fails for them all; any other failure, it asks for each thread on its
+    /// own, so only the one that fails does. Blocking (network).
     pub fn threads(&self, ids: &[String]) -> Vec<Result<Vec<Message>>> {
         if ids.iter().any(|id| !is_id(id)) {
             return ids.iter().map(|id| self.thread(id)).collect();
@@ -2096,10 +2097,11 @@ impl Client {
                 .into_iter()
                 .map(|thread| Ok(thread.map_or_else(Vec::new, |t| self.messages_of(&t))))
                 .collect(),
-            Err(error) => {
+            Err(error) if every_thread_waits(&error) => {
                 let mut errors = Errors::new(error);
                 ids.iter().map(|_| Err(errors.next())).collect()
             }
+            Err(_) => ids.iter().map(|id| self.thread(id)).collect(),
         }
     }
 
@@ -3783,6 +3785,12 @@ fn note_slow_down(code: u16, body: &str, asked: Option<Duration>) {
         ),
         None => eprintln!("nimbra: Gmail asked to slow down ({code}, {reason})"),
     }
+}
+
+/// Whether a failure is the account's or the connection's (paused, offline, signed out,
+/// the rate limit) rather than one thread's: the fill then waits for every thread.
+fn every_thread_waits(error: &anyhow::Error) -> bool {
+    error.is::<crate::quota::Held>() || error.is::<SignedOut>() || retry_later(error)
 }
 
 /// A readable error from Gmail's error body.
@@ -7240,6 +7248,64 @@ mod tests {
             .filter(|a| a.path.starts_with("/batch/"))
             .count();
         assert_eq!(batches, 1);
+    }
+
+    /// A thread Gmail cannot give fails on its own: the others in its batch are asked for
+    /// one by one and come, rather than failing with it.
+    #[test]
+    fn one_thread_gmail_cannot_give_fails_alone() {
+        use crate::fetching::serve::{Reply, Server};
+        crate::testing::keychain_in_memory();
+        let server = Server::start(&["oauth2.googleapis.com", "gmail.googleapis.com"]);
+        let thread = |id: &str| {
+            serde_json::json!({"id": id, "messages": [{"id": format!("{id}m"), "threadId": id,
+            "labelIds": ["INBOX"], "internalDate": "1000", "snippet": "Hi",
+            "payload": {"mimeType": "text/plain", "headers": [
+                {"name": "From", "value": "Ana <ana@example.com>"},
+                {"name": "Subject", "value": "Plans"},
+            ], "body": {"data": "SGVsbG8"}}}]})
+        };
+        let bad = r#"{"error":{"code":400,"message":"Invalid id"}}"#;
+        let part = |n: usize, status: &str, body: String| {
+            format!(
+                "--b\r\nContent-Type: application/http\r\nContent-ID: <response-item{n}>\r\n\r\n\
+                 HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\r\n{body}\r\n"
+            )
+        };
+        let answer = format!(
+            "{}{}{}--b--\r\n",
+            part(0, "200 OK", thread("t1").to_string()),
+            part(1, "400 Bad Request", bad.into()),
+            part(2, "200 OK", thread("t3").to_string()),
+        );
+        server.handle(move |asked| {
+            let path = asked.path.as_str();
+            Some(if path == "/token" {
+                Reply::json(
+                    200,
+                    &serde_json::json!({"access_token": "fresh", "expires_in": 3600}),
+                )
+            } else if path.starts_with("/batch/") {
+                Reply {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "multipart/mixed; boundary=b".into())],
+                    body: answer.clone().into_bytes(),
+                }
+            } else if path.starts_with("/gmail/v1/users/me/threads/t2") {
+                Reply::json(400, &serde_json::from_str(bad).unwrap())
+            } else {
+                let id = path.trim_start_matches("/gmail/v1/users/me/threads/");
+                let id = id.split('?').next().unwrap_or_default();
+                Reply::json(200, &thread(id))
+            })
+        });
+        let client = Client::new(Config::new("id", None).unwrap(), "r".into(), "a".into());
+        let ids = ["t1", "t2", "t3"].map(String::from);
+        let threads = client.threads(&ids);
+        assert_eq!(threads.len(), 3);
+        assert_eq!(threads[0].as_ref().unwrap()[0].key, "t1m");
+        assert!(threads[1].is_err());
+        assert_eq!(threads[2].as_ref().unwrap()[0].key, "t3m");
     }
 
     #[test]
