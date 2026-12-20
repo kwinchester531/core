@@ -138,8 +138,10 @@ impl Mailboxes {
     /// With the mailboxes chosen in Settings doing their jobs (`settings::Mailboxes`): each
     /// takes its role from the one the server gave it to, which is a label from then on. One
     /// that is not here (any more), has a role of its own or holds the account's own
-    /// (`home`) leaves the server's.
+    /// (`home`) leaves the server's, even once a chosen one took that role from it: Empty
+    /// Trash would wipe the inbox or the archive chosen as Trash or Spam.
     pub(crate) fn choose(&mut self, chosen: &crate::settings::Mailboxes) {
+        let free: Vec<bool> = self.all.iter().map(|m| m.role.is_none()).collect();
         for wanted in crate::settings::Mailboxes::ROLES {
             let Some(id) = chosen
                 .get(wanted)
@@ -155,6 +157,9 @@ impl Mailboxes {
             else {
                 continue;
             };
+            if !free[at] {
+                continue;
+            }
             let role = role_name(wanted);
             for mailbox in self.all.iter_mut() {
                 if mailbox.role.as_deref() == Some(role) {

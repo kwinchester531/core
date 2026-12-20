@@ -579,7 +579,7 @@ pub struct Client {
     archive_label: Option<String>,
     /// Threads Done gave `archive_label` that did not have it before, for Undo (and Move to
     /// Inbox) to take it off again; one that had it keeps it, as Gmail's own Move to Inbox
-    /// keeps labels. Memory only.
+    /// keeps labels. Kept in memory only: after a restart, Undo leaves the label on.
     done_labelled: Mutex<std::collections::HashSet<String>>,
     /// Changes asked of Gmail, so that what was listed before one is known to be old.
     writes: AtomicU64,

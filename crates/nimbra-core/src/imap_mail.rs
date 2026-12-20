@@ -1858,7 +1858,8 @@ pub struct Client {
     /// The folders chosen in Settings for Archive, Trash and the rest (`chosen_roles`).
     mailboxes: crate::settings::Mailboxes,
     /// On Gmail's servers, the threads (or message rows) Done gave the chosen archive label
-    /// that did not have it before, for Undo (`gmail_archive`).
+    /// that did not have it before, for Undo (`gmail_archive`). Kept in memory only: after a
+    /// restart, Undo leaves the label on.
     done_labelled: Mutex<HashSet<String>>,
     /// The Message-IDs of the drafts last saved, by the id each was saved under: the server
     /// may give one a new UID by itself before the index has it (`remove_draft`).
@@ -9562,14 +9563,17 @@ fn folder_role(
 /// The account's own folders with those chosen in Settings (`settings::Mailboxes`) doing
 /// their roles: a chosen folder takes its role from the one the server marked, which is a
 /// label from then on. One that is not listed (renamed or deleted on the server since), or
-/// that already does another job (the inbox, Trash...), leaves the server's own. On Proton
-/// Mail Bridge (`proton`) only one of its folders can: its labels are copies beside a
-/// message's one folder (`is_bridge_label`), never a place to move mail to.
+/// that the server gave a job (the inbox, Sent, Trash...), leaves the server's own, even
+/// once a chosen folder took that job from it: Empty Trash would wipe the inbox or the
+/// archive chosen as Trash or Spam. On Proton Mail Bridge (`proton`) only one of its
+/// folders can: its labels are copies beside a message's one folder (`is_bridge_label`),
+/// never a place to move mail to.
 fn chosen_roles(
     mut folders: Vec<Folder>,
     chosen: &crate::settings::Mailboxes,
     proton: bool,
 ) -> Vec<Folder> {
+    let free: Vec<bool> = folders.iter().map(|f| f.role == Role::Label).collect();
     for wanted in crate::settings::Mailboxes::ROLES {
         let Some(label) = chosen.get(wanted) else {
             continue;
@@ -9583,6 +9587,9 @@ fn chosen_roles(
         }) else {
             continue;
         };
+        if !free[at] {
+            continue;
+        }
         for folder in folders
             .iter_mut()
             .filter(|f| f.shared.is_none() && f.role == role)
@@ -12563,6 +12570,34 @@ mod tests {
             roles,
             [Role::Archive, Role::Label, Role::Label, Role::Trash]
         );
+    }
+
+    /// A folder the server gave a job never takes another, not even once a folder chosen
+    /// in Settings took its job: Empty Trash would wipe the archive chosen as Trash.
+    #[test]
+    fn a_folder_with_a_job_of_the_servers_is_never_chosen_as_trash_or_spam() {
+        let mut chosen = crate::settings::Mailboxes::default();
+        chosen.set(crate::mail::Role::Archive, Some(&label_id("Old mail")));
+        chosen.set(crate::mail::Role::Trash, Some(&label_id("Archive")));
+        chosen.set(crate::mail::Role::Spam, Some(&label_id("INBOX")));
+        let folders = chosen_roles(
+            vec![
+                folder("INBOX", Role::Inbox),
+                folder("Archive", Role::Archive),
+                folder("Trash", Role::Trash),
+                folder("Junk", Role::Junk),
+                folder("Old mail", Role::Label),
+            ],
+            &chosen,
+            false,
+        );
+        let role = |name: &str| folders.iter().find(|f| f.name == name).unwrap().role;
+        assert_eq!(role("Old mail"), Role::Archive);
+        // The server's Archive is a label now, never Trash; the inbox is never Spam.
+        assert_eq!(role("Archive"), Role::Label);
+        assert_eq!(role("Trash"), Role::Trash);
+        assert_eq!(role("INBOX"), Role::Inbox);
+        assert_eq!(role("Junk"), Role::Junk);
     }
 
     fn folder(name: &str, role: Role) -> Folder {

@@ -372,6 +372,23 @@ fn a_mailbox_chosen_in_settings_takes_its_role_from_the_servers() {
 }
 
 #[test]
+fn a_mailbox_with_a_role_of_the_servers_is_never_chosen_as_trash() {
+    let mut chosen = crate::settings::Mailboxes::default();
+    chosen.set(crate::mail::Role::Archive, Some("jmap-old"));
+    chosen.set(crate::mail::Role::Trash, Some("jmap-a"));
+    let mut mailboxes = boxes(json!([
+        { "id": "i", "name": "Inbox", "role": "inbox" },
+        { "id": "a", "name": "Archive", "role": "archive" },
+        { "id": "t", "name": "Trash", "role": "trash" },
+        { "id": "old", "name": "Old mail" },
+    ]));
+    mailboxes.choose(&chosen);
+    assert_eq!(mailboxes.label_of("old").as_deref(), Some("ARCHIVE"));
+    // The server's Archive is a label now, and Empty Trash never empties it.
+    assert_eq!(mailboxes.mailbox_of("TRASH"), Some("t"));
+}
+
+#[test]
 fn roles_are_system_labels_and_other_mailboxes_labels() {
     let mailboxes = boxes(json!([
         { "id": "i", "name": "Inbox", "role": "inbox" },

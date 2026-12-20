@@ -1488,9 +1488,9 @@ impl Provider for Client {
         self.all_labels()
     }
 
-    /// Only where the server keeps each message in one mailbox (`maxMailboxesPerEmail` 1):
-    /// Fastmail and most servers take several, so labels are labels. Not blocking: false
-    /// before the session is known.
+    /// The mailboxes doing Archive, Trash and the rest, as last fetched (`mapping::
+    /// Mailboxes::role_folders`). Not blocking: none before the mailboxes are known, and
+    /// none for a shared account's client.
     fn role_folders(&self) -> Vec<(crate::mail::Role, Label)> {
         let Some((_, mailboxes)) = self.mailboxes.lock().unwrap().clone() else {
             return Vec::new();
@@ -1501,6 +1501,9 @@ impl Provider for Client {
         mailboxes.role_folders()
     }
 
+    /// Only where the server keeps each message in one mailbox (`maxMailboxesPerEmail` 1):
+    /// Fastmail and most servers take several, so labels are labels. Not blocking: false
+    /// before the session is known.
     fn folders_only(&self) -> bool {
         self.session
             .lock()
