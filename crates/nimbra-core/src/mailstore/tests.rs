@@ -1100,7 +1100,7 @@ fn the_fill_keeps_every_threads_messages_newest_first_after_the_rows() {
     assert!(db.typed("Body", 30).unwrap().is_empty());
     // Then the messages, the newest threads' first.
     assert_eq!(backfill_step(&*fake, &db).unwrap(), Step::More);
-    assert_eq!(db.counts().unwrap(), (25, backfill::THREADS_A_STEP as u64));
+    assert_eq!(db.counts().unwrap(), (25, fake.fill_threads() as u64));
     assert!(db.thread("t0").unwrap().unwrap().loaded);
     assert!(!db.thread("t24").unwrap().unwrap().loaded);
     // One gone from the server meanwhile is passed over; offline, the step waits.
@@ -1110,7 +1110,7 @@ fn the_fill_keeps_every_threads_messages_newest_first_after_the_rows() {
     locked(&fake.empty_threads).push("t23".into());
     fake.offline.store(true, Ordering::SeqCst);
     assert!(backfill_step(&*fake, &db).is_err());
-    assert_eq!(db.counts().unwrap().1, backfill::THREADS_A_STEP as u64);
+    assert_eq!(db.counts().unwrap().1, fake.fill_threads() as u64);
     fake.offline.store(false, Ordering::SeqCst);
     while backfill_step(&*fake, &db).unwrap() == Step::More {}
     assert_eq!(db.counts().unwrap(), (25, 23));

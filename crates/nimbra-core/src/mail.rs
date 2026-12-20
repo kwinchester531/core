@@ -2679,6 +2679,30 @@ pub trait Provider: Send + Sync {
     }
     /// A thread's messages, oldest first.
     fn thread(&self, id: &str) -> Result<Vec<Message>>;
+    /// `thread` for each of several threads, for the background fill (`mailstore::Backfill`):
+    /// a result for each id, in order, or for the first few, up to and with one that
+    /// failed. Servers that fetch many messages in a request (IMAP) do; the others ask for
+    /// each thread on its own, stopping at a failure. Blocking (network).
+    fn threads(&self, ids: &[String]) -> Vec<Result<Vec<Message>>> {
+        let mut all = Vec::new();
+        for id in ids {
+            let thread = crate::quota::go_on()
+                .map_err(anyhow::Error::from)
+                .and_then(|()| self.thread(id));
+            let failed = thread.is_err();
+            all.push(thread);
+            if failed {
+                break;
+            }
+        }
+        all
+    }
+    /// How many threads one step of the background fill fetches the messages of
+    /// (`threads`): more where they come in a few requests whatever their number (IMAP).
+    /// Not blocking.
+    fn fill_threads(&self) -> usize {
+        10
+    }
     /// An attachment's content; with `ORIGINAL`, the whole message as it arrived.
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>>;
     /// Archives, trashes, stars, marks read… a thread; given a message row's id

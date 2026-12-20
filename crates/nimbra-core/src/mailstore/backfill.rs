@@ -114,9 +114,6 @@ pub enum Step {
     Done,
 }
 
-/// Threads whose messages one step of the fill fetches, once All Mail's rows are kept.
-pub(crate) const THREADS_A_STEP: usize = 10;
-
 /// How far the fill is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Progress {
@@ -219,17 +216,19 @@ fn step(
     background(&mut || keep_messages(client, db, passed))
 }
 
-/// Fetches and keeps the messages of the newest `THREADS_A_STEP` threads kept without them
-/// (those in `passed` aside). A thread that changed while its messages were on their way
-/// is left for a later step; one whose messages cannot be had joins `passed`. `Done` when
-/// none is left, or none of them could be had.
+/// Fetches and keeps the messages of the newest threads kept without them, as many as the
+/// provider fetches in a step (`Provider::fill_threads`), those in `passed` aside. A
+/// thread that changed while its messages were on their way is left for a later step; one
+/// whose messages cannot be had joins `passed`. `Done` when none is left, or none of them
+/// could be had.
 fn keep_messages(
     client: &mail::Client,
     db: &MailStore,
     passed: &mut HashSet<String>,
 ) -> Result<Step> {
+    let step = client.fill_threads().max(1);
     let wanted = {
-        let most = (passed.len() + THREADS_A_STEP) as i64;
+        let most = (passed.len() + step) as i64;
         db.read(move |db| {
             let mut statement = db.prepare_cached(&format!(
                 "SELECT t.id FROM threads t
@@ -247,20 +246,26 @@ fn keep_messages(
     let wanted: Vec<String> = wanted
         .into_iter()
         .filter(|id| !passed.contains(id))
-        .take(THREADS_A_STEP)
+        .take(step)
         .collect();
     if wanted.is_empty() {
         return Ok(Step::Done);
     }
-    // Every one passed over: none left that can be had (until a later run).
-    let mut all_passed = true;
-    for id in wanted {
-        crate::quota::go_on()?;
-        // As listed now: kept only if still so once its messages are here.
-        let Some(before) = db.thread(&id)? else {
+    crate::quota::go_on()?;
+    // As listed now: each kept only if still so once its messages are here.
+    let mut before = Vec::new();
+    for id in &wanted {
+        before.push(db.thread(id)?);
+    }
+    let fetched = client.threads(&wanted);
+    // Every one passed over: none left that can be had (until a later run). Those the
+    // provider stopped short of are asked for in the next step.
+    let mut all_passed = fetched.len() == wanted.len();
+    for ((id, before), messages) in wanted.into_iter().zip(before).zip(fetched) {
+        let Some(before) = before else {
             continue;
         };
-        let messages = match client.thread(&id) {
+        let messages = match messages {
             Ok(messages) if !messages.is_empty() => messages,
             // Offline, signed out, the rate limit, a pause: the step stops, to go on later.
             Err(error) if waits(&error) => return Err(error),

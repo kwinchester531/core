@@ -762,6 +762,16 @@ impl<P: Provider> Provider for Learning<P> {
         self.contacts.learn(&thread_mets(&messages));
         Ok(messages)
     }
+    fn threads(&self, ids: &[String]) -> Vec<Result<Vec<Message>>> {
+        let threads = self.inner.threads(ids);
+        for messages in threads.iter().flatten() {
+            self.contacts.learn(&thread_mets(messages));
+        }
+        threads
+    }
+    fn fill_threads(&self) -> usize {
+        self.inner.fill_threads()
+    }
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
         self.inner.download(message_id, attachment_id)
     }
