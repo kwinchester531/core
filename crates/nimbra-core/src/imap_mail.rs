@@ -6811,6 +6811,13 @@ impl Provider for Client {
                     let mut errors = crate::mail::Errors::new(error);
                     return ids.iter().map(|_| Err(errors.next())).collect();
                 }
+                // The server's limit on what an account downloads (Gmail's "command or
+                // bandwidth limits", answered without ending the connection): the fill
+                // waits rather than asks for each message alone.
+                Err(error) if limited(&error) => {
+                    let mut errors = crate::mail::Errors::new(error.context(RateLimited));
+                    return ids.iter().map(|_| Err(errors.next())).collect();
+                }
                 // A message the server could not give with the others: each one by one.
                 Err(_) => {}
             }
