@@ -461,7 +461,7 @@ impl MailStore {
                 tx.execute_batch(
                     "DELETE FROM search; DELETE FROM members; DELETE FROM contents;
                      DELETE FROM threads; DELETE FROM mailboxes; DELETE FROM listed;
-                     DELETE FROM state WHERE key NOT IN ('imported', 'window');",
+                     DELETE FROM state WHERE key NOT IN ('imported', 'window', 'fill_bytes');",
                 )?;
                 Ok(())
             });
@@ -814,6 +814,17 @@ impl MailStore {
 
     /// How long mail is kept on the device (the setting "Keep mail on this Mac for").
     /// Blocking (disk).
+    /// What the background fill downloaded (`Provider::downloaded`), in bytes by hour
+    /// (hours since 1970), for its daily budget (`Pace::daily_bytes`). Kept through a clear,
+    /// so mail downloaded again counts too. Blocking (disk).
+    pub(crate) fn fill_bytes(&self) -> Result<Vec<(u64, u64)>> {
+        self.read(|db| Ok(get_value(db, FILL_BYTES)?.unwrap_or_default()))
+    }
+
+    pub(crate) fn set_fill_bytes(&self, by_hour: Vec<(u64, u64)>) -> Result<()> {
+        self.write(move |tx| set_value(tx, FILL_BYTES, &by_hour))
+    }
+
     pub fn window(&self) -> Result<Window> {
         self.read(window_of)
     }
@@ -854,6 +865,8 @@ impl MailStore {
 
 /// The state key of the window.
 const WINDOW: &str = "window";
+/// The state key of what the fill downloaded (`MailStore::fill_bytes`).
+const FILL_BYTES: &str = "fill_bytes";
 /// A cursor past the window: the server's page token after it (`page`).
 pub(crate) const PAST_WINDOW: &str = "past:";
 /// Drafts are kept whatever their age.
