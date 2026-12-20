@@ -1013,6 +1013,9 @@ pub struct Client {
     /// The mailboxes, as last fetched (`mapping::Mailboxes`), with the generation of the
     /// fetch that brought them (`mailbox_generation`).
     mailboxes: Mutex<Option<(u64, Arc<mapping::Mailboxes>)>>,
+    /// The mailboxes chosen in Settings for Archive, Trash and the rest
+    /// (`mapping::Mailboxes::choose`). None chosen for a shared account's client.
+    chosen: crate::settings::Mailboxes,
     /// Counts each start of a `Mailbox/get` and each time the mailboxes are forgotten, so a
     /// list fetched before a change is never taken for one fetched after it
     /// (`fresh_mailboxes`).
@@ -1060,6 +1063,7 @@ impl Client {
             revoked: Mutex::default(),
             read_ahead: Mutex::default(),
             mailboxes: Mutex::new(None),
+            chosen: crate::settings::Mailboxes::default(),
             mailbox_generation: AtomicU64::new(0),
             mailbox_state: Mutex::new(None),
             identities: Mutex::new(None),
@@ -1071,6 +1075,13 @@ impl Client {
             watch: Arc::default(),
             query_pages: Mutex::default(),
         }
+    }
+
+    /// With the mailboxes chosen in Settings for Archive, Trash and the rest doing those
+    /// jobs (`mapping::Mailboxes::choose`).
+    pub fn with_mailboxes(mut self, mailboxes: crate::settings::Mailboxes) -> Self {
+        self.chosen = mailboxes;
+        self
     }
 
     /// The session, fetched the first time (and again after the server said it changed).
@@ -1480,6 +1491,16 @@ impl Provider for Client {
     /// Only where the server keeps each message in one mailbox (`maxMailboxesPerEmail` 1):
     /// Fastmail and most servers take several, so labels are labels. Not blocking: false
     /// before the session is known.
+    fn role_folders(&self) -> Vec<(crate::mail::Role, Label)> {
+        let Some((_, mailboxes)) = self.mailboxes.lock().unwrap().clone() else {
+            return Vec::new();
+        };
+        if self.scope.is_some() {
+            return Vec::new();
+        }
+        mailboxes.role_folders()
+    }
+
     fn folders_only(&self) -> bool {
         self.session
             .lock()
