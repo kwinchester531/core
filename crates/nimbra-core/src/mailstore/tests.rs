@@ -1121,6 +1121,42 @@ fn the_fill_keeps_every_threads_messages_newest_first_after_the_rows() {
 }
 
 #[test]
+fn a_fill_job_waits_once_the_days_budget_is_used_and_keeps_what_it_used() {
+    let db = MailStore::temp();
+    let fake = inbox(30);
+    let pace = Pace {
+        pause: Duration::from_millis(1),
+        longest_wait: Duration::from_millis(5),
+        // A thousand bytes a thread: five threads' worth (one step of ten goes past it).
+        daily_bytes: Some(5_000),
+    };
+    db.set_window(Window::Everything).unwrap();
+    let job = Backfill::start(fake.clone(), db.clone(), pace);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while db.counts().unwrap().1 < 10 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    // One step, then it waits for the day to go by.
+    assert_eq!(db.counts().unwrap(), (30, 10));
+    assert!(job.progress().running && !job.progress().done);
+    job.stop();
+    let used: u64 = db
+        .fill_bytes()
+        .unwrap()
+        .iter()
+        .map(|(_, bytes)| bytes)
+        .sum();
+    assert_eq!(used, 10_000);
+    // A job started again (Nimbra opened again) waits too.
+    let again = Backfill::start(fake.clone(), db.clone(), pace);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(db.counts().unwrap(), (30, 10));
+    again.stop();
+    remove_db(&db);
+}
+
+#[test]
 fn a_fill_job_runs_on_its_own_and_stops_when_told() {
     let db = MailStore::temp();
     let fake = inbox(200);
@@ -1128,6 +1164,7 @@ fn a_fill_job_runs_on_its_own_and_stops_when_told() {
     let pace = Pace {
         pause: Duration::from_millis(1),
         longest_wait: Duration::from_millis(5),
+        daily_bytes: None,
     };
     db.set_window(Window::Everything).unwrap();
     let job = Backfill::start(client, db.clone(), pace);

@@ -772,6 +772,9 @@ impl<P: Provider> Provider for Learning<P> {
     fn fill_threads(&self) -> usize {
         self.inner.fill_threads()
     }
+    fn downloaded(&self) -> u64 {
+        self.inner.downloaded()
+    }
     fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
         self.inner.download(message_id, attachment_id)
     }

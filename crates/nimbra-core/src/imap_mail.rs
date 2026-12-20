@@ -1711,8 +1711,9 @@ impl<S: Read + Write> Fetcher<'_, S> {
         let mut parts: Vec<Vec<u32>> = Vec::new();
         let mut bytes = 0;
         for (uid, size) in sizes {
+            // Past the budget: left for `raw`, one by one; smaller ones still fit.
             if size > *budget {
-                break;
+                continue;
             }
             *budget -= size;
             if parts.is_empty() || bytes + size > RAWS_AT_ONCE {
@@ -1858,6 +1859,8 @@ pub struct Client {
     /// found again, or `None` when it was looked for and not found. Memory only.
     moved: Mutex<HashMap<String, Option<String>>>,
     writes: AtomicU64,
+    /// Bytes of messages fetched whole so far (`Provider::downloaded`).
+    downloaded: AtomicU64,
     /// Shared with the IDLE thread.
     watch: Arc<Watch>,
     /// The changes the IDLE connection had announced when the inbox was last looked at
@@ -2125,6 +2128,7 @@ impl Client {
             raw: Mutex::new(VecDeque::new()),
             moved: Mutex::default(),
             writes: AtomicU64::new(0),
+            downloaded: AtomicU64::new(0),
             watch: Arc::default(),
             inbox_heard: Mutex::new(None),
             inbox_retry: Mutex::new(false),
@@ -5833,6 +5837,8 @@ impl Client {
                     ))
                 })
         })?;
+        self.downloaded
+            .fetch_add(raw.len() as u64, Ordering::Relaxed);
         let raw = Arc::new(raw);
         keep_raw(&mut self.raw.lock().unwrap(), key, raw.clone());
         Ok(raw)
@@ -6338,6 +6344,10 @@ impl Provider for Client {
         self.writes.load(Ordering::Relaxed)
     }
 
+    fn downloaded(&self) -> u64 {
+        self.downloaded.load(Ordering::Relaxed)
+    }
+
     fn forget_rows(&self) {
         *self.state.lock().unwrap() = State::default();
         self.raw.lock().unwrap().clear();
@@ -6796,11 +6806,11 @@ impl Provider for Client {
                     .raws(&folder.name, validity, &uids, &mut budget)
             });
             match raws {
-                Ok(raws) => {
-                    fetched.extend(raws.into_iter().map(|(uid, raw)| {
-                        (message_key(&folder.name, validity, uid), Arc::new(raw))
-                    }))
-                }
+                Ok(raws) => fetched.extend(raws.into_iter().map(|(uid, raw)| {
+                    self.downloaded
+                        .fetch_add(raw.len() as u64, Ordering::Relaxed);
+                    (message_key(&folder.name, validity, uid), Arc::new(raw))
+                })),
                 // Paused, offline, signed out, the rate limit: every thread waits.
                 Err(error)
                     if error.is::<crate::quota::Held>()

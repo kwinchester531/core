@@ -2502,6 +2502,11 @@ pub trait Provider: Send + Sync {
     }
     /// Changes asked for so far, so that what was listed before one is known to be old.
     fn writes(&self) -> u64;
+    /// Bytes of messages fetched whole so far (IMAP's), for the background fill's daily
+    /// budget (`mailstore::Pace::daily_bytes`). 0 where none is counted. Not blocking.
+    fn downloaded(&self) -> u64 {
+        0
+    }
     /// Forgets the list rows kept in memory.
     fn forget_rows(&self);
     /// Takes up the rows kept in the account's store, and keeps them there from now on.
