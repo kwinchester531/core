@@ -6793,6 +6793,8 @@ impl Provider for Client {
         if crate::quota::current() != crate::quota::Priority::Background {
             return ids.iter().map(|id| self.thread(id)).collect();
         }
+        let began = Instant::now();
+        let before = self.downloaded.load(Ordering::Relaxed);
         let all_fail = |error: anyhow::Error| {
             let mut errors = crate::mail::Errors::new(error);
             ids.iter().map(|_| Err(errors.next())).collect()
@@ -6940,14 +6942,25 @@ impl Provider for Client {
                 }
             }
         }
-        copies
+        let together = self.downloaded.load(Ordering::Relaxed) - before;
+        let at = began.elapsed().as_secs_f32();
+        let read = copies
             .into_iter()
             .take(taken)
             .map(|copies| match copies {
                 Some(copies) => self.read_copies_from(copies, &mut fetched),
                 None => Err(anyhow!("unexpected thread id")),
             })
-            .collect()
+            .collect();
+        eprintln!(
+            "nimbra: older mail (timing): {taken}/{} conversations ({} without large files); together {:.1} MB {at:.1} s; one by one {:.1} MB; total {:.1} s",
+            ids.len(),
+            slims.len(),
+            together as f32 / 1e6,
+            (self.downloaded.load(Ordering::Relaxed) - before - together) as f32 / 1e6,
+            began.elapsed().as_secs_f32()
+        );
+        read
     }
 
     fn fill_threads(&self) -> usize {

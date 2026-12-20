@@ -593,6 +593,7 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, adapt
             stage = now.stage();
         }
         let took = started.elapsed();
+        eprintln!("nimbra: older mail (timing): step {:.1} s, then waits {:.1} s", took.as_secs_f32(), match &step { Ok(Step::More) => page_pause(pace, adaptive, took).as_secs_f32(), _ => -1.0 });
         if took >= SLOW_STEP {
             eprintln!(
                 "nimbra: older mail: a step took {} s ({})",
