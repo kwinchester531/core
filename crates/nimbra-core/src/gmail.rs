@@ -600,6 +600,15 @@ pub struct Client {
     quota: Arc<crate::quota::Quota>,
     /// When each label was last counted (`Provider::count_clock`).
     clock: crate::listing::CountClock,
+    /// The account's people (`Provider::sort_with`), for checking what Gmail put in the
+    /// inbox's People (`recheck`).
+    contacts: std::sync::OnceLock<Arc<crate::contacts::Contacts>>,
+    /// Whether the account's inbox categories are on (`Provider::sort_inbox`).
+    recheck_on: std::sync::atomic::AtomicBool,
+    /// The threads already checked, each at its number of messages (`checked_key`), so a
+    /// thread the user put back is left there: kept in the account's store (`RECHECKED`),
+    /// read the first time it is needed.
+    rechecked: Mutex<Option<Vec<String>>>,
 }
 
 impl Client {
@@ -623,6 +632,11 @@ impl Client {
             fetching: Mutex::new(HashSet::new()),
             fetched: Condvar::new(),
             clock: crate::listing::CountClock::default(),
+            contacts: std::sync::OnceLock::new(),
+            // Gmail's accounts have their categories on unless the user turned them off
+            // (`Settings::categories`, `with_categories`).
+            recheck_on: std::sync::atomic::AtomicBool::new(true),
+            rechecked: Mutex::new(None),
         }
     }
 
@@ -630,6 +644,13 @@ impl Client {
     /// waits at most until then, and none starts after. Memory only.
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
+        self
+    }
+
+    /// The same connection, with the account's inbox categories on or off
+    /// (`Settings::has_split`): off, what Gmail put in People is left there (`recheck`).
+    pub fn with_categories(self, on: bool) -> Self {
+        self.recheck_on.store(on, Ordering::Relaxed);
         self
     }
 
@@ -1046,6 +1067,7 @@ impl Client {
                 && !version.is_empty()
                 && kept == version
                 && row.senders.len() == row.message_count
+                && !self.unchecked(&row)
             {
                 self.keep_row(&thread.id, &thread.history_id, recipient, &row);
                 rows[k] = Some(row);
@@ -1112,7 +1134,23 @@ impl Client {
         let rows = self.rows.lock().unwrap();
         let (kept, row) = rows.get(&(id.to_string(), recipient))?;
         // Kept before rows knew their senders (blocked senders need them).
-        (*kept == version && row.senders.len() == row.message_count).then(|| row.clone())
+        (*kept == version && row.senders.len() == row.message_count && !self.unchecked(row))
+            .then(|| row.clone())
+    }
+
+    /// A kept row read before rows had their headers' shapes, of a thread `recheck` would
+    /// check: fetched again once, for it to be.
+    fn unchecked(&self, row: &Summary) -> bool {
+        if !self.recheck_on.load(Ordering::Relaxed) || row.shapes.len() == row.message_count {
+            return false;
+        }
+        let has = |l: &str| row.labels.iter().any(|x| x == l);
+        let chosen = self.contacts.get().is_some_and(|c| {
+            row.senders
+                .iter()
+                .any(|s| crate::sorting::Knows::chosen(&**c, s).is_some())
+        });
+        has("INBOX") && (has("CATEGORY_PERSONAL") || chosen)
     }
 
     /// Keeps a row fetched for a thread at `version` (its history id as listed).
@@ -1487,6 +1525,7 @@ impl Client {
         for chunk in ids.chunks(size) {
             rows.extend(self.summaries_batch(chunk, recipient)?);
         }
+        self.recheck(&mut rows);
         Ok(rows)
     }
 
@@ -2459,6 +2498,110 @@ impl Client {
         ))
     }
 
+    /// Puts each inbox thread Gmail filed under People (Primary) that is not from a person
+    /// in the category its mail says (`sorting::category`), on Gmail too, so People means
+    /// the same on every account. A sender the user put in a category goes there from any
+    /// of them. Each thread is checked once at its number of messages (`checked_key`): one
+    /// the user moves back stays. Nothing while the account's categories are off, or for a
+    /// row read without its headers (`shape_of`). Blocking (network).
+    fn recheck(&self, rows: &mut [Option<Summary>]) {
+        if !self.recheck_on.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(contacts) = self.contacts.get() else {
+            return;
+        };
+        let mut moved = false;
+        for row in rows.iter_mut().flatten() {
+            let Some((add, remove)) = recheck_move(row, &**contacts) else {
+                continue;
+            };
+            let key = checked_key(row);
+            if self.was_rechecked(&key) {
+                continue;
+            }
+            let removed: Vec<&str> = remove.iter().map(String::as_str).collect();
+            if self.relabel(&row.id, &[add], &removed).is_err() {
+                continue;
+            }
+            for labels in std::iter::once(&mut row.labels).chain(row.message_labels.iter_mut()) {
+                let had = labels.iter().any(|l| remove.contains(l));
+                labels.retain(|l| !remove.contains(l));
+                if had && !labels.iter().any(|l| l == add) {
+                    labels.push(add.to_string());
+                }
+            }
+            if !row.labels.iter().any(|l| l == add) {
+                row.labels.push(add.to_string());
+            }
+            self.mark_rechecked(key);
+            moved = true;
+        }
+        if moved {
+            self.save_rechecked();
+        }
+    }
+
+    /// Puts the inbox threads from `address` (up to a page of them) in `category` on Gmail.
+    /// Blocking (network).
+    fn move_sender(&self, address: &str, category: crate::sorting::Category) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Page {
+            #[serde(default)]
+            threads: Vec<Id>,
+        }
+        #[derive(Deserialize)]
+        struct Id {
+            id: String,
+        }
+        let address = address.trim().to_lowercase();
+        let plain = address.contains('@')
+            && address
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "@._+-".contains(c));
+        if !plain {
+            bail!("unexpected address");
+        }
+        let query = format!("in:inbox from:{address}");
+        let page: Page = self.send(elsewhere_page_request(&query, None)?, None)?;
+        let add = category.label();
+        let remove: Vec<&str> = CATEGORY_LABELS
+            .iter()
+            .copied()
+            .filter(|l| *l != add)
+            .collect();
+        for thread in page.threads.iter().filter(|t| is_id(&t.id)) {
+            self.relabel(&thread.id, &[add], &remove)?;
+        }
+        Ok(())
+    }
+
+    fn was_rechecked(&self, key: &str) -> bool {
+        let mut rechecked = self.rechecked.lock().unwrap();
+        let list = rechecked.get_or_insert_with(|| {
+            let store = self.rows_kept_in.lock().unwrap().clone();
+            store.and_then(|s| s.load(RECHECKED)).unwrap_or_default()
+        });
+        list.iter().any(|k| k == key)
+    }
+
+    fn mark_rechecked(&self, key: String) {
+        let mut rechecked = self.rechecked.lock().unwrap();
+        let list = rechecked.get_or_insert_with(Vec::new);
+        list.push(key);
+        if list.len() > RECHECKED_KEPT {
+            let extra = list.len() - RECHECKED_KEPT;
+            list.drain(..extra);
+        }
+    }
+
+    fn save_rechecked(&self) {
+        let list = self.rechecked.lock().unwrap().clone().unwrap_or_default();
+        if let Some(store) = self.rows_kept_in.lock().unwrap().clone() {
+            store.save_soon(RECHECKED, list);
+        }
+    }
+
     /// Adds and removes labels on some of a thread's messages (`messages_in`).
     fn modify_messages(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<()> {
         if !ids.iter().all(|id| is_id(id)) {
@@ -3157,6 +3300,23 @@ impl Provider for Client {
     fn keep_listed_in(&self, db: &Arc<MailStore>) {
         Client::keep_listed_in(self, db)
     }
+    fn sort_with(&self, contacts: &Arc<crate::contacts::Contacts>) {
+        let _ = self.contacts.set(contacts.clone());
+    }
+    fn sort_inbox(&self, on: bool) {
+        self.recheck_on.store(on, Ordering::Relaxed);
+    }
+    /// The sender's inbox threads go to the category the user put them in, on Gmail too,
+    /// as `recheck` puts their next ones (the choice itself is kept with the contacts:
+    /// `contacts::Learning`). Back to automatic, they stay where they are.
+    fn choose_category(&self, address: &str, category: Option<crate::sorting::Category>) {
+        let Some(category) = category else {
+            return;
+        };
+        if let Err(error) = self.move_sender(address, category) {
+            eprintln!("nimbra: a sender's threads were not moved to their category: {error:#}");
+        }
+    }
     fn people_page(&self, sent: bool, page: Option<&str>) -> Result<(Vec<Met>, Option<String>)> {
         Client::people_page(self, sent, page)
     }
@@ -3355,9 +3515,23 @@ impl Scope {
             // (A base is never every account's.)
             View::Inbox | View::Every(_) => (labels(&["INBOX"]), None, false),
             View::Primary => (labels(&["INBOX", "CATEGORY_PERSONAL"]), None, false),
-            View::Updates => (labels(&["INBOX", "CATEGORY_UPDATES"]), None, false),
+            View::Updates => (
+                labels(&["INBOX"]),
+                Some("{category:updates category:forums category:social}".to_string()),
+                false,
+            ),
             View::Promotions => (labels(&["INBOX", "CATEGORY_PROMOTIONS"]), None, false),
             View::Social => (labels(&["INBOX", "CATEGORY_SOCIAL"]), None, false),
+            View::Priority => (
+                labels(&["INBOX"]),
+                Some("{category:primary category:updates}".to_string()),
+                false,
+            ),
+            View::Other => (
+                labels(&["INBOX"]),
+                Some("-category:primary -category:updates".to_string()),
+                false,
+            ),
             // Gmail's own search syntax; the client library URL-encodes it.
             View::Search => (Vec::new(), Some(search_query(label_id)?), false),
             View::Label(_) => match label_id.filter(|id| is_label_id(id)) {
@@ -3975,6 +4149,30 @@ const METADATA: &[(&str, &str)] = &[
     ("metadataHeaders", "Delivered-To"),
     // Each message's, for links to it (`Summary::message_ids`).
     ("metadataHeaders", "Message-ID"),
+    // What `sorting::shape` reads (`sorting::SHAPE_HEADERS`), for the inbox's People
+    // to be checked (`Client::recheck`).
+    ("metadataHeaders", "List-Id"),
+    ("metadataHeaders", "List-Post"),
+    ("metadataHeaders", "List-Unsubscribe"),
+    ("metadataHeaders", "List-Unsubscribe-Post"),
+    ("metadataHeaders", "List-Help"),
+    ("metadataHeaders", "Return-Path"),
+    ("metadataHeaders", "Precedence"),
+    ("metadataHeaders", "Auto-Submitted"),
+    ("metadataHeaders", "X-Auto-Response-Suppress"),
+    ("metadataHeaders", "Feedback-ID"),
+    ("metadataHeaders", "X-SES-Outgoing"),
+    ("metadataHeaders", "X-Mailgun-Sid"),
+    ("metadataHeaders", "X-SG-EID"),
+    ("metadataHeaders", "X-MC-User"),
+    ("metadataHeaders", "X-Mandrill-User"),
+    ("metadataHeaders", "X-PM-Message-Id"),
+    ("metadataHeaders", "X-SFMC-Stack"),
+    ("metadataHeaders", "X-MSFBL"),
+    ("metadataHeaders", "X-CSA-Complaints"),
+    ("metadataHeaders", "X-MSYS-API"),
+    ("metadataHeaders", "X-MarketoID"),
+    ("metadataHeaders", "Reply-To"),
     (
         "fields",
         "id,messages(snippet,labelIds,internalDate,payload/headers)",
@@ -4067,8 +4265,18 @@ fn metadata_path(id: &str) -> String {
 
 /// A label `relabel` may add or take off: one of the user's, or a system one that moves a
 /// thread (Inbox, Spam, Trash) or marks it.
+/// Gmail's inbox categories, which a thread is moved between (`Client::recheck`).
+const CATEGORY_LABELS: [&str; 5] = [
+    "CATEGORY_PERSONAL",
+    "CATEGORY_UPDATES",
+    "CATEGORY_FORUMS",
+    "CATEGORY_PROMOTIONS",
+    "CATEGORY_SOCIAL",
+];
+
 fn is_relabel_id(label: &&str) -> bool {
     ["INBOX", "SPAM", "TRASH", "UNREAD", "STARRED", "IMPORTANT"].contains(label)
+        || CATEGORY_LABELS.contains(label)
         || is_label_id(label)
 }
 
@@ -4345,7 +4553,21 @@ fn summary_of(thread: Thread, recipient: bool) -> Summary {
         has_attachments: None,
         has_invite: None,
         people: thread.messages.iter().map(met).collect(),
+        shapes: thread.messages.iter().map(shape_of).collect(),
     }
+}
+
+/// What a message's headers say it is (`sorting::shape`), when they were asked for
+/// (`METADATA`): a row read without them (kept from before) has none, and is not checked.
+fn shape_of(message: &RawMessage) -> Option<crate::sorting::Shape> {
+    let part = message.payload.as_ref()?;
+    // Return-Path is on every message Gmail delivers: without it, the headers were not asked.
+    part.header("Return-Path")?;
+    Some(crate::sorting::shape(
+        |name| part.header(name),
+        &address_of(message.header("From")),
+        message.header("Subject"),
+    ))
 }
 
 /// The Gmail thread a message goes into: a reply's, unless it has none (a reply written
@@ -4405,6 +4627,43 @@ fn is_topic(topic: &str) -> bool {
 
 /// The store record of the list rows.
 const ROWS: &str = "rows";
+
+/// The threads `Client::recheck` checked (`checked_key`), newest last, at most
+/// `RECHECKED_KEPT`.
+const RECHECKED: &str = "rechecked";
+const RECHECKED_KEPT: usize = 5000;
+
+/// A thread as `Client::recheck` checked it: a new message makes it a thread to check again.
+fn checked_key(row: &Summary) -> String {
+    format!("{}:{}", row.id, row.message_count)
+}
+
+/// The labels that put an inbox thread where `Client::recheck` would have it, and those
+/// it takes off: `None` to leave it. Only a thread in the inbox under People (Gmail's
+/// Primary) is checked, unless a sender of it was put in a category by the user.
+fn recheck_move(
+    row: &Summary,
+    knows: &impl crate::sorting::Knows,
+) -> Option<(&'static str, Vec<String>)> {
+    use crate::sorting::Category;
+    let has = |l: &str| row.labels.iter().any(|x| x == l);
+    if !has("INBOX") {
+        return None;
+    }
+    let chosen = row.senders.iter().any(|s| knows.chosen(s).is_some());
+    if !has(Category::Primary.label()) && !chosen {
+        return None;
+    }
+    let category = crate::sorting::category(row, knows);
+    let add = category.label();
+    let remove: Vec<String> = row
+        .labels
+        .iter()
+        .filter(|l| l.starts_with("CATEGORY_") && l.as_str() != add)
+        .cloned()
+        .collect();
+    (!remove.is_empty() || !has(add)).then_some((add, remove))
+}
 /// A row as kept: thread, whether it names the recipient, its history id, and the row.
 type KeptRow = (String, bool, String, Summary);
 
@@ -4820,8 +5079,8 @@ mod tests {
         ids.push("INBOX".into());
         ids.push("bad id/..".into());
         let asked: Vec<&str> = counted(&ids).into_iter().map(String::as_str).collect();
-        // The seven system mailboxes and all thirty labels, no cap; each once.
-        assert_eq!(asked.len(), 7 + 30);
+        // The eight system mailboxes and all thirty labels, no cap; each once.
+        assert_eq!(asked.len(), 8 + 30);
         assert!(asked.contains(&"Label_30"));
         assert!(!asked.contains(&"bad id/.."));
     }
@@ -6098,6 +6357,7 @@ mod tests {
             has_attachments: None,
             has_invite: None,
             people: Vec::new(),
+            shapes: Vec::new(),
         };
         let done = |messages: &[&[&str]]| View::Done.takes(&thread(messages), None);
         assert!(done(&[&["CATEGORY_UPDATES"]]) && done(&[&[]]));
@@ -6232,6 +6492,7 @@ mod tests {
             has_attachments: None,
             has_invite: None,
             people: Vec::new(),
+            shapes: Vec::new(),
         };
         let takes = |view: View, messages: &[&[&str]]| view.takes(&thread(messages), None);
         // A draft moved to Trash keeps its DRAFT label: Gmail's Drafts no longer lists it.
@@ -7533,5 +7794,149 @@ mod tests {
         assert_eq!(message.key, "m1");
         assert_eq!(message.address, "ana@example.com");
         assert!(Provider::message(&client, "t1").is_err());
+    }
+}
+
+#[cfg(test)]
+mod recheck_tests {
+    use super::*;
+    use crate::sorting::{Category, Knows, Shape};
+
+    #[derive(Default)]
+    struct Known {
+        wrote: Vec<&'static str>,
+        chosen: Vec<(&'static str, Category)>,
+    }
+
+    impl Knows for Known {
+        fn is_me(&self, address: &str) -> bool {
+            address == "me@example.com"
+        }
+        fn wrote_to(&self, address: &str) -> bool {
+            self.wrote.contains(&address)
+        }
+        fn chosen(&self, address: &str) -> Option<Category> {
+            self.chosen
+                .iter()
+                .find(|(a, _)| *a == address)
+                .map(|(_, c)| *c)
+        }
+    }
+
+    fn row(labels: &[&str], sender: &str, shape: Option<Shape>) -> Summary {
+        let mut row = crate::testing::Fake::thread("t1", labels, 1);
+        row.senders = vec![sender.to_string()];
+        row.shapes = vec![shape];
+        row.message_labels = vec![labels.iter().map(|l| l.to_string()).collect()];
+        row
+    }
+
+    #[test]
+    fn automated_mail_gmail_put_in_people_goes_to_notifications() {
+        let known = Known::default();
+        let receipt = row(
+            &["INBOX", "CATEGORY_PERSONAL"],
+            "intuit@notices.intuit.com",
+            Some(Shape::Automated),
+        );
+        assert_eq!(
+            recheck_move(&receipt, &known),
+            Some(("CATEGORY_UPDATES", vec!["CATEGORY_PERSONAL".to_string()]))
+        );
+        let news = row(
+            &["INBOX", "CATEGORY_PERSONAL"],
+            "news@paper.example",
+            Some(Shape::Bulk),
+        );
+        assert_eq!(
+            recheck_move(&news, &known).unwrap().0,
+            "CATEGORY_PROMOTIONS"
+        );
+    }
+
+    #[test]
+    fn people_and_unread_headers_and_other_categories_are_left_alone() {
+        let known = Known {
+            wrote: vec!["help@shop.example"],
+            ..Known::default()
+        };
+        // A person.
+        let person = row(
+            &["INBOX", "CATEGORY_PERSONAL"],
+            "ann@example.com",
+            Some(Shape::Plain),
+        );
+        assert_eq!(recheck_move(&person, &known), None);
+        // A system the account corresponds with.
+        let support = row(
+            &["INBOX", "CATEGORY_PERSONAL"],
+            "help@shop.example",
+            Some(Shape::Automated),
+        );
+        assert_eq!(recheck_move(&support, &known), None);
+        // Headers not read (a row kept from before): not judged.
+        let unread = row(&["INBOX", "CATEGORY_PERSONAL"], "x@notices.example", None);
+        assert_eq!(recheck_move(&unread, &known), None);
+        // Gmail's own other categories, and mail outside the inbox, stay as Gmail has them.
+        let updates = row(
+            &["INBOX", "CATEGORY_UPDATES"],
+            "ann@example.com",
+            Some(Shape::Plain),
+        );
+        assert_eq!(recheck_move(&updates, &known), None);
+        let archived = row(
+            &["CATEGORY_PERSONAL"],
+            "x@notices.example",
+            Some(Shape::Automated),
+        );
+        assert_eq!(recheck_move(&archived, &known), None);
+    }
+
+    #[test]
+    fn a_sender_the_user_put_in_a_category_goes_there_from_any() {
+        let known = Known {
+            chosen: vec![
+                ("sales@shop.example", Category::Updates),
+                ("ann@example.com", Category::Primary),
+            ],
+            ..Known::default()
+        };
+        let flow = row(
+            &["INBOX", "CATEGORY_PERSONAL"],
+            "sales@shop.example",
+            Some(Shape::Plain),
+        );
+        assert_eq!(recheck_move(&flow, &known).unwrap().0, "CATEGORY_UPDATES");
+        let ann = row(
+            &["INBOX", "CATEGORY_UPDATES"],
+            "ann@example.com",
+            Some(Shape::Automated),
+        );
+        assert_eq!(
+            recheck_move(&ann, &known),
+            Some(("CATEGORY_PERSONAL", vec!["CATEGORY_UPDATES".to_string()]))
+        );
+    }
+
+    #[test]
+    fn a_thread_is_judged_again_only_with_a_new_message() {
+        let mut thread = row(&["INBOX"], "a@example.com", None);
+        let first = checked_key(&thread);
+        assert_eq!(first, checked_key(&thread));
+        thread.message_count += 1;
+        assert_ne!(first, checked_key(&thread));
+    }
+
+    #[test]
+    fn metadata_asks_for_every_header_the_sorter_reads() {
+        for header in crate::sorting::SHAPE_HEADERS {
+            assert!(METADATA.contains(&("metadataHeaders", header)), "{header}");
+        }
+    }
+
+    #[test]
+    fn categories_can_be_moved_on_gmail() {
+        assert!(is_relabel_id(&"CATEGORY_UPDATES"));
+        assert!(is_relabel_id(&"CATEGORY_PERSONAL"));
     }
 }
