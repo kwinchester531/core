@@ -446,7 +446,6 @@ pub fn answer(
     }
 }
 
-/// Whether `address` is one of `own`, in any case.
 /// Whether `subject` already starts with a reply mark ("Re:", "RE[2]:", "AW:", "SV:"…) or,
 /// for a forward, a forward mark ("Fwd:", "Fw:", "WG:", "TR:"…): it is kept as it is,
 /// so no second one goes in front of it.
@@ -466,6 +465,7 @@ fn marked(subject: &str, forward: bool) -> bool {
     if forward { FORWARD } else { REPLY }.contains(&word.as_str())
 }
 
+/// Whether `address` is one of `own`, in any case.
 fn is_own(own: &[&str], address: &str) -> bool {
     let address = address.trim();
     !address.is_empty() && own.iter().any(|a| a.eq_ignore_ascii_case(address))
