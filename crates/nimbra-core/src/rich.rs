@@ -174,7 +174,10 @@ fn web_addresses(text: &str) -> Vec<Range<usize>> {
         let linked = if scheme > 0 {
             url.len() > scheme
         } else {
-            host_named(&url[4..url.find(['/', '?', '#', ':']).unwrap_or(url.len())])
+            // A `www.` cut to `www` by its trailing dot names no host (and has no byte 4).
+            url.get(4..).is_some_and(|rest| {
+                host_named(&rest[..rest.find(['/', '?', '#', ':']).unwrap_or(rest.len())])
+            })
         };
         if linked {
             found.push(start..start + url.len());
@@ -1333,6 +1336,8 @@ mod tests {
         for text in [
             "node.js, report.pdf, archive.zip, e.g. and v1.2.3",
             "www.nodomain and xwww.nodomain",
+            "Go to www. now, or www.) and (www.), then www.",
+            "WWW.",
             "@handle, me@localhost, pkg@1.2.3, a@b.c and .a@example.com",
             "See https://x.example/@ana@b.example for it",
         ] {

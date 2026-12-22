@@ -18,6 +18,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - Autocrypt: OpenPGP-signed or encrypted mail carries the account's key, and accounts with a key learn other people's keys from their mail. Accounts without a key send and learn nothing.
 - Settings remember which standard (S/MIME or OpenPGP) an account with both chose (`Settings::scheme`, `scheme_of`, `set_scheme_of`), even while neither asks for anything; `protection_of` follows that choice.
 - Key discovery: the recipient's own domain (WKD) when an account with a key writes to someone without one (`openpgp::wkd::discover`), and keys.openpgp.org only when asked (`openpgp::wkd::search_keyserver`).
+- Email addresses, `www.` addresses and bare domains with a common ending (`google.com`) written as text in mail become links (`rich::from_text`, the HTML blocks and the email's own view), as `mailto:` and `https://`. Endings that are also file types (`.zip`, `.md`) and look-alikes (`node.js`, `v1.2.3`, `e.g.`) stay text. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ### Changed
 - OpenPGP mail without integrity protection is refused (shown locked) rather than shown.
