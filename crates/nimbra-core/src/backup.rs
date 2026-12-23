@@ -287,7 +287,8 @@ pub struct AccountBackup {
     /// choice alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inbox_categories: Option<crate::settings::CategoryStyle>,
-    /// Whether it notifies only for important mail (`Settings::important_only`).
+    /// Whether it notifies only for important mail (`Settings::important_only`). Written only
+    /// when on: a phone, which has no such setting, never turns it off on a Mac.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub important_only: Option<bool>,
     /// Its signatures, shared ones too. Their ids hold only within the file.
@@ -619,7 +620,7 @@ pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> 
                     .collect(),
                 mailboxes: account.mailboxes.clone(),
                 inbox_categories: settings.inbox_categories.get(id).copied(),
-                important_only: Some(settings.important_only.contains(id)),
+                important_only: settings.important_only.contains(id).then_some(true),
                 signatures: settings
                     .signatures
                     .iter()

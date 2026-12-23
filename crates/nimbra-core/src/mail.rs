@@ -2697,9 +2697,10 @@ pub trait Provider: Send + Sync {
     /// (`sorting::sort`), where the server has no categories of its own (IMAP, JMAP). The
     /// default does nothing.
     fn sort_with(&self, _contacts: &std::sync::Arc<crate::contacts::Contacts>) {}
-    /// Whether the account's Split Inbox is on (`Settings::has_split`), for a provider whose
-    /// categories cost requests to list and count (JMAP: inbox pages read and sorted here).
-    /// The default does nothing.
+    /// Whether the account's Split Inbox is on (`Settings::has_split`): off until told, and
+    /// only then does a provider do what costs requests or changes mail for it. JMAP reads
+    /// and sorts inbox pages, IMAP reads the headers of an inbox indexed before again, and
+    /// Gmail moves automated mail out of its Primary. The default does nothing.
     fn sort_inbox(&self, _on: bool) {}
     /// The Split Inbox category the user put a sender in (bare address), if any.
     fn chosen_category(&self, _address: &str) -> Option<crate::sorting::Category> {

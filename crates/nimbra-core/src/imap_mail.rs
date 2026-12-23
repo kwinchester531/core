@@ -2187,6 +2187,9 @@ pub struct Client {
     /// What the account knows of people, to sort the inbox into the Split Inbox
     /// (`Provider::sort_with`).
     contacts: std::sync::OnceLock<Arc<crate::contacts::Contacts>>,
+    /// Whether its inbox categories are on (`Provider::sort_inbox`): only then are the
+    /// headers of an inbox indexed before read again (`reshape`, `resort`).
+    split: std::sync::atomic::AtomicBool,
     /// Each unread inbox thread's category labels and its inbox copies' `fingerprint`, as
     /// sorted at the contacts' `Contacts::generation` (`category_counts`).
     categorised: Mutex<Categorised>,
@@ -2439,6 +2442,7 @@ impl Client {
             done_labelled: Mutex::default(),
             saved_drafts: Mutex::default(),
             contacts: std::sync::OnceLock::new(),
+            split: std::sync::atomic::AtomicBool::new(false),
             categorised: Mutex::default(),
         }
     }
@@ -2450,12 +2454,12 @@ impl Client {
         self
     }
 
-    /// Once a kept index is read and the inbox sorts (`sort_with`), when another
+    /// Once a kept index is read and the inbox sorts (`sort_with`, `sort_inbox`), when another
     /// `sorting::VERSION` sorted it: its messages' shapes are read again (`reshape`), and
     /// its threads told of as changed, so lists kept from before (`mailstore`) take their
     /// categories afresh.
     fn resort(&self) {
-        if self.contacts.get().is_none() {
+        if self.contacts.get().is_none() || !self.split.load(Ordering::Relaxed) {
             return;
         }
         let mut state = self.state.lock().unwrap();
@@ -2476,6 +2480,11 @@ impl Client {
         for thread in threads {
             state.note(&thread, Arrival::No);
         }
+    }
+
+    /// Whether the folder is an inbox to read the shapes of (`unshaped`), its categories on.
+    fn to_shape(&self, folder: &Folder, known: &Indexed) -> bool {
+        self.split.load(Ordering::Relaxed) && unshaped(folder, known)
     }
 
     /// A row as the account shows it (`tagged`), put in its Split Inbox category
@@ -3366,7 +3375,7 @@ impl Client {
             .unwrap()
             .folders
             .get(&folder.name)
-            .is_some_and(|known| stands(known, validity, now) && !unshaped(folder, known));
+            .is_some_and(|known| stands(known, validity, now) && !self.to_shape(folder, known));
         if still {
             self.looked_at(&folder.name);
         }
@@ -3421,7 +3430,7 @@ impl Client {
                 .filter(|_| connection.abilities.condstore),
         };
         let sweep = sweep && now.mod_seq.is_some();
-        let unshaped = unshaped(folder, &known);
+        let unshaped = self.to_shape(folder, &known);
         if !sweep && !unshaped && stands(&known, validity, now) {
             self.looked_at(&folder.name);
             return Ok(Some(false));
@@ -6883,6 +6892,11 @@ impl Provider for Client {
 
     fn sort_with(&self, contacts: &Arc<crate::contacts::Contacts>) {
         let _ = self.contacts.set(contacts.clone());
+        self.resort();
+    }
+
+    fn sort_inbox(&self, on: bool) {
+        self.split.store(on, Ordering::Relaxed);
         self.resort();
     }
 
@@ -15752,6 +15766,8 @@ mod tests {
         // category till then, and kept lists are told of every inbox thread, once.
         client.state.lock().unwrap().sorted = 0;
         client.resort();
+        assert_eq!(client.state.lock().unwrap().seq, told + 1, "categories off");
+        client.sort_inbox(true);
         assert_eq!(client.state.lock().unwrap().seq, told + 4);
         assert!(listed(View::Updates).is_empty());
         client.resort();
@@ -20400,6 +20416,8 @@ mod live {
         c.state.lock().unwrap().sorted = 0;
         let contacts = Arc::new(crate::contacts::Contacts::new("me@example.org"));
         c.sort_with(&contacts);
+        assert_eq!(shapes(&c), fresh, "categories off");
+        c.sort_inbox(true);
         assert_eq!(shapes(&c), [None, None]);
         c.sync_watched(true).unwrap();
         assert_eq!(shapes(&c), fresh);

@@ -603,12 +603,12 @@ pub struct Client {
     /// The account's people (`Provider::sort_with`), for checking what Gmail put in the
     /// inbox's People (`recheck`).
     contacts: std::sync::OnceLock<Arc<crate::contacts::Contacts>>,
-    /// Whether the account's inbox categories are on (`Provider::sort_inbox`).
+    /// Whether the account's inbox categories are on (`Provider::sort_inbox`): `recheck`
+    /// changes labels on Gmail, so it is off until the app says so.
     recheck_on: std::sync::atomic::AtomicBool,
     /// The threads already checked, each at its number of messages (`checked_key`), so a
-    /// thread the user put back is left there: kept in the account's store (`RECHECKED`),
-    /// read the first time it is needed.
-    rechecked: Mutex<Option<Vec<String>>>,
+    /// thread the user put back is left there: kept in the account's store (`RECHECKED`).
+    rechecked: Mutex<Vec<String>>,
 }
 
 impl Client {
@@ -633,10 +633,8 @@ impl Client {
             fetched: Condvar::new(),
             clock: crate::listing::CountClock::default(),
             contacts: std::sync::OnceLock::new(),
-            // Gmail's accounts have their categories on unless the user turned them off
-            // (`Settings::categories`, `with_categories`).
-            recheck_on: std::sync::atomic::AtomicBool::new(true),
-            rechecked: Mutex::new(None),
+            recheck_on: std::sync::atomic::AtomicBool::new(false),
+            rechecked: Mutex::default(),
         }
     }
 
@@ -648,7 +646,8 @@ impl Client {
     }
 
     /// The same connection, with the account's inbox categories on or off
-    /// (`Settings::has_split`): off, what Gmail put in People is left there (`recheck`).
+    /// (`Settings::has_split`): off, as it starts, what Gmail put in People is left there
+    /// (`recheck`).
     pub fn with_categories(self, on: bool) -> Self {
         self.recheck_on.store(on, Ordering::Relaxed);
         self
@@ -1036,6 +1035,13 @@ impl Client {
         for (id, recipient, version, row) in kept {
             rows.entry((id, recipient)).or_insert((version, row));
         }
+        drop(rows);
+        let mut checked: Vec<String> = store.load(RECHECKED).unwrap_or_default();
+        let mut rechecked = self.rechecked.lock().unwrap();
+        checked.retain(|key| !rechecked.contains(key));
+        checked.append(&mut rechecked);
+        *rechecked = checked;
+        drop(rechecked);
         *self.rows_kept_in.lock().unwrap() = Some(store.clone());
     }
 
@@ -1138,19 +1144,16 @@ impl Client {
             .then(|| row.clone())
     }
 
-    /// A kept row read before rows had their headers' shapes, of a thread `recheck` would
-    /// check: fetched again once, for it to be.
+    /// A kept row of a thread `recheck` would check and has not yet, at its number of
+    /// messages: fetched again once, for it to be (its headers' shapes are not kept).
     fn unchecked(&self, row: &Summary) -> bool {
         if !self.recheck_on.load(Ordering::Relaxed) || row.shapes.len() == row.message_count {
             return false;
         }
-        let has = |l: &str| row.labels.iter().any(|x| x == l);
-        let chosen = self.contacts.get().is_some_and(|c| {
-            row.senders
-                .iter()
-                .any(|s| crate::sorting::Knows::chosen(&**c, s).is_some())
-        });
-        has("INBOX") && (has("CATEGORY_PERSONAL") || chosen)
+        self.contacts
+            .get()
+            .is_some_and(|contacts| to_recheck(row, &**contacts))
+            && !self.was_rechecked(&checked_key(row))
     }
 
     /// Keeps a row fetched for a thread at `version` (its history id as listed).
@@ -2511,34 +2514,40 @@ impl Client {
         let Some(contacts) = self.contacts.get() else {
             return;
         };
-        let mut moved = false;
-        for row in rows.iter_mut().flatten() {
-            let Some((add, remove)) = recheck_move(row, &**contacts) else {
+        // The rows to move, by the labels they gain and lose: one batch for each.
+        let mut moves: HashMap<(&'static str, Vec<String>), Vec<usize>> = HashMap::new();
+        let mut checked = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let Some(row) = row else { continue };
+            if !to_recheck(row, &**contacts) {
                 continue;
-            };
+            }
             let key = checked_key(row);
             if self.was_rechecked(&key) {
                 continue;
             }
-            let removed: Vec<&str> = remove.iter().map(String::as_str).collect();
-            if self.relabel(&row.id, &[add], &removed).is_err() {
-                continue;
+            match recheck_move(row, &**contacts) {
+                Some(change) => moves.entry(change).or_default().push(index),
+                None => checked.push(key),
             }
-            for labels in std::iter::once(&mut row.labels).chain(row.message_labels.iter_mut()) {
-                let had = labels.iter().any(|l| remove.contains(l));
-                labels.retain(|l| !remove.contains(l));
-                if had && !labels.iter().any(|l| l == add) {
-                    labels.push(add.to_string());
+        }
+        for ((add, remove), indexes) in moves {
+            let ids: Vec<String> = indexes
+                .iter()
+                .filter_map(|&index| rows[index].as_ref().map(|row| row.id.clone()))
+                .collect();
+            let removed: Vec<&str> = remove.iter().map(String::as_str).collect();
+            let results = self.relabel_many(&ids, &[add], &removed);
+            for (index, result) in indexes.into_iter().zip(results) {
+                // One Gmail refused is tried again the next time it is read.
+                if let (Some(row), Ok(())) = (rows[index].as_mut(), result) {
+                    move_row(row, add, &remove);
+                    checked.push(checked_key(row));
                 }
             }
-            if !row.labels.iter().any(|l| l == add) {
-                row.labels.push(add.to_string());
-            }
-            self.mark_rechecked(key);
-            moved = true;
         }
-        if moved {
-            self.save_rechecked();
+        if !checked.is_empty() {
+            self.mark_rechecked(checked);
         }
     }
 
@@ -2570,34 +2579,32 @@ impl Client {
             .copied()
             .filter(|l| *l != add)
             .collect();
-        for thread in page.threads.iter().filter(|t| is_id(&t.id)) {
-            self.relabel(&thread.id, &[add], &remove)?;
-        }
-        Ok(())
+        let ids: Vec<String> = page
+            .threads
+            .into_iter()
+            .map(|thread| thread.id)
+            .filter(|id| is_id(id))
+            .collect();
+        self.relabel_many(&ids, &[add], &remove)
+            .into_iter()
+            .collect()
     }
 
     fn was_rechecked(&self, key: &str) -> bool {
-        let mut rechecked = self.rechecked.lock().unwrap();
-        let list = rechecked.get_or_insert_with(|| {
-            let store = self.rows_kept_in.lock().unwrap().clone();
-            store.and_then(|s| s.load(RECHECKED)).unwrap_or_default()
-        });
-        list.iter().any(|k| k == key)
+        self.rechecked.lock().unwrap().iter().any(|k| k == key)
     }
 
-    fn mark_rechecked(&self, key: String) {
-        let mut rechecked = self.rechecked.lock().unwrap();
-        let list = rechecked.get_or_insert_with(Vec::new);
-        list.push(key);
-        if list.len() > RECHECKED_KEPT {
-            let extra = list.len() - RECHECKED_KEPT;
+    /// Remembers these threads as checked (`checked_key`), here and in the account's store.
+    fn mark_rechecked(&self, keys: Vec<String>) {
+        let list = {
+            let mut list = self.rechecked.lock().unwrap();
+            list.extend(keys);
+            let extra = list.len().saturating_sub(RECHECKED_KEPT);
             list.drain(..extra);
-        }
-    }
-
-    fn save_rechecked(&self) {
-        let list = self.rechecked.lock().unwrap().clone().unwrap_or_default();
-        if let Some(store) = self.rows_kept_in.lock().unwrap().clone() {
+            list.clone()
+        };
+        let store = self.rows_kept_in.lock().unwrap().clone();
+        if let Some(store) = store {
             store.save_soon(RECHECKED, list);
         }
     }
@@ -4263,8 +4270,6 @@ fn metadata_path(id: &str) -> String {
     format!("{API_PATH}/threads/{id}?{query}")
 }
 
-/// A label `relabel` may add or take off: one of the user's, or a system one that moves a
-/// thread (Inbox, Spam, Trash) or marks it.
 /// Gmail's inbox categories, which a thread is moved between (`Client::recheck`).
 const CATEGORY_LABELS: [&str; 5] = [
     "CATEGORY_PERSONAL",
@@ -4274,6 +4279,8 @@ const CATEGORY_LABELS: [&str; 5] = [
     "CATEGORY_SOCIAL",
 ];
 
+/// A label `relabel` may add or take off: one of the user's, or a system one that moves a
+/// thread (Inbox, Spam, Trash, an inbox category) or marks it.
 fn is_relabel_id(label: &&str) -> bool {
     ["INBOX", "SPAM", "TRASH", "UNREAD", "STARRED", "IMPORTANT"].contains(label)
         || CATEGORY_LABELS.contains(label)
@@ -4631,29 +4638,32 @@ const ROWS: &str = "rows";
 /// The threads `Client::recheck` checked (`checked_key`), newest last, at most
 /// `RECHECKED_KEPT`.
 const RECHECKED: &str = "rechecked";
-const RECHECKED_KEPT: usize = 5000;
+const RECHECKED_KEPT: usize = 10_000;
 
 /// A thread as `Client::recheck` checked it: a new message makes it a thread to check again.
 fn checked_key(row: &Summary) -> String {
     format!("{}:{}", row.id, row.message_count)
 }
 
+/// Whether `Client::recheck` checks a thread: one in the inbox under People (Gmail's
+/// Primary), or with a sender the user put in a category.
+fn to_recheck(row: &Summary, knows: &impl crate::sorting::Knows) -> bool {
+    let has = |l: &str| row.labels.iter().any(|x| x == l);
+    has("INBOX")
+        && (has(crate::sorting::Category::Primary.label())
+            || row.senders.iter().any(|s| knows.chosen(s).is_some()))
+}
+
 /// The labels that put an inbox thread where `Client::recheck` would have it, and those
-/// it takes off: `None` to leave it. Only a thread in the inbox under People (Gmail's
-/// Primary) is checked, unless a sender of it was put in a category by the user.
+/// it takes off: `None` to leave it (`to_recheck`, or in its category already).
 fn recheck_move(
     row: &Summary,
     knows: &impl crate::sorting::Knows,
 ) -> Option<(&'static str, Vec<String>)> {
-    use crate::sorting::Category;
+    if !to_recheck(row, knows) {
+        return None;
+    }
     let has = |l: &str| row.labels.iter().any(|x| x == l);
-    if !has("INBOX") {
-        return None;
-    }
-    let chosen = row.senders.iter().any(|s| knows.chosen(s).is_some());
-    if !has(Category::Primary.label()) && !chosen {
-        return None;
-    }
     let category = crate::sorting::category(row, knows);
     let add = category.label();
     let remove: Vec<String> = row
@@ -4664,6 +4674,21 @@ fn recheck_move(
         .collect();
     (!remove.is_empty() || !has(add)).then_some((add, remove))
 }
+
+/// Moves a row to the category `add` from those in `remove`, as Gmail did the thread.
+fn move_row(row: &mut Summary, add: &str, remove: &[String]) {
+    for labels in std::iter::once(&mut row.labels).chain(row.message_labels.iter_mut()) {
+        let had = labels.iter().any(|l| remove.contains(l));
+        labels.retain(|l| !remove.contains(l));
+        if had && !labels.iter().any(|l| l == add) {
+            labels.push(add.to_string());
+        }
+    }
+    if !row.labels.iter().any(|l| l == add) {
+        row.labels.push(add.to_string());
+    }
+}
+
 /// A row as kept: thread, whether it names the recipient, its history id, and the row.
 type KeptRow = (String, bool, String, Summary);
 
@@ -7925,6 +7950,33 @@ mod recheck_tests {
         assert_eq!(first, checked_key(&thread));
         thread.message_count += 1;
         assert_ne!(first, checked_key(&thread));
+    }
+
+    #[test]
+    fn a_kept_row_is_read_again_once_and_only_with_categories_on() {
+        // As taken up from the store: without its headers' shapes.
+        let mut kept = row(&["INBOX", "CATEGORY_PERSONAL"], "ann@example.com", None);
+        kept.shapes.clear();
+        let offline = || {
+            let config = Config::new("id", None).unwrap();
+            let client = Client::new(config, "refresh".into(), "me@example.com".into());
+            client.sort_with(&Arc::new(crate::contacts::Contacts::new("me@example.com")));
+            client
+        };
+        let client = offline();
+        assert!(!client.unchecked(&kept), "off until the app turns it on");
+        let client = client.with_categories(true);
+        assert!(client.unchecked(&kept));
+        client.mark_rechecked(vec![checked_key(&kept)]);
+        assert!(!client.unchecked(&kept), "a person's thread too");
+        // The next launch remembers.
+        let store = Arc::new(Store::temp());
+        store.save(RECHECKED, &vec![checked_key(&kept)]).unwrap();
+        let next = offline().with_categories(true);
+        next.keep_rows_in(&store);
+        assert!(!next.unchecked(&kept));
+        kept.message_count += 1;
+        assert!(next.unchecked(&kept), "a new message");
     }
 
     #[test]

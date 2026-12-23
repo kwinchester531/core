@@ -6,8 +6,9 @@
 //!
 //! What decides is what mail says of itself in its headers, in any language (a list's
 //! headers, an automated sender's), and what the account knows: the people it has written
-//! to (`contacts`), and a sender the user put in a category themselves. No words of the
-//! subject or text are read.
+//! to (`contacts`), and a sender the user put in a category themselves. Words are read in
+//! one case alone: the subject of mail sent in bulk, for a receipt or an order (`hints`).
+//! The text never is.
 
 mod hints;
 
