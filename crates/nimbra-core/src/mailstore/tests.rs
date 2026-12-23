@@ -561,6 +561,26 @@ fn a_draft_kept_before_it_said_so_or_sent_since_is_read_again() {
 }
 
 #[test]
+fn a_conversation_opens_from_the_kept_mail_while_the_writer_is_busy() {
+    let db = MailStore::temp();
+    let fake = inbox(1);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    assert!(db.keep_thread("t0", fake.thread("t0").unwrap()).unwrap());
+    let row = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    // A long write (the fill's, a check's) handed over before the row is opened.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    db.write_soon(move |_| {
+        released.recv().ok();
+        Ok(())
+    });
+    let opened = Instant::now();
+    assert!(db.thread_listed(&row).unwrap().unwrap().loaded);
+    assert!(opened.elapsed() < READ_WAIT / 2, "{:?}", opened.elapsed());
+    release.send(()).unwrap();
+    remove_db(&db);
+}
+
+#[test]
 fn a_kept_conversation_shows_in_each_mailbox_what_that_mailbox_shows() {
     let db = MailStore::temp();
     let fake = fake_with(&[("a", &["INBOX", "TRASH"], 1_000)]);
