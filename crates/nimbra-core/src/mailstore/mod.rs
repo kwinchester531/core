@@ -696,11 +696,14 @@ impl MailStore {
     /// A thread as kept: its row, with its messages when they are kept and still current.
     /// Blocking (disk).
     pub fn thread(&self, thread_id: &str) -> Result<Option<Row>> {
-        self.thread_in(thread_id, None)
+        self.thread_in(thread_id, None, true)
     }
 
     /// `thread` of a listed row, showing what that row shows of it: in Trash or Spam only its
-    /// messages there (`Row::place`). `None` for a row with no thread. Blocking (disk).
+    /// messages there (`Row::place`). `None` for a row with no thread. A row being opened, so
+    /// read from what is kept now, never waiting behind the writer: the app keeps it only
+    /// when it is still what the row lists (`listing::merge`), else asks the server. Blocking
+    /// (disk).
     pub fn thread_listed(&self, row: &Row) -> Result<Option<Row>> {
         let Some(id) = row.id.as_deref() else {
             return Ok(None);
@@ -710,12 +713,17 @@ impl MailStore {
             Some(mail::Bin::Spam) => View::Spam,
             None => View::Inbox,
         };
-        self.thread_in(id, Some(view))
+        self.thread_in(id, Some(view), false)
     }
 
-    fn thread_in(&self, thread_id: &str, view: Option<View>) -> Result<Option<Row>> {
+    fn thread_in(
+        &self,
+        thread_id: &str,
+        view: Option<View>,
+        after_writes: bool,
+    ) -> Result<Option<Row>> {
         let id = thread_id.to_string();
-        self.read(move |db| {
+        self.read_after_writes(after_writes, move |db| {
             let mut statement = db.prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM threads t LEFT JOIN contents c ON c.thread = t.rowid
                  WHERE t.id = ?1"
