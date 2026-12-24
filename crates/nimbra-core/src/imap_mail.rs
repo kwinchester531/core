@@ -93,6 +93,10 @@ const SPARE_IDLE: Duration = Duration::from_secs(10 * 60);
 const LOG_KEEP: usize = 5000;
 /// Folders other than the inbox, Sent and Drafts are looked at this often by the feed.
 const SLOW_SYNC: Duration = Duration::from_secs(300);
+/// How long the folders just listed answer `Provider::labels` without a LIST of their own.
+/// At launch three things ask for them in a row, and each LIST is a round trip the first
+/// look at the inbox waits for.
+const FOLDERS_FRESH: Duration = Duration::from_secs(10);
 /// How often a check that changed nothing in the index still saves it (`save_due`), for what
 /// it learned of each folder (where it is up to, when it was last looked at).
 const SAVE_EVERY: Duration = Duration::from_secs(300);
@@ -1007,6 +1011,8 @@ impl State {
 struct Abilities {
     uid_move: bool,
     uidplus: bool,
+    /// UNSELECT (RFC 3691): leaves the folder open and erases nothing (`Client::leave`).
+    unselect: bool,
     /// CONDSTORE (or QRESYNC, which includes it): mod-sequences, CHANGEDSINCE.
     condstore: bool,
     /// QRESYNC (RFC 7162), turned on: a look at a folder learns what went (VANISHED) in
@@ -2120,6 +2126,8 @@ pub struct Client {
     folders: Mutex<Option<Vec<Folder>>>,
     /// The folders as last listed, kept past a dropped connection (`role_folders`).
     listed: Mutex<Vec<Folder>>,
+    /// When the server last listed them (`FOLDERS_FRESH`); `None` once asked for afresh.
+    listed_at: Mutex<Option<Instant>>,
     /// How the server writes a folder inside another, as the folders were last listed.
     hierarchy: Mutex<Hierarchy>,
     state: Mutex<State>,
@@ -2445,6 +2453,7 @@ impl Client {
             search_totals: Mutex::default(),
             folders: Mutex::new(None),
             listed: Mutex::new(Vec::new()),
+            listed_at: Mutex::new(None),
             hierarchy: Mutex::new(Hierarchy::default()),
             state: Mutex::new(State::default()),
             store: Mutex::new(None),
@@ -2812,6 +2821,7 @@ impl Client {
             Abilities {
                 uid_move: c("MOVE"),
                 uidplus: c("UIDPLUS"),
+                unselect: c("UNSELECT"),
                 condstore: c("CONDSTORE") || c("QRESYNC"),
                 qresync: false,
                 preview: c("PREVIEW"),
@@ -3340,6 +3350,7 @@ impl Client {
         *self.hierarchy.lock().unwrap() = hierarchy;
         *self.folders.lock().unwrap() = Some(folders.clone());
         *self.listed.lock().unwrap() = folders.clone();
+        *self.listed_at.lock().unwrap() = Some(Instant::now());
         Ok(folders)
     }
 
@@ -3369,6 +3380,26 @@ impl Client {
 
     fn select(connection: &mut Connection, folder: &str) -> Result<::imap::types::Mailbox> {
         connection.fetcher().select(folder)
+    }
+
+    /// Leaves the folder open. Never with CLOSE alone: in a folder opened with SELECT it
+    /// erases every message marked \Deleted, those another client marked too. Where the
+    /// server has no UNSELECT, the folder is first opened read-only, and then CLOSE erases
+    /// nothing (RFC 3501, 6.4.2).
+    fn leave(connection: &mut Connection) {
+        let Some(folder) = connection.selected.take() else {
+            return;
+        };
+        let session = &mut connection.session;
+        if connection.abilities.unselect {
+            let _ = session.run_command_and_check_ok("UNSELECT");
+        } else if matches!(
+            session.examine(&folder),
+            // Opened all the same, its reply telling of changed flags (`select_folder`).
+            Ok(_) | Err(::imap::Error::Unexpected(_))
+        ) {
+            let _ = session.close();
+        }
     }
 
     // ---------------------------------------------------------------- index
@@ -4358,8 +4389,7 @@ impl Client {
             None => {
                 if connection.selected.as_deref() == Some(folder.name.as_str()) {
                     // STATUS is not for the selected folder (RFC 3501).
-                    connection.selected = None;
-                    let _ = connection.session.close();
+                    Self::leave(connection);
                 }
                 let Ok(status) = connection.session.status(&folder.name, "(UIDNEXT)") else {
                     return false;
@@ -7898,9 +7928,14 @@ impl Provider for Client {
         self.after_change(id, &touched)
     }
 
+    /// From the folders as listed, for `FOLDERS_FRESH`: a folder made, renamed or deleted
+    /// here, and a connection that broke, forget them at once.
     fn labels(&self) -> Result<Vec<Label>> {
         let folders = self.with(true, |connection| {
-            *self.folders.lock().unwrap() = None;
+            let listed = *self.listed_at.lock().unwrap();
+            if listed.is_none_or(|at| at.elapsed() >= FOLDERS_FRESH) {
+                *self.folders.lock().unwrap() = None;
+            }
             self.folders(connection)
         })?;
         let hierarchy = self.hierarchy.lock().unwrap().clone();
@@ -7920,6 +7955,13 @@ impl Provider for Client {
         }
         crate::listing::sort_labels(&mut labels);
         Ok(labels)
+    }
+
+    /// The folders stay known until `labels` has the connection: mail is read meanwhile
+    /// (`known_folders`) without waiting for a look at every folder to end.
+    fn fresh_labels(&self) -> Result<Vec<Label>> {
+        *self.listed_at.lock().unwrap() = None;
+        self.labels()
     }
 
     /// Where the server lets a client make its own keywords (the inbox's PERMANENTFLAGS
@@ -8108,8 +8150,7 @@ impl Provider for Client {
                 )),
             }
             if connection.selected.as_deref() == Some(folder.as_str()) {
-                let _ = connection.session.close();
-                connection.selected = None;
+                Self::leave(connection);
             }
             connection.session.delete(&folder)?;
             *self.folders.lock().unwrap() = None;
@@ -8286,8 +8327,7 @@ impl Client {
             let status = self.with(true, |connection| {
                 if connection.selected.as_deref() == Some(folder.name.as_str()) {
                     // STATUS is not for the selected folder (RFC 3501).
-                    connection.selected = None;
-                    let _ = connection.session.close();
+                    Self::leave(connection);
                 }
                 match connection.session.status(&folder.name, items) {
                     Ok(status) => Ok(Some(status)),
