@@ -4288,7 +4288,7 @@ impl Client {
         let mut unmade: Vec<Unmade> = Vec::new();
         for (thread, copies) in threads {
             if !messages {
-                unmade.push(Unmade::new(thread, None, copies));
+                unmade.push(Unmade::new(thread, None, copies, recipient));
                 continue;
             }
             for (message, copies) in by_message(&copies) {
@@ -4296,7 +4296,7 @@ impl Client {
                     .iter()
                     .any(|(f, e)| takes.may_take_all(f) || takes.may_take(e))
                 {
-                    unmade.push(Unmade::new(thread, Some(message), copies));
+                    unmade.push(Unmade::new(thread, Some(message), copies, recipient));
                 }
             }
         }
@@ -9626,10 +9626,11 @@ fn find_by_message_id<S: Read + Write>(
     Ok(found.into_iter().max())
 }
 
-/// A list row's place in the list: newest first, then by thread id, so rows of the same
-/// moment keep one order from one listing to the next.
+/// A list row's place in the list: newest first by the time it is listed by (its newest
+/// received message's, but in Sent and Drafts, whose rows have none, its newest's), then
+/// by thread id, so rows of the same moment keep one order from one listing to the next.
 fn row_key(row: &Summary) -> (i64, &str) {
-    (row.timestamp_ms, row.id.as_str())
+    (row.received_ms.unwrap_or(row.timestamp_ms), row.id.as_str())
 }
 
 /// Where a page of a list starts (`threads_page`'s token).
@@ -9644,7 +9645,8 @@ enum PageFrom {
 impl PageFrom {
     /// The token of the page after `row`.
     fn after(row: &Summary) -> String {
-        format!("a{}:{}", row.timestamp_ms, row.id)
+        let (at, id) = row_key(row);
+        format!("a{at}:{id}")
     }
 
     fn parse(token: &str) -> Result<Self> {
@@ -9953,12 +9955,7 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
             .filter(|(_, e)| e.message_id == message.message_id);
         let (mut received, mut seen, mut flagged) = (false, false, false);
         for (folder, entry) in copies_of {
-            // In All Mail, a message that is only the account's own (Sent, Drafts).
-            let own_in_all = folder.role == Role::All
-                && entry.labels.as_ref().is_some_and(|l| {
-                    l.iter().any(|l| l == "SENT" || l == "DRAFT") && !l.iter().any(|l| l == "INBOX")
-                });
-            if !matches!(folder.role_in_place(), Role::Sent | Role::Drafts) && !own_in_all {
+            if came_in(folder, entry) {
                 received = true;
                 seen |= entry.seen;
             }
@@ -10053,6 +10050,7 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
             .unwrap_or_default(),
         snippet: latest.map(|m| m.snippet.clone()).unwrap_or_default(),
         timestamp_ms: latest.map_or(0, |m| m.timestamp_ms),
+        received_ms: (!recipient).then(|| received_at(copies)).flatten(),
         message_count: messages.len(),
         unread: labels.iter().any(|l| l == "UNREAD"),
         starred: labels.iter().any(|l| l == "STARRED"),
@@ -10071,6 +10069,16 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
         people,
         shapes: messages.iter().map(|m| m.shape).collect(),
     }
+}
+
+/// Whether a copy is of a message the account received: not its own in Sent or Drafts, nor
+/// in All Mail one that is only there (Gmail's labels say so).
+fn came_in(folder: &Folder, entry: &Entry) -> bool {
+    let own_in_all = folder.role == Role::All
+        && entry.labels.as_ref().is_some_and(|l| {
+            l.iter().any(|l| l == "SENT" || l == "DRAFT") && !l.iter().any(|l| l == "INBOX")
+        });
+    !matches!(folder.role_in_place(), Role::Sent | Role::Drafts) && !own_in_all
 }
 
 /// Where to look for an email by its Message-ID (`Provider::find_message`), a group at a
@@ -10233,7 +10241,7 @@ fn message_summaries(thread: &str, copies: &[(&Folder, &Entry)], recipient: bool
     let mut rows: Vec<Summary> = by_message(copies)
         .into_iter()
         .map(|(message_id, copies)| {
-            Unmade::new(thread, Some(message_id), copies).summary(recipient)
+            Unmade::new(thread, Some(message_id), copies, recipient).summary(recipient)
         })
         .collect();
     rows.sort_by_key(|row| row.timestamp_ms);
@@ -10265,13 +10273,17 @@ struct Unmade<'a> {
 }
 
 impl<'a> Unmade<'a> {
+    /// Placed as its row will be (`row_key`): in Sent and Drafts (`recipient`) by its
+    /// newest message, elsewhere by its newest received one.
     fn new(
         thread: &'a str,
         message: Option<&'a str>,
         copies: Vec<(&'a Folder, &'a Entry)>,
+        recipient: bool,
     ) -> Self {
+        let received = (!recipient).then(|| received_at(&copies)).flatten();
         Self {
-            at: shown_at(&copies),
+            at: received.unwrap_or_else(|| shown_at(&copies)),
             thread,
             message,
             copies,
@@ -10298,6 +10310,21 @@ fn shown_at(copies: &[(&Folder, &Entry)]) -> i64 {
         .map(|entry| entry.timestamp_ms)
         .max()
         .unwrap_or(0)
+}
+
+/// Its newest received message's time (`summary`'s `received_ms`): of those with a copy
+/// that came in (`came_in`), each message's from the copy its thread shows.
+fn received_at(copies: &[(&Folder, &Entry)]) -> Option<i64> {
+    let came: HashSet<&str> = copies
+        .iter()
+        .filter(|(folder, entry)| came_in(folder, entry))
+        .map(|(_, entry)| entry.message_id.as_str())
+        .collect();
+    shown_copies(copies)
+        .iter()
+        .filter(|entry| came.contains(entry.message_id.as_str()))
+        .map(|entry| entry.timestamp_ms)
+        .max()
 }
 
 /// How a server writes a folder inside another: the separator its LIST gives (often "/",
@@ -16458,6 +16485,26 @@ mod tests {
             assert_eq!(row.timestamp_ms, 1);
             assert_eq!(shown_at(&copies), 1);
         }
+    }
+
+    /// A reply sent leaves its conversation where the Inbox had it, as Gmail does: listed
+    /// by the newest message that came in, but in Sent by the reply.
+    #[test]
+    fn a_reply_sent_is_listed_by_in_sent_only() {
+        let inbox = folder("INBOX", Role::Inbox);
+        let sent = folder("Sent", Role::Sent);
+        let received = entry("<a@x>", "t", 1, true);
+        let reply = entry("<b@x>", "t", 2, true);
+        let copies = [(&inbox, &received), (&sent, &reply)];
+        let row = summary("t", &copies, false);
+        assert_eq!((row.timestamp_ms, row.received_ms), (2, Some(1)));
+        assert_eq!(row_key(&row).0, 1);
+        assert_eq!(Unmade::new("t", None, copies.to_vec(), false).at, 1);
+        let sent_row = summary("t", &copies, true);
+        assert_eq!((sent_row.received_ms, row_key(&sent_row).0), (None, 2));
+        assert_eq!(Unmade::new("t", None, copies.to_vec(), true).at, 2);
+        // Only the account's own: by the newest.
+        assert_eq!(summary("t", &[(&sent, &reply)], false).received_ms, None);
     }
 
     #[test]

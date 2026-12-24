@@ -506,6 +506,35 @@ fn sent_names_the_recipient_and_the_inbox_the_sender() {
     remove_db(&db);
 }
 
+/// A reply sent leaves its conversation where the Inbox had it, and shows when the last
+/// message came in, as Gmail does; Sent lists it by the reply.
+#[test]
+fn a_reply_sent_moves_its_conversation_in_sent_only() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX", "SENT"], 3_000), ("b", &["INBOX"], 2_000)]);
+    let base = fake.threads.lock().unwrap()[1].timestamp_ms - 2_000;
+    {
+        let mut threads = fake.threads.lock().unwrap();
+        let a = threads.iter_mut().find(|t| t.id == "a").unwrap();
+        a.message_count = 2;
+        a.message_labels = vec![vec!["INBOX".into()], vec!["SENT".into()]];
+        a.received_ms = Some(base + 1_000);
+    }
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    page(&*fake, &db, View::Sent, None, None, 10).unwrap();
+    let inbox = db.page(View::Inbox, None, None, 10).unwrap().rows;
+    assert_eq!(ids(&inbox), ["b", "a"]);
+    assert_eq!(inbox[1].timestamp_ms, base + 1_000);
+    let sent = db.page(View::Sent, None, None, 10).unwrap().rows;
+    assert_eq!(sent[0].timestamp_ms, base + 3_000);
+    // Sent's listing leaves the Inbox's time as it was.
+    assert_eq!(
+        db.page(View::Inbox, None, None, 10).unwrap().rows[1].timestamp_ms,
+        base + 1_000
+    );
+    remove_db(&db);
+}
+
 #[test]
 fn the_accounts_own_copy_is_kept_with_its_thread() {
     let db = MailStore::temp();
