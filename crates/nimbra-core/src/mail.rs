@@ -2355,8 +2355,8 @@ pub struct Summary {
     pub subject: String,
     pub snippet: String,
     pub timestamp_ms: i64,
-    /// Its newest received message's time (`newest_received`), which every mailbox but Sent
-    /// and Drafts lists it by (`shown_ms`). `None` when not known, and in a row listed for
+    /// Its newest received message's time (`newest_received`), which every mailbox but Sent,
+    /// Drafts and All Mail lists it by (`shown_ms`). `None` when not known, and in a row listed for
     /// Sent or Drafts: `timestamp_ms` then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub received_ms: Option<i64>,
@@ -2447,13 +2447,21 @@ pub(crate) fn came_in(labels: &[String]) -> bool {
     has("INBOX") || !(has("SENT") || has("DRAFT"))
 }
 
-/// The time a thread shows in `view`: in Sent and Drafts its newest message's (`newest`),
-/// elsewhere its newest received message's (`received`), as Gmail lists them, so a reply
-/// sent does not move a conversation up the Inbox. `newest` when `received` is not known.
+/// Whether `view` lists threads by their newest message, sent ones too (`shown_ms`): Sent
+/// and Drafts, and All Mail, which has every message. Servers list All Mail so (JMAP), and
+/// how far down it is kept (`mailstore`) is told by the last row listed.
+pub(crate) fn lists_newest(view: View) -> bool {
+    matches!(view.base(), View::Sent | View::Drafts | View::AllMail)
+}
+
+/// The time a thread shows in `view`: in Sent, Drafts and All Mail its newest message's
+/// (`newest`), elsewhere its newest received message's (`received`), so a reply sent does
+/// not move a conversation up the Inbox. `newest` when `received` is not known.
 pub fn shown_ms(view: View, newest: i64, received: Option<i64>) -> i64 {
-    match view.base() {
-        View::Sent | View::Drafts => newest,
-        _ => received.unwrap_or(newest),
+    if lists_newest(view) {
+        newest
+    } else {
+        received.unwrap_or(newest)
     }
 }
 
@@ -3546,8 +3554,8 @@ mod references_tests {
 mod tests {
     use super::*;
 
-    /// Gmail's own lists: the Inbox (and every mailbox but Sent and Drafts) by the newest
-    /// message that came in, Sent and Drafts by the newest; a row knows both (`place`).
+    /// The Inbox (and every mailbox but Sent, Drafts and All Mail) lists by the newest
+    /// message that came in, those three by the newest; a row knows both (`place`).
     #[test]
     fn a_reply_sent_dates_its_thread_in_sent_and_drafts_only() {
         let met = |at| Met {
@@ -3567,6 +3575,7 @@ mod tests {
         assert_eq!(thread.shown_ms(View::Inbox), 2);
         assert_eq!(thread.shown_ms(View::every(View::Inbox)), 2);
         assert_eq!(thread.shown_ms(View::Sent), 3);
+        assert_eq!(thread.shown_ms(View::AllMail), 3);
         let mut row = crate::listing::Row::listed(thread.clone(), View::Inbox);
         assert_eq!(row.timestamp_ms, 2);
         row.place(View::Sent);

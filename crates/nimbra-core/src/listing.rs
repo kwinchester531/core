@@ -425,7 +425,7 @@ impl Row {
     }
 
     /// A row for a thread listed in `view`: in Trash or Spam it shows only its messages
-    /// there, and outside Sent and Drafts its latest received message's time (`place`).
+    /// there, and outside Sent, Drafts and All Mail its latest received message's time (`place`).
     pub fn listed(summary: Summary, view: View) -> Self {
         let mut row = Row::from_summary(summary);
         row.place(view);

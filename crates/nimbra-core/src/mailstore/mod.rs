@@ -2036,7 +2036,7 @@ fn adopt(
         "INSERT OR IGNORE INTO members (mailbox, thread, timestamp_ms)
          SELECT ?1, rowid, coalesce(received_ms, timestamp_ms) FROM threads WHERE rowid = ?2",
     )?;
-    // Never Sent or Drafts (`adoptable`): listed by the newest received message.
+    // Never Sent, Drafts or All Mail (`adoptable`): listed by the newest received message.
     for rowid in picked.members {
         listing.execute(params![name, rowid])?;
     }
@@ -2538,7 +2538,8 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
     // Each mailbox's by the time it shows there (`Summary::shown_ms`).
     tx.prepare_cached(
         "UPDATE members SET timestamp_ms = CASE
-           WHEN (SELECT view FROM mailboxes WHERE name = members.mailbox) IN (?4, ?5) THEN ?2
+           WHEN (SELECT view FROM mailboxes WHERE name = members.mailbox) IN (?4, ?5, ?6)
+             THEN ?2
            ELSE ?3 END
          WHERE thread = ?1",
     )?
@@ -2547,7 +2548,8 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         summary.timestamp_ms,
         summary.shown_ms(View::Inbox),
         View::Sent.number() as i64,
-        View::Drafts.number() as i64
+        View::Drafts.number() as i64,
+        View::AllMail.number() as i64
     ])?;
     put_message_ids(tx, rowid, summary.message_ids.iter().map(String::as_str))?;
     let unindexed = || -> Result<bool> {
