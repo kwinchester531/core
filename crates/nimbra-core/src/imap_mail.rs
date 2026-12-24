@@ -2201,7 +2201,7 @@ pub struct Client {
     /// Each unread inbox thread's category labels and its inbox copies' `fingerprint`, as
     /// sorted at the contacts' `Contacts::generation` (`category_counts`).
     categorised: Mutex<Categorised>,
-    /// Drafts whose save lost its answer and that could not be looked for either: maybe on
+    /// Drafts whose save lost its answer and that were not found right after: maybe on
     /// the server. The next save (or send) of the same draft takes them out
     /// (`take_out_unconfirmed`).
     unconfirmed_drafts: Mutex<Vec<(DraftOf, String)>>,
@@ -2219,15 +2219,23 @@ type Categorised = (u64, HashMap<String, (u64, Vec<String>)>);
 const SAVED_DRAFTS_KEPT: usize = 256;
 
 /// Which draft a save is of, as far as the server's copies can tell: the draft it saves
-/// over, the message it answers and its subject (`Client::unconfirmed_drafts`).
-type DraftOf = (Option<String>, Option<String>, String);
+/// over, the message it answers, who it is to and its subject
+/// (`Client::unconfirmed_drafts`).
+type DraftOf = (Option<String>, Option<String>, String, String);
 
-fn draft_of(id: Option<&str>, outgoing: &Outgoing) -> DraftOf {
-    (
+/// `None` for a new message with no subject: it cannot be told from another one, and a copy
+/// left in Drafts is better than taking out the other one's.
+fn draft_of(id: Option<&str>, outgoing: &Outgoing) -> Option<DraftOf> {
+    let answers = outgoing.reply.as_ref().map(|r| r.message_id.clone());
+    if id.is_none() && answers.is_none() && outgoing.subject.trim().is_empty() {
+        return None;
+    }
+    Some((
         id.map(str::to_string),
-        outgoing.reply.as_ref().map(|r| r.message_id.clone()),
+        answers,
+        outgoing.to.clone(),
         outgoing.subject.clone(),
-    )
+    ))
 }
 
 /// A count of the unread outside the inbox, kept so that the next ones return it until it
@@ -6288,8 +6296,9 @@ impl Client {
     /// A draft save whose answer was `lost` may have been made all the same (the server
     /// stored it, and its answer never came): it is looked for in Drafts by its Message-ID,
     /// which every save makes anew, on a new connection. There: saved, so the save is not
-    /// made twice. Not there: not saved, and `lost` says why. Could not be looked for:
-    /// `lost`, and the copy that may be there is taken out by the next save of this draft.
+    /// made twice. Not there (a slow server may still be storing it), or it could not be
+    /// looked for: `lost`, and a copy that turns out to be there is taken out by the next
+    /// save of this draft.
     fn saved_after_all(
         &self,
         id: Option<&str>,
@@ -6297,15 +6306,14 @@ impl Client {
         message_id: &str,
         lost: anyhow::Error,
     ) -> Result<String> {
-        match self.draft_key(message_id) {
-            Ok(Some(key)) => Ok(key),
-            Ok(None) => Err(lost),
-            Err(_) => {
-                let mut unconfirmed = self.unconfirmed_drafts.lock().unwrap();
-                unconfirmed.push((draft_of(id, outgoing), message_id.to_string()));
-                Err(lost)
-            }
+        if let Ok(Some(key)) = self.draft_key(message_id) {
+            return Ok(key);
         }
+        if let Some(of) = draft_of(id, outgoing) {
+            let mut unconfirmed = self.unconfirmed_drafts.lock().unwrap();
+            unconfirmed.push((of, message_id.to_string()));
+        }
+        Err(lost)
     }
 
     /// The key of the draft in Drafts with this Message-ID, if there is one.
@@ -6326,7 +6334,9 @@ impl Client {
     /// Takes out the copies of this draft whose save lost its answer (`saved_after_all`),
     /// now that it was saved again or sent. Those still not found stay for the next time.
     fn take_out_unconfirmed(&self, id: Option<&str>, outgoing: &Outgoing) {
-        let of = draft_of(id, outgoing);
+        let Some(of) = draft_of(id, outgoing) else {
+            return;
+        };
         let mine: Vec<String> = {
             let mut unconfirmed = self.unconfirmed_drafts.lock().unwrap();
             let (mine, others) = std::mem::take(&mut *unconfirmed)
@@ -16726,6 +16736,27 @@ mod tests {
             horizon(&[(false, Some(2022)), (false, None)]),
             Some(i64::MAX)
         );
+    }
+
+    #[test]
+    fn a_draft_not_confirmed_is_never_taken_for_another() {
+        let new = |to: &str, subject: &str| Outgoing {
+            to: to.into(),
+            subject: subject.into(),
+            ..Default::default()
+        };
+        let trip = new("ana@example.com", "Trip");
+        assert!(draft_of(None, &trip).is_some());
+        assert_eq!(draft_of(None, &trip), draft_of(None, &trip.clone()));
+        assert_ne!(
+            draft_of(None, &trip),
+            draft_of(None, &new("ben@example.com", "Trip"))
+        );
+        assert_ne!(draft_of(None, &trip), draft_of(Some("d1"), &trip));
+        // Two new messages with no subject cannot be told apart: neither is remembered.
+        assert_eq!(draft_of(None, &new("", " ")), None);
+        // One saved before is known by its id.
+        assert!(draft_of(Some("d1"), &new("", "")).is_some());
     }
 
     #[test]
