@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 use crate::imap_compress::{Ask as CompressAsk, Wire};
 use crate::mail::{
     Change, Changes, Draft, DraftGone, Errors, HistoryExpired, Label, MayHaveArrived, Message, Met,
-    Offline, OtherMailbox, Outgoing, OutgoingFile, Person, Proton, Provider, RateLimited,
+    NoAnswer, Offline, OtherMailbox, Outgoing, OutgoingFile, Person, Proton, Provider, RateLimited,
     SavedDraft, SearchCount, SentCopy, Shared, SignedOut, Summary, View,
 };
 use crate::query::{Flag, Place, Query, Term, What};
@@ -2201,6 +2201,14 @@ pub struct Client {
     /// Each unread inbox thread's category labels and its inbox copies' `fingerprint`, as
     /// sorted at the contacts' `Contacts::generation` (`category_counts`).
     categorised: Mutex<Categorised>,
+    /// Drafts whose save lost its answer and that were not found right after: maybe on
+    /// the server. The next save (or send) of the same draft takes them out
+    /// (`take_out_unconfirmed`).
+    unconfirmed_drafts: Mutex<Vec<(DraftOf, String)>>,
+    /// Tests: the next this many draft saves or looks have their connection cut
+    /// (`cut_for_test`).
+    #[cfg(test)]
+    cut: std::sync::atomic::AtomicU32,
 }
 
 /// `Client::categorised`: the contacts' generation, and by thread its fingerprint and
@@ -2209,6 +2217,26 @@ type Categorised = (u64, HashMap<String, (u64, Vec<String>)>);
 
 /// How many saved drafts' Message-IDs are kept (`Client::saved_drafts`).
 const SAVED_DRAFTS_KEPT: usize = 256;
+
+/// Which draft a save is of, as far as the server's copies can tell: the draft it saves
+/// over, the message it answers, who it is to and its subject
+/// (`Client::unconfirmed_drafts`).
+type DraftOf = (Option<String>, Option<String>, String, String);
+
+/// `None` for a new message with no subject: it cannot be told from another one, and a copy
+/// left in Drafts is better than taking out the other one's.
+fn draft_of(id: Option<&str>, outgoing: &Outgoing) -> Option<DraftOf> {
+    let answers = outgoing.reply.as_ref().map(|r| r.message_id.clone());
+    if id.is_none() && answers.is_none() && outgoing.subject.trim().is_empty() {
+        return None;
+    }
+    Some((
+        id.map(str::to_string),
+        answers,
+        outgoing.to.clone(),
+        outgoing.subject.clone(),
+    ))
+}
 
 /// A count of the unread outside the inbox, kept so that the next ones return it until it
 /// is due again: never counted on this connection, the change feed moved since (`seq`, the
@@ -2463,6 +2491,9 @@ impl Client {
             contacts: std::sync::OnceLock::new(),
             split: std::sync::atomic::AtomicBool::new(false),
             categorised: Mutex::default(),
+            unconfirmed_drafts: Mutex::default(),
+            #[cfg(test)]
+            cut: Default::default(),
         }
     }
 
@@ -2656,7 +2687,11 @@ impl Client {
                     // A BYE that comes back is the server's doing, not the network's. The
                     // imap crate reports a reply it cannot read as one too: that is ours.
                     let host = &self.servers.imap.host;
-                    return Err(if unreachable(&error) {
+                    return Err(if timed_out(&error) {
+                        error
+                            .context(Offline)
+                            .context(NoAnswer { host: host.clone() })
+                    } else if unreachable(&error) {
                         error.context(Offline)
                     } else if error.chain().any(|cause| {
                         cause
@@ -6265,6 +6300,86 @@ impl Client {
         self.save();
     }
 
+    /// A draft save whose answer was `lost` may have been made all the same (the server
+    /// stored it, and its answer never came): it is looked for in Drafts by its Message-ID,
+    /// which every save makes anew, on a new connection. There: saved, so the save is not
+    /// made twice. Not there (a slow server may still be storing it), or it could not be
+    /// looked for: `lost`, and a copy that turns out to be there is taken out by the next
+    /// save of this draft.
+    fn saved_after_all(
+        &self,
+        id: Option<&str>,
+        outgoing: &Outgoing,
+        message_id: &str,
+        lost: anyhow::Error,
+    ) -> Result<String> {
+        if let Ok(Some(key)) = self.draft_key(message_id) {
+            return Ok(key);
+        }
+        if let Some(of) = draft_of(id, outgoing) {
+            let mut unconfirmed = self.unconfirmed_drafts.lock().unwrap();
+            unconfirmed.push((of, message_id.to_string()));
+        }
+        Err(lost)
+    }
+
+    /// The key of the draft in Drafts with this Message-ID, if there is one.
+    fn draft_key(&self, message_id: &str) -> Result<Option<String>> {
+        self.with(true, |connection| {
+            #[cfg(test)]
+            self.cut_for_test(connection)?;
+            let Some(folder) = self.folder(connection, Role::Drafts)? else {
+                return Ok(None);
+            };
+            let mailbox = Self::select(connection, &folder.name)?;
+            let validity = mailbox.uid_validity.unwrap_or(0);
+            Ok(find_by_message_id(&mut connection.session, message_id)?
+                .map(|uid| message_key(&folder.name, validity, uid)))
+        })
+    }
+
+    /// Takes out the copies of this draft whose save lost its answer (`saved_after_all`),
+    /// now that it was saved again or sent. Those still not found stay for the next time.
+    fn take_out_unconfirmed(&self, id: Option<&str>, outgoing: &Outgoing) {
+        let Some(of) = draft_of(id, outgoing) else {
+            return;
+        };
+        let mine: Vec<String> = {
+            let mut unconfirmed = self.unconfirmed_drafts.lock().unwrap();
+            let (mine, others) = std::mem::take(&mut *unconfirmed)
+                .into_iter()
+                .partition(|(draft, _)| *draft == of);
+            *unconfirmed = others;
+            mine.into_iter().map(|(_, message_id)| message_id).collect()
+        };
+        for message_id in mine {
+            let taken = match self.draft_key(&message_id) {
+                Ok(Some(key)) => self.remove_draft(&key),
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if taken.is_err() {
+                let mut unconfirmed = self.unconfirmed_drafts.lock().unwrap();
+                unconfirmed.push((of.clone(), message_id));
+            }
+        }
+    }
+
+    /// Tests: cuts this connection, as a server whose answer never comes would, while
+    /// `cut` asks for it.
+    #[cfg(test)]
+    fn cut_for_test(&self, connection: &mut Connection) -> Result<()> {
+        let left = self.cut.load(Ordering::Relaxed);
+        if left == 0 {
+            return Ok(());
+        }
+        self.cut.store(left - 1, Ordering::Relaxed);
+        if let Some(socket) = &connection.socket {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+    }
+
     /// The Message-ID Nimbra gave the draft `id` as it saved it, while that save is among
     /// the last `SAVED_DRAFTS_KEPT`. Never the index's: a draft another client saved may
     /// keep its Message-ID from one save to the next, and that client's newer save is not
@@ -6583,6 +6698,8 @@ impl Client {
                 .append(&folder.name, raw)
                 .flags(flags.iter().cloned())
                 .finish()?;
+            #[cfg(test)]
+            self.cut_for_test(connection)?;
             // Tagged OK confirms APPEND even without UIDPLUS. Only Drafts needs a key.
             if role == Role::Sent {
                 return Ok(None);
@@ -7666,14 +7783,18 @@ impl Provider for Client {
         let from = self.sender(outgoing);
         let message_id = crate::mail::new_message_id(&from.address)?;
         let raw = outgoing.to_rfc822_from(&from, &message_id, true, &extra, &self.keys())?;
-        let key = self
-            .append(
-                Role::Drafts,
-                &raw,
-                &message_id,
-                &[::imap::types::Flag::Draft, ::imap::types::Flag::Seen],
-            )?
-            .ok_or_else(|| anyhow!("The draft was saved, but the server did not say where."))?;
+        let appended = self.append(
+            Role::Drafts,
+            &raw,
+            &message_id,
+            &[::imap::types::Flag::Draft, ::imap::types::Flag::Seen],
+        );
+        let key = match appended {
+            // The connection broke or timed out once the draft may have reached the server.
+            Err(lost) if broken(&lost) => self.saved_after_all(id, outgoing, &message_id, lost)?,
+            appended => appended?
+                .ok_or_else(|| anyhow!("The draft was saved, but the server did not say where."))?,
+        };
         {
             let mut saved = self.saved_drafts.lock().unwrap();
             saved.truncate(SAVED_DRAFTS_KEPT - 1);
@@ -7682,6 +7803,7 @@ impl Provider for Client {
         if let Some(old) = id {
             let _ = self.remove_draft(old);
         }
+        self.take_out_unconfirmed(id, outgoing);
         self.writes.fetch_add(1, Ordering::Relaxed);
         self.drafts_changed();
         let thread_id = parse_key(&key)
@@ -7760,7 +7882,9 @@ impl Provider for Client {
             .to_rfc822_with_bcc_from(&from, &message_id, false, &extra, &self.keys())
             .map_err(crate::mail::before_sending)?;
         let recipients: Vec<String> = to.into_iter().chain(cc).chain(bcc).collect();
-        self.deliver(&message, &recipients, &message_id, draft)
+        let sent = self.deliver(&message, &recipients, &message_id, draft)?;
+        self.take_out_unconfirmed(draft, outgoing);
+        Ok(sent)
     }
 
     fn empty_bin(&self, bin: crate::mail::Bin) -> Result<usize> {
@@ -9295,6 +9419,20 @@ fn unreachable(error: &anyhow::Error) -> bool {
             cause.downcast_ref::<::imap::Error>(),
             Some(::imap::Error::Io(_) | ::imap::Error::ConnectionLost)
         ) || cause.downcast_ref::<std::io::Error>().is_some()
+    })
+}
+
+/// A read or write that waited out its timeout (`tls::IO_TIMEOUT`): the server is slow to
+/// answer, which does not say the network is gone. A socket timeout is `WouldBlock` on Unix
+/// and `TimedOut` on Windows.
+fn timed_out(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    error.chain().any(|cause| {
+        let io = match cause.downcast_ref::<::imap::Error>() {
+            Some(::imap::Error::Io(io)) => Some(io),
+            _ => cause.downcast_ref::<std::io::Error>(),
+        };
+        io.is_some_and(|io| matches!(io.kind(), TimedOut | WouldBlock))
     })
 }
 
@@ -12538,6 +12676,34 @@ mod tests {
         ] {
             assert!(broken(&gone) && unreachable(&gone));
         }
+    }
+
+    #[test]
+    fn a_reply_that_times_out_is_no_answer_not_offline() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            assert!(timed_out(&anyhow::Error::new(::imap::Error::Io(
+                Error::from(kind)
+            ))));
+            assert!(timed_out(&anyhow::Error::new(Error::from(kind))));
+        }
+        for gone in [
+            anyhow::Error::new(::imap::Error::ConnectionLost),
+            anyhow::Error::new(Error::from(ErrorKind::ConnectionReset)),
+        ] {
+            assert!(!timed_out(&gone));
+        }
+        // As run_on gives it: NoAnswer is what is said; Offline stays, so it is tried again.
+        let slow = anyhow::Error::new(Error::from(ErrorKind::WouldBlock))
+            .context(Offline)
+            .context(NoAnswer {
+                host: "imap.example.com".into(),
+            });
+        assert_eq!(
+            slow.to_string(),
+            "imap.example.com took too long to answer. Try again in a moment."
+        );
+        assert!(slow.is::<Offline>());
     }
 
     #[test]
@@ -16680,6 +16846,27 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_not_confirmed_is_never_taken_for_another() {
+        let new = |to: &str, subject: &str| Outgoing {
+            to: to.into(),
+            subject: subject.into(),
+            ..Default::default()
+        };
+        let trip = new("ana@example.com", "Trip");
+        assert!(draft_of(None, &trip).is_some());
+        assert_eq!(draft_of(None, &trip), draft_of(None, &trip.clone()));
+        assert_ne!(
+            draft_of(None, &trip),
+            draft_of(None, &new("ben@example.com", "Trip"))
+        );
+        assert_ne!(draft_of(None, &trip), draft_of(Some("d1"), &trip));
+        // Two new messages with no subject cannot be told apart: neither is remembered.
+        assert_eq!(draft_of(None, &new("", " ")), None);
+        // One saved before is known by its id.
+        assert!(draft_of(Some("d1"), &new("", "")).is_some());
+    }
+
+    #[test]
     fn a_list_never_goes_past_a_folder_not_indexed_that_far() {
         let folder = Folder {
             name: "Old".into(),
@@ -19756,6 +19943,54 @@ mod live {
 
         c.change(&id, Change::Unarchive).unwrap();
         assert_eq!(counts(), [1, 1, 0]);
+    }
+
+    /// A draft the server saved, whose answer never came (the connection broke or timed
+    /// out): found in Drafts by its Message-ID, so it is saved, once. One that could not be
+    /// looked for either is taken out by the next save of the same draft, and no other.
+    #[test]
+    #[ignore]
+    fn live_a_draft_saved_without_an_answer_is_kept_once() {
+        let user = format!("unanswered{}@example.org", std::process::id());
+        let c = client(&user);
+        let draft = |subject: &str| Outgoing {
+            to: "ana@example.com".into(),
+            subject: subject.into(),
+            body: "Hello".into(),
+            ..Default::default()
+        };
+        let subjects = || {
+            let (rows, _) = c.threads_page(View::Drafts, None, 30, None).unwrap();
+            let mut subjects: Vec<String> = rows.into_iter().map(|r| r.subject).collect();
+            subjects.sort();
+            subjects
+        };
+        c.save_draft(None, &draft("Other")).unwrap();
+
+        // The answer is lost, the draft found: saved.
+        c.cut.store(1, Ordering::Relaxed);
+        let saved = c.save_draft(None, &draft("Found")).unwrap();
+        assert_eq!(subjects(), ["Found", "Other"]);
+        let again = c.save_draft(Some(&saved.id), &draft("Found")).unwrap();
+        assert_ne!(again.id, saved.id);
+        assert_eq!(subjects(), ["Found", "Other"], "saved twice");
+
+        // The answer is lost, and the look for it fails too: not saved, as far as anyone
+        // can tell, though the server has it (the look is tried twice).
+        c.cut.store(3, Ordering::Relaxed);
+        let lost = c.save_draft(None, &draft("Lost")).unwrap_err();
+        assert!(broken(&lost), "{lost:#}");
+        assert_eq!(subjects(), ["Found", "Lost", "Other"]);
+        // Another draft saved meanwhile leaves it.
+        c.save_draft(None, &draft("Else")).unwrap();
+        assert_eq!(subjects(), ["Else", "Found", "Lost", "Other"]);
+        // Saved again: one copy.
+        c.save_draft(None, &draft("Lost")).unwrap();
+        assert_eq!(
+            subjects(),
+            ["Else", "Found", "Lost", "Other"],
+            "saved twice"
+        );
     }
 
     /// A server that gives a saved draft a new UID by itself, as Proton Mail Bridge does
