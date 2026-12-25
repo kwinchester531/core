@@ -4,6 +4,28 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- `scheduled::SendReport` has a new case, `Refused(why)`, and `outbox::CaughtUp` a new field, `not_made`, so code that matches the first or builds the second must take them in. See Changed.
+
+### Added
+- `MailStore::forget_deleted` takes a conversation just deleted for good out of the kept mail, and says when some of it stays on the server and is to be checked again. `Store::clear_mail_soon` clears an account's kept mail and leaves what no server has.
+
+### Changed
+- A scheduled message the server refuses says why (`SendReport::Refused`), where it was tried again in silence. It stays on the schedule.
+- `outbox::CaughtUp::not_made` names the conversations whose waiting changes the server never took, so an app can show them where they still are.
+
+### Fixed
+- **Delete forever deletes only what is in Trash.** Deleting a trashed conversation for good also erased its messages outside Trash, on every kind of account: a reply that came since, or the user's own message in Sent. Now what is in Trash goes (with nothing there, what is in Spam), and the rest stays.
+- **On IMAP and Microsoft accounts, a move or a delete never lands on another message.** After a folder was numbered anew on the server (moved to another server, or made again), Archive or Delete could take whichever message had the old number. The engine now looks again first. It also makes sure that a message is still in its other folder before it deletes an extra copy, which another mail program could have moved there meanwhile, and it no longer takes such a move for a server that keeps each message in one folder.
+- **Deleting on an IMAP server without UIDPLUS leaves alone what another mail program only marked as deleted.**
+- **Different messages with the same Message-ID are all listed and kept.** Some scanners and scripts give every message the same one. Only one of them showed, and Archive or Delete erased the others.
+- **Restore works again after a dropped connection.** A second try put the messages in the Inbox instead of the folder they came from, or left them there twice.
+- **A message deleted from a conversation stays deleted** when the rest of it is moved, labelled or taken back from Done.
+- **On JMAP accounts, deleting a label or emptying Trash never takes a message that is somewhere else too**, and a refusal in the middle of a change is told rather than passed over. A sent message is kept when the account has no Sent mailbox.
+- Changes that waited for the connection are kept while a Gmail server has trouble (5xx), instead of being set aside, and emptying Trash is never made again by itself after a crash, when it could take what was trashed since.
+- Clearing the mail kept on the device leaves messages waiting to be sent, messages to send later, changes waiting for the connection, snoozes and reminders. They were deleted with it.
+- A record that the disk would not give is no longer replaced by an empty one with the newest change alone (the offline queue, the send-later list).
+
 ## [0.1.126] - 2026-12-25
 
 ### Breaking
