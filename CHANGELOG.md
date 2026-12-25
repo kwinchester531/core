@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+
+- `MailStore::forget_deleted` takes a conversation just deleted for good out of the kept mail, and says when some of it stays on the server and is to be checked again.
+
 ### Changed
 
 - **A brand's logo comes from its main domain only.** `bimi::logo` looked up the subdomain a message was sent from first, so a sender using one subdomain per recipient could tell who had received their mail, and when. It now asks only for the organisational domain, once for all of its subdomains, and needs a DMARC policy enforced for those too. The few brands with a logo on a subdomain alone, such as Target, show none.
@@ -18,6 +22,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **Folder names and the mail host stay out of the log** when an IMAP message can't be read. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **A search no longer lists every email on servers that ignore its words.** QQ Mail's IMAP server appears to answer any search with the whole folder, which buried the right results. The engine now checks a doubtful answer once with a word no email has. Where that finds mail too, it searches what it has indexed instead (people, subjects and previews), and `search_count` answers `None`. A server that only trips over `CHARSET UTF-8` is searched without it.
 - **A slow IMAP server no longer gets slower with every check.** A check the app had given up on (`quota::unless`) still signed in and asked the server when its turn on the connection came, for up to two timeouts, so checks piled up for many minutes and held up new mail and waiting changes. It now ends without asking anything.
+- **On IMAP and Microsoft accounts, Delete forever deletes only what is in Trash.** Deleting a trashed conversation for good also erased its messages outside Trash: a reply that came since, or the user's own message in Sent. Now what is in Trash goes (with nothing there, what is in Spam), and the rest stays.
+- **On IMAP and Microsoft accounts, a move or a delete never lands on another message.** After a folder was numbered anew on the server (moved to another server, or made again), Archive or Delete could take whichever message had the old number. The engine now looks again first. It also makes sure that a message is still in its other folder before it deletes an extra copy, which another mail program could have moved there meanwhile, and it no longer takes such a move for a server that keeps each message in one folder.
+- **Deleting on an IMAP server without UIDPLUS leaves alone what another mail program only marked as deleted.**
+- **Different messages with the same Message-ID are all listed and kept.** Some scanners and scripts give every message the same one. Only one of them showed, and Archive or Delete erased the others.
+- **Restore works again after a dropped connection.** A second try put the messages in the Inbox instead of the folder they came from, or left them there twice.
+- **A message deleted from a conversation stays deleted** when the rest of it is moved, labelled or taken back from Done.
 
 ## [0.1.126] - 2026-12-25
 
