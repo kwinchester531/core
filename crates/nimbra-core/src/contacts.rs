@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,8 @@ const KEY: &str = "contacts";
 const BOOK_VERSION: u32 = 1;
 /// The most people kept for an account: the lowest scored go first.
 const MOST_PEOPLE: usize = 3000;
+/// How often what is learnt in the background is saved, at most.
+const SAVED_EVERY: Duration = Duration::from_secs(10);
 /// The times kept of each kind (sent to, seen with), newest first.
 const TIMES_KEPT: usize = 8;
 /// How many of the newest sent and received messages the first look reads.
@@ -440,6 +442,9 @@ struct State {
     store: Option<Arc<Store>>,
     /// The account's own addresses, lowercase.
     me: Vec<String>,
+    /// When the book was last saved, and whether it has learnt something since.
+    saved: Option<Instant>,
+    unsaved: bool,
 }
 
 /// What one account's connection knows of the people it writes with. Shared by the
@@ -517,7 +522,7 @@ impl Contacts {
         state.book = saved;
         state.store = Some(store.clone());
         if learnt || outdated {
-            Self::save(&state);
+            Self::save(&mut state);
         }
         drop(state);
         self.moved();
@@ -525,9 +530,11 @@ impl Contacts {
 
     /// Hands the book to the store's writer, once there is one. Until then the book is
     /// only what was learnt since launch, and `attach` adds it to what is kept.
-    fn save(state: &State) {
+    fn save(state: &mut State) {
         if let Some(store) = &state.store {
             store.save_soon(KEY, state.book.clone());
+            state.saved = Some(Instant::now());
+            state.unsaved = false;
         }
     }
 
@@ -539,7 +546,7 @@ impl Contacts {
             chosen: std::mem::take(&mut state.book.chosen),
             ..Book::default()
         };
-        Self::save(&state);
+        Self::save(&mut state);
         drop(state);
         self.moved();
     }
@@ -553,7 +560,7 @@ impl Contacts {
             Some(category) => state.book.chosen.insert(address, category),
             None => state.book.chosen.remove(&address),
         };
-        Self::save(&state);
+        Self::save(&mut state);
         drop(state);
         self.moved();
     }
@@ -578,7 +585,14 @@ impl Contacts {
         if changed {
             // In a full book each stranger pushes one out, which sorts no mail anew.
             wrote |= book.prune(now_ms());
-            Self::save(&state);
+            state.unsaved = true;
+        }
+        // The fill of older mail teaches a little several times a second: not all of the
+        // book each time.
+        let waits = crate::quota::current() == crate::quota::Priority::Background
+            && state.saved.is_some_and(|at| at.elapsed() < SAVED_EVERY);
+        if state.unsaved && !waits {
+            Self::save(&mut state);
         }
         drop(state);
         if wrote {
@@ -663,7 +677,7 @@ impl Contacts {
         scan.done = next.is_none() || scan.taken >= most;
         scan.next = next;
         let more = !(book.sent_scan.done && book.received_scan.done);
-        Self::save(&state);
+        Self::save(&mut state);
         drop(state);
         self.moved();
         Ok(more)
@@ -1879,6 +1893,27 @@ mod tests {
         let ben = person("Ben", "ben@example.com");
         contacts.learn(&[met(me_person(), &[ben], now - 900 * DAY, true)]);
         assert!(contacts.generation() > before);
+    }
+
+    #[test]
+    fn the_fill_saves_the_book_now_and_then_and_what_it_held_back_goes_with_the_next() {
+        let store = Arc::new(Store::temp());
+        let contacts = Contacts::new("me@example.com");
+        contacts.attach(&store);
+        let ana = met(person("Ana", "ana@example.com"), &[me_person()], 1, false);
+        let ben = met(person("Ben", "ben@example.com"), &[me_person()], 2, false);
+        let kept = || {
+            crate::store::flush_store(&store, Instant::now() + Duration::from_secs(10));
+            let book: Option<Book> = store.load(KEY);
+            book.map_or(0, |book| book.people.len())
+        };
+        crate::quota::background(|| contacts.learn(std::slice::from_ref(&ana)));
+        assert_eq!(kept(), 1);
+        crate::quota::background(|| contacts.learn(std::slice::from_ref(&ben)));
+        assert_eq!(kept(), 1);
+        // Someone reads a conversation, though it teaches nothing new.
+        contacts.learn(std::slice::from_ref(&ana));
+        assert_eq!(kept(), 2);
     }
 
     #[test]
