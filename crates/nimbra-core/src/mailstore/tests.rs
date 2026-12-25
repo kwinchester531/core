@@ -2792,7 +2792,7 @@ fn a_search_reads_only_the_newest_rows_it_answers() {
                         .prepare(&every)?
                         .query_map(params![word, count, mail::SHARED], |r| r.get(0))?
                         .collect::<rusqlite::Result<Vec<i64>>>()?;
-                    let found = newest_found(c, word, messages, count as usize)?;
+                    let found = newest_found(c, word, messages, count as usize, None)?;
                     assert_eq!(found, sorted, "{word} {count}");
                     assert_eq!(found.len(), kept.min(count as usize), "{word}");
                 }
@@ -3673,5 +3673,39 @@ fn questions_of_every_row_read_the_small_index() {
         Ok(())
     })
     .unwrap();
+    remove_db(&db);
+}
+
+#[test]
+fn a_long_search_answer_pages_from_the_kept_mail() {
+    let db = MailStore::temp();
+    let fake = Fake::new("me@example.com");
+    let now = now_ms();
+    for n in 0..75 {
+        let labels: &[&str] = if n % 3 == 0 { &["TRASH"] } else { &["INBOX"] };
+        fake.add(Fake::thread(
+            &format!("t{n}"),
+            labels,
+            now - n as i64 * 60_000,
+        ));
+    }
+    page(&*fake, &db, View::Inbox, None, None, 100).unwrap();
+    page(&*fake, &db, View::Trash, None, None, 100).unwrap();
+    let query = Query::parse("snippet -in:trash").unwrap();
+    let mut seen = ids(&db.search(&query, 20, |_| None).unwrap());
+    assert_eq!(seen.len(), 20);
+    loop {
+        let last = seen.last().unwrap().clone();
+        let next = ids(&db.search_after(&query, 20, |_| None, &last).unwrap());
+        if next.is_empty() {
+            break;
+        }
+        seen.extend(next);
+    }
+    let every: Vec<String> = (0..75)
+        .filter(|n| n % 3 != 0)
+        .map(|n| format!("t{n}"))
+        .collect();
+    assert_eq!(seen, every);
     remove_db(&db);
 }

@@ -730,7 +730,20 @@ impl MailStore {
         count: usize,
         label: impl Fn(&str) -> Option<String>,
     ) -> Result<Vec<Row>> {
-        self.search_rows(query, count, label, false)
+        self.search_rows(query, count, label, false, None)
+    }
+
+    /// `search`'s next page: the threads it finds listed after the kept thread `after`
+    /// (the last row of the page before), so a long answer is paged from the kept mail too.
+    /// Nothing when that thread is no longer kept. Blocking (disk).
+    pub fn search_after(
+        &self,
+        query: &Query,
+        count: usize,
+        label: impl Fn(&str) -> Option<String>,
+        after: &str,
+    ) -> Result<Vec<Row>> {
+        self.search_rows(query, count, label, false, Some(after))
     }
 
     /// `search` of the messages kept one by one (`mail::message_row_id`), for a list of
@@ -742,7 +755,7 @@ impl MailStore {
         count: usize,
         label: impl Fn(&str) -> Option<String>,
     ) -> Result<Vec<Row>> {
-        self.search_rows(query, count, label, true)
+        self.search_rows(query, count, label, true, None)
     }
 
     /// `search` of the conversations, or of the `messages` kept one by one.
@@ -752,6 +765,7 @@ impl MailStore {
         count: usize,
         label: impl Fn(&str) -> Option<String>,
         messages: bool,
+        after: Option<&str>,
     ) -> Result<Vec<Row>> {
         let Some((matching, rest)) = fts_query(query) else {
             return Ok(Vec::new());
@@ -767,8 +781,22 @@ impl MailStore {
                 "SELECT {COLUMNS} FROM threads t LEFT JOIN contents c ON c.thread = t.rowid
                  WHERE t.rowid = ?1"
             ))?;
+            // Where the page before ended, in the order rows are listed.
+            let past = match after {
+                Some(id) => {
+                    let place = db
+                        .prepare_cached("SELECT timestamp_ms, rowid FROM threads WHERE id = ?1")?
+                        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?;
+                    match place {
+                        Some(place) => Some(place),
+                        None => return Ok(Vec::new()),
+                    }
+                }
+                None => None,
+            };
             let mut found = Vec::new();
-            for rowid in newest_found(&db, &matching, messages, most)? {
+            for rowid in newest_found(&db, &matching, messages, most, past)? {
                 if found.len() == count {
                     break;
                 }
@@ -2310,16 +2338,25 @@ fn kept_sql() -> String {
 const LOOK_UP: usize = if cfg!(test) { 10 } else { 1000 };
 
 /// The rows a search finds (`matching`, an FTS5 query), newest first: `most` at most, none a
-/// shared mailbox's.
-fn newest_found(db: &Connection, matching: &str, messages: bool, most: usize) -> Result<Vec<i64>> {
+/// shared mailbox's, and only those listed after `past` (a row's time and rowid) with one.
+fn newest_found(
+    db: &Connection,
+    matching: &str,
+    messages: bool,
+    most: usize,
+    past: Option<(i64, i64)>,
+) -> Result<Vec<i64>> {
     crate::quota::go_on()?;
     let mut found = db
         .prepare_cached("SELECT rowid FROM search WHERE search MATCH ?1")?
         .query_map([matching], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
     crate::quota::go_on()?;
+    let past = past.map_or(String::new(), |(at, rowid)| {
+        format!(" AND (timestamp_ms < {at} OR (timestamp_ms = {at} AND rowid < {rowid}))")
+    });
     let listed = format!(
-        "{} AND NOT EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?1)",
+        "{} AND NOT EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?1){past}",
         rows_of(messages)
     );
     if found.len() <= LOOK_UP {
