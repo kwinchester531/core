@@ -7,10 +7,14 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Added
 
 - `MailStore::forget_deleted` takes a conversation just deleted for good out of the kept mail, and says when some of it stays on the server and is to be checked again.
+### Breaking
+
+- `outbox::CaughtUp` has a new field, `not_made`, so code that builds one must take it in. See Changed.
 
 ### Changed
 
 - **A brand's logo comes from its main domain only.** `bimi::logo` looked up the subdomain a message was sent from first, so a sender using one subdomain per recipient could tell who had received their mail, and when. It now asks only for the organisational domain, once for all of its subdomains, and needs a DMARC policy enforced for those too. The few brands with a logo on a subdomain alone, such as Target, show none.
+- `outbox::CaughtUp::not_made` names the conversations whose waiting changes the server never took, so an app can show them where they still are.
 
 ### Fixed
 
@@ -28,6 +32,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **Different messages with the same Message-ID are all listed and kept.** Some scanners and scripts give every message the same one. Only one of them showed, and Archive or Delete erased the others.
 - **Restore works again after a dropped connection.** A second try put the messages in the Inbox instead of the folder they came from, or left them there twice.
 - **A message deleted from a conversation stays deleted** when the rest of it is moved, labelled or taken back from Done.
+- **On Gmail and JMAP accounts, Delete forever deletes only what is in Trash.** Deleting a trashed conversation for good also erased its messages outside Trash. Now what is in Trash goes (with nothing there, what is in Spam), and the rest stays.
+- **On JMAP accounts, deleting a label or emptying Trash never takes a message that is somewhere else too**, and a refusal in the middle of a change is told rather than passed over. A sent message is kept when the account has no Sent mailbox.
+- Changes that waited for the connection are kept while a Gmail server has trouble (5xx), instead of being set aside, and emptying Trash is never made again by itself after a crash, when it could take what was trashed since.
 
 ## [0.1.126] - 2026-12-25
 
