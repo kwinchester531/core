@@ -54,6 +54,19 @@ static MAKING_KEY: Mutex<()> = Mutex::new(());
 static UNREADABLE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// The writer's lane for what changes every record (no record has an empty name).
 const EVERY_RECORD: &str = "";
+/// The records of what the user asked for that no server has: messages waiting to be sent or
+/// filed in Sent, those to send later, changes waiting for the connection, and snoozes.
+/// Clearing the kept mail leaves them (by the start of their file's name).
+const ONLY_HERE: [&str; 8] = [
+    "sending-",
+    "sent-copy-",
+    "ok-sent-copy-",
+    "scheduled.",
+    "due-",
+    "outbox.",
+    "on-the-way.",
+    "snoozed.",
+];
 /// How long a read waits for the writer before it reads what is on disk all the same.
 const READ_WAIT: Duration = Duration::from_secs(10);
 
@@ -471,6 +484,20 @@ impl Store {
         Store::open_with(other.dir.clone(), &[9; 32], Writer::new()).unwrap()
     }
 
+    /// What a launch would find had the app been killed now: a copy of what is on disk,
+    /// without what waits to be written.
+    #[cfg(test)]
+    pub(crate) fn temp_killed(&self) -> Self {
+        let name = format!("nimbra-test-{}", random_suffix().unwrap());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in std::fs::read_dir(&self.dir).unwrap().flatten() {
+            // One may be renamed into place meanwhile.
+            let _ = std::fs::copy(file.path(), dir.join(file.file_name()));
+        }
+        Store::open_with(dir, &[9; 32], Writer::new()).unwrap()
+    }
+
     /// Saves a record under `name`, replacing any previous one, after what was handed to
     /// the writer for it. Blocking.
     pub fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
@@ -576,6 +603,18 @@ impl Store {
         self.read_record(name, |bytes| serde_json::from_slice(bytes).ok())
     }
 
+    /// A record about to be changed and saved again: a new one with none kept yet. One the
+    /// disk would not give is an error, or what it holds (the changes and messages waiting
+    /// for the connection, the send-later list) would be replaced by the change alone.
+    fn read_to_change<T: DeserializeOwned + Default>(&self, name: &str) -> Result<T> {
+        if let Err(error) = std::fs::File::open(self.path(name)?)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+        Ok(self.read(name).unwrap_or_default())
+    }
+
     pub(crate) fn load_bytes(&self, name: &str) -> Option<Vec<u8>> {
         self.wait_for_writer(name, Some(READ_WAIT)).then_some(())?;
         self.read_record(name, |bytes| Some(bytes.to_vec()))
@@ -639,7 +678,7 @@ impl Store {
     ) -> Result<T> {
         self.wait_for_writer(name, None);
         holding(&self.key(name), || {
-            let mut value: T = self.read(name).unwrap_or_default();
+            let mut value: T = self.read_to_change(name)?;
             change(&mut value);
             self.write_record(name, &value, durable)?;
             Ok(value)
@@ -681,9 +720,10 @@ impl Store {
             name,
             |lane| lane.changed = taken,
             move |store, name| {
-                let mut value: T = store.read(name).unwrap_or_default();
-                let said = change(&mut value);
-                let written = store.write(name, &value).map(|()| said);
+                let written = store.read_to_change(name).and_then(|mut value: T| {
+                    let said = change(&mut value);
+                    store.write(name, &value).map(|()| said)
+                });
                 if let Err(error) = &written {
                     eprintln!("nimbra: could not save “{name}”: {error:#}");
                 }
@@ -715,7 +755,13 @@ impl Store {
     /// Deletes every stored record (keeps the key, so the store can be reused), after what
     /// was handed to the writer before.
     pub fn clear_soon(self: &Arc<Self>) {
-        self.hand_over(EVERY_RECORD, |_| {}, |store, _| store.clear());
+        self.hand_over(EVERY_RECORD, |_| {}, |store, _| store.clear(&[]));
+    }
+
+    /// `clear_soon` of the account's mail alone: what the user asked for and no server has
+    /// stays (`ONLY_HERE`).
+    pub fn clear_mail_soon(self: &Arc<Self>) {
+        self.hand_over(EVERY_RECORD, |_| {}, |store, _| store.clear(&ONLY_HERE));
     }
 
     fn hand_over(
@@ -922,9 +968,14 @@ impl Store {
         default_dir(account).is_ok_and(|dir| empty_list_at(&dir, name))
     }
 
-    fn clear(&self) {
+    /// Deletes every record but those whose file's name starts as one of `kept`.
+    fn clear(&self, kept: &[&str]) {
+        let stays = |name: &std::ffi::OsStr| {
+            let name = name.to_str().unwrap_or_default();
+            kept.iter().any(|kept| name.starts_with(kept))
+        };
         if let Ok(entries) = std::fs::read_dir(&self.dir) {
-            for entry in entries.flatten() {
+            for entry in entries.flatten().filter(|e| !stays(&e.file_name())) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -934,7 +985,7 @@ impl Store {
             if let Ok(folder) = within_folder(&id)
                 && let Ok(entries) = std::fs::read_dir(self.dir.join(folder))
             {
-                for entry in entries.flatten() {
+                for entry in entries.flatten().filter(|e| !stays(&e.file_name())) {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -1402,6 +1453,44 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(store.load::<Vec<u32>>("view-0"), None);
         assert_eq!(store.load::<Vec<u32>>("view-1").unwrap(), [2]);
+        std::fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_the_mail_leaves_what_no_server_has() {
+        let store = Arc::new(Store::temp());
+        let kept = ["outbox", "scheduled", "snoozed", "sending-1", "sent-copy-1"];
+        for name in kept.into_iter().chain(["view-inbox", "meta"]) {
+            store.save(name, &1).unwrap();
+        }
+        store.clear_mail_soon();
+        for name in kept {
+            assert_eq!(store.load::<u32>(name), Some(1), "{name}");
+        }
+        assert_eq!(store.load::<u32>("view-inbox"), None);
+        assert_eq!(store.load::<u32>("meta"), None);
+        // For another account, none of it.
+        store.clear_soon();
+        assert_eq!(store.load::<u32>("outbox"), None);
+        std::fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    /// What the disk would not give is not taken for an empty list and saved over.
+    #[test]
+    fn a_record_that_cannot_be_opened_is_not_replaced_by_a_change() {
+        let store = Arc::new(Store::temp());
+        // A folder in the record's place stands for a disk that refuses.
+        std::fs::create_dir(store.path("outbox").unwrap()).unwrap();
+        std::fs::write(store.path("outbox").unwrap().join("x"), "x").unwrap();
+        let mut asked = false;
+        let changed = store.update("outbox", |list: &mut Vec<u32>| {
+            asked = true;
+            list.push(1);
+        });
+        assert!(changed.is_err());
+        drop(changed);
+        let soon = store.update_soon("outbox", |list: &mut Vec<u32>| list.push(1));
+        assert!(futures::executor::block_on(soon).unwrap().is_err());
         std::fs::remove_dir_all(&store.dir).unwrap();
     }
 
