@@ -724,6 +724,48 @@ impl From<&Draft> for Outgoing {
     }
 }
 
+/// The files a draft already had (`Outgoing::kept`), downloaded to be attached again.
+/// Each names the message it was read from, and every save of a draft is a new message
+/// with the old one taken out: from a draft's second save on, a file kept since it was
+/// opened is no longer there. It is then read from the draft saved over (`over`), which
+/// has it, as the same name, type and size.
+pub(crate) fn kept_files(
+    outgoing: &Outgoing,
+    over: Option<&str>,
+    download: impl Fn(&Attachment) -> Result<Vec<u8>>,
+    draft: impl Fn(&str) -> Result<Draft>,
+) -> Result<Vec<OutgoingFile>> {
+    let mut now: Option<Vec<Attachment>> = None;
+    outgoing
+        .kept
+        .iter()
+        .map(|file| {
+            let bytes = match (download(file), over) {
+                (Err(error), Some(over)) if is_gone(&error) => {
+                    let now = now.get_or_insert_with(|| {
+                        draft(over).map(|d| d.attachments).unwrap_or_default()
+                    });
+                    match now.iter().find(|a| {
+                        a.message_id != file.message_id
+                            && a.name == file.name
+                            && a.mime == file.mime
+                            && a.size == file.size
+                    }) {
+                        Some(found) => download(found)?,
+                        None => return Err(error),
+                    }
+                }
+                (bytes, _) => bytes?,
+            };
+            Ok(OutgoingFile {
+                name: file.name.clone(),
+                mime: file.mime.clone(),
+                bytes,
+            })
+        })
+        .collect()
+}
+
 /// Splits a draft's text into what the user wrote and the quoted earlier message.
 pub(crate) fn split_quote(text: &str) -> (String, Option<String>) {
     let lines: Vec<&str> = text.lines().collect();
@@ -3615,6 +3657,58 @@ mod tests {
 
     /// The Inbox (and every mailbox but Sent, Drafts and All Mail) lists by the newest
     /// message that came in, those three by the newest; a row knows both (`place`).
+    #[test]
+    fn a_kept_file_whose_message_is_gone_is_read_from_the_draft_saved_over() {
+        let file = |message: &str, part: &str, name: &str| Attachment {
+            message_id: message.into(),
+            attachment_id: part.into(),
+            name: name.into(),
+            mime: "text/plain".into(),
+            size: 8,
+            rfc_message_id: None,
+        };
+        let outgoing = Outgoing {
+            kept: vec![file("old", "2", "plan.txt")],
+            ..Default::default()
+        };
+        let download = |a: &Attachment| match a.message_id.as_str() {
+            "now" => Ok(format!("{}:{}", a.attachment_id, a.name).into_bytes()),
+            _ => Err(anyhow!(Answered::gone(
+                "That message is not here any more."
+            ))),
+        };
+        // The draft as saved last: another file first, then this one under another part.
+        let draft = |id: &str| {
+            assert_eq!(id, "draft");
+            Ok(Draft {
+                id: id.into(),
+                thread_id: String::new(),
+                from: None,
+                to: String::new(),
+                cc: String::new(),
+                bcc: String::new(),
+                attachments: vec![file("now", "2", "notes.txt"), file("now", "3", "plan.txt")],
+                subject: String::new(),
+                body: String::new(),
+                quoted: None,
+                html: None,
+                reply: None,
+                protection: Default::default(),
+            })
+        };
+        let files = kept_files(&outgoing, Some("draft"), download, draft).unwrap();
+        assert_eq!(files[0].bytes, b"3:plan.txt");
+        // Not saved over a draft (a forward's file), or not in it: still gone.
+        let new = kept_files(&outgoing, None, download, draft);
+        assert!(new.is_err_and(|e| is_gone(&e)));
+        let other = Outgoing {
+            kept: vec![file("old", "2", "budget.txt")],
+            ..Default::default()
+        };
+        let missing = kept_files(&other, Some("draft"), download, draft);
+        assert!(missing.is_err_and(|e| is_gone(&e)));
+    }
+
     #[test]
     fn a_reply_sent_dates_its_thread_in_sent_and_drafts_only() {
         let met = |at| Met {
