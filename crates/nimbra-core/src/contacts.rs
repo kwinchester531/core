@@ -28,7 +28,7 @@ const KEY: &str = "contacts";
 const BOOK_VERSION: u32 = 1;
 /// The most people kept for an account: the lowest scored go first.
 const MOST_PEOPLE: usize = 3000;
-/// How often what is learnt in the background is saved, at most.
+/// How often what is learnt from mail received is saved, at most.
 const SAVED_EVERY: Duration = Duration::from_secs(10);
 /// The times kept of each kind (sent to, seen with), newest first.
 const TIMES_KEPT: usize = 8;
@@ -587,10 +587,12 @@ impl Contacts {
             wrote |= book.prune(now_ms());
             state.unsaved = true;
         }
-        // The fill of older mail teaches a little several times a second: not all of the
-        // book each time.
-        let waits = crate::quota::current() == crate::quota::Priority::Background
-            && state.saved.is_some_and(|at| at.elapsed() < SAVED_EVERY);
+        // One new message teaches it two or three times (its row, then its conversation), and
+        // the fill of older mail several times a second: not all of the book each time. What
+        // waits goes with the next mail listed or read. Who the user writes to never waits.
+        let background = crate::quota::current() == crate::quota::Priority::Background;
+        let waits =
+            (background || !wrote) && state.saved.is_some_and(|at| at.elapsed() < SAVED_EVERY);
         if state.unsaved && !waits {
             Self::save(&mut state);
         }
@@ -1896,7 +1898,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fill_saves_the_book_now_and_then_and_what_it_held_back_goes_with_the_next() {
+    fn mail_received_saves_the_book_now_and_then_and_mail_sent_at_once() {
         let store = Arc::new(Store::temp());
         let contacts = Contacts::new("me@example.com");
         contacts.attach(&store);
@@ -1909,11 +1911,20 @@ mod tests {
         };
         crate::quota::background(|| contacts.learn(std::slice::from_ref(&ana)));
         assert_eq!(kept(), 1);
-        crate::quota::background(|| contacts.learn(std::slice::from_ref(&ben)));
+        contacts.learn(std::slice::from_ref(&ben));
         assert_eq!(kept(), 1);
-        // Someone reads a conversation, though it teaches nothing new.
+        // Later, mail listed again: it teaches nothing new, but Ben is still to be saved.
+        contacts.state.lock().unwrap().saved = Instant::now().checked_sub(SAVED_EVERY);
         contacts.learn(std::slice::from_ref(&ana));
         assert_eq!(kept(), 2);
+        // Someone the user writes to is saved with it.
+        contacts.learn(&[met(
+            me_person(),
+            &[person("Cleo", "cleo@example.com")],
+            3,
+            true,
+        )]);
+        assert_eq!(kept(), 3);
     }
 
     #[test]
