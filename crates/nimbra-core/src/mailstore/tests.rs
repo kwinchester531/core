@@ -2775,44 +2775,28 @@ fn a_search_reads_only_the_newest_rows_it_answers() {
         Ok(())
     })
     .unwrap();
-    let steps = |c: &Connection, sql: &str| -> Result<Vec<String>> {
-        Ok(c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
-            .query_map(params!["Subject*", 5, mail::SHARED, 0], |r| r.get(3))?
-            .collect::<rusqlite::Result<_>>()?)
-    };
     for messages in [false, true] {
-        let sql = search_sql(messages);
-        // The same rows in the same order as every row found, read and sorted.
+        // The same rows in the same order as every row found, read and sorted: a common word,
+        // and one in a few rows (`LOOK_UP`).
         let every = format!(
-            "SELECT {COLUMNS} FROM search s JOIN threads t ON t.rowid = s.rowid
-             LEFT JOIN contents c ON c.thread = t.rowid
+            "SELECT t.rowid FROM search s JOIN threads t ON t.rowid = s.rowid
              WHERE search MATCH ?1 AND {}
                AND NOT EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?3)
-             ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2 OFFSET ?4",
+             ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2",
             rows_of(messages)
         );
         db.read(|c| {
-            let found = |sql: &str, count: i64| -> Result<Vec<(String, Option<Vec<u8>>)>> {
-                Ok(c.prepare(sql)?
-                    .query_map(params!["Subject*", count, mail::SHARED, 0], |r| {
-                        Ok((r.get(1)?, r.get(19)?))
-                    })?
-                    .collect::<rusqlite::Result<_>>()?)
-            };
-            for count in [0, 1, 5, 38, 39, 100] {
-                let rows = found(&sql, count)?;
-                assert_eq!(rows.len() as i64, count.min(39));
-                assert_eq!(rows, found(&every, count)?);
+            for (word, kept) in [("Subject*", 39), ("t3*", 10), ("nothing", 0)] {
+                for count in [0, 1, 5, 38, 39, 100] {
+                    let sorted = c
+                        .prepare(&every)?
+                        .query_map(params![word, count, mail::SHARED], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<i64>>>()?;
+                    let found = newest_found(c, word, messages, count as usize)?;
+                    assert_eq!(found, sorted, "{word} {count}");
+                    assert_eq!(found.len(), kept.min(count as usize), "{word}");
+                }
             }
-            // The contents are looked up once the rows are sorted and cut.
-            let plan = steps(c, &sql)?;
-            let at = |start: &str| plan.iter().position(|step| step.starts_with(start));
-            let (sorted, read) = (at("USE TEMP B-TREE FOR ORDER BY"), at("SEARCH c "));
-            assert!(sorted.is_some() && sorted < read, "{plan:?}");
-            assert!(
-                plan.iter().all(|step| !step.starts_with("SCAN t")),
-                "{plan:?}"
-            );
             Ok(())
         })
         .unwrap();
@@ -3191,10 +3175,6 @@ fn rows_of_one_kind_are_found_through_the_index_on_their_ids() {
     let (threads, messages) = (rows_of(false), rows_of(true));
     for sql in [
         format!("SELECT count(*) FROM threads WHERE {threads} AND ?1 <> ?2"),
-        format!(
-            "SELECT count(*), sum(message_count), min(timestamp_ms) FROM threads
-             WHERE {threads} AND ?1 <> ?2"
-        ),
         format!("SELECT id FROM threads WHERE {messages} AND ?1 <> ?2"),
         "SELECT thread FROM members WHERE mailbox >= ?1 AND mailbox < ?2".into(),
     ] {
@@ -3668,5 +3648,30 @@ fn a_search_narrowed_past_its_words_finds_older_matches_too() {
     assert!(answers_whole(&query));
     let found = db.search(&query, 30, |_| None).unwrap();
     assert_eq!(ids(&found), ["t197", "t198", "t199"]);
+    remove_db(&db);
+}
+
+/// What is asked of every row kept is answered from the small index, not from the rows.
+#[test]
+fn questions_of_every_row_read_the_small_index() {
+    let db = MailStore::temp();
+    db.read(|c| {
+        for sql in [
+            newest_first_sql(rows_of(false)),
+            kept_sql(),
+            "SELECT max(fetched_ms) FROM threads".into(),
+        ] {
+            let plan: Vec<String> = c
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map([], |r| r.get(3))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert!(
+                plan[0].contains("COVERING INDEX threads_brief"),
+                "{sql}: {plan:?}"
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
     remove_db(&db);
 }
