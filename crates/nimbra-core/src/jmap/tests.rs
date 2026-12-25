@@ -552,6 +552,24 @@ fn mailboxes_are_filters_and_searches_leave_out_spam_trash_and_hidden() {
 }
 
 #[test]
+fn from_me_is_the_accounts_own_address() {
+    let mut mailboxes = Mailboxes::default();
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+    let filter = |m: &Mailboxes, q: &str| {
+        m.search(&crate::query::Query::parse(q).unwrap(), today, |_| 0)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(filter(&mailboxes, "from:me"), json!({ "from": "me" }));
+    mailboxes.me = vec!["me@example.org".into()];
+    assert_eq!(
+        filter(&mailboxes, "from:me"),
+        json!({ "from": "me@example.org" })
+    );
+    assert_eq!(filter(&mailboxes, "from:megan"), json!({ "from": "megan" }));
+}
+
+#[test]
 fn search_words_are_jmap_conditions() {
     let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
     let mailboxes = Mailboxes::default();
@@ -955,6 +973,47 @@ fn the_index_keeps_threads_and_origins_in_the_store() {
     index.learn(&many(30_000));
     assert!(index.thread_of("M59999").is_some());
     assert!(index.thread_of("M0").is_none(), "the oldest went");
+}
+
+#[test]
+fn a_check_writes_the_index_only_when_it_learnt_something() {
+    let fake = Fake::start();
+    let store = std::sync::Arc::new(Store::temp());
+    let client = fake.client();
+    client.keep_rows_in(&store);
+    let (_, start) = client.profile().unwrap();
+    let (ana, _, _) = three_threads(&fake);
+    let check = |client: &Client, from: &str| client.history(from).unwrap().latest;
+    let point = check(&client, &start);
+    let written = store.stamp(sync::INDEX);
+    assert!(written.is_some());
+    // Nothing new, or only read: the threads are known.
+    let point = check(&client, &point);
+    client.change(&ana, Change::MarkRead).unwrap();
+    let point = check(&client, &point);
+    assert_eq!(store.stamp(sync::INDEX), written);
+    // The same for a client that read it from the store.
+    let again = fake.client();
+    again.keep_rows_in(&store);
+    let point = check(&again, &point);
+    assert_eq!(store.stamp(sync::INDEX), written);
+    // Something new is written, and so is all of it once the store was cleared.
+    fake.deliver(
+        &message("n1@x.test", "Ana <ana@x.test>", ME, "New", "", "Hi."),
+        "inbox",
+        &[],
+        9_000,
+    );
+    let point = check(&again, &point);
+    let newer = store.stamp(sync::INDEX);
+    assert_ne!(newer, written);
+    store.remove(sync::INDEX);
+    check(&again, &point);
+    let kept: sync::Index = store.load(sync::INDEX).unwrap();
+    assert_eq!(
+        kept.threads().len(),
+        again.index.lock().unwrap().threads().len()
+    );
 }
 
 // ------------------------------------------------------------------ reading

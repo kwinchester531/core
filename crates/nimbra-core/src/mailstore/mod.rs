@@ -532,22 +532,14 @@ impl MailStore {
     /// What the database keeps: its threads, their messages, and the oldest thread's
     /// time. Blocking (disk).
     pub fn kept(&self) -> Result<KeptMail> {
-        let kind = rows_of(false);
         self.read(|db| {
-            let (threads, messages, oldest_ms) = db.query_row(
-                &format!(
-                    "SELECT count(*), coalesce(sum(message_count), 0), min(timestamp_ms)
-                     FROM threads WHERE {kind}"
-                ),
-                [],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, Option<i64>>(2)?,
-                    ))
-                },
-            )?;
+            let (threads, messages, oldest_ms) = db.query_row(&kept_sql(), [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })?;
             Ok(KeptMail {
                 threads: threads.max(0) as u64,
                 messages: messages.max(0) as u64,
@@ -764,32 +756,34 @@ impl MailStore {
         let Some((matching, rest)) = fts_query(query) else {
             return Ok(Vec::new());
         };
-        // More than asked for when each row is still to be settled: some may not be found
-        // in the end.
-        let asked = if rest.is_empty() {
-            count
-        } else {
-            count.saturating_mul(4)
-        };
-        let rows = self.read(move |db| {
-            let mut statement = db.prepare_cached(&search_sql(messages))?;
-            let rows = statement
-                .query_map(params![matching, asked as i64, mail::SHARED], |row| {
-                    read_row(row, false, None)
-                })?
-                .map(|row| row.map(|(_, row)| row))
-                .collect::<rusqlite::Result<Vec<Row>>>()?;
-            Ok(rows)
-        })?;
+        // A row still to be settled may not be found in the end: they are read one after the
+        // other, newest first, until enough are found or the index has no more.
+        let most = if rest.is_empty() { count } else { usize::MAX };
         let today = crate::query::today();
-        Ok(rows
-            .into_iter()
-            .filter(|row| {
-                rest.is_empty()
-                    || rest.matches(row, &crate::query::haystack(row), today, &label) == Some(true)
-            })
-            .take(count)
-            .collect())
+        self.read(|db| {
+            // One look at the database, so the rows are the ones the index found.
+            let db = db.unchecked_transaction()?;
+            let mut read = db.prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM threads t LEFT JOIN contents c ON c.thread = t.rowid
+                 WHERE t.rowid = ?1"
+            ))?;
+            let mut found = Vec::new();
+            for rowid in newest_found(&db, &matching, messages, most)? {
+                if found.len() == count {
+                    break;
+                }
+                // Given up on: something else is typed by now (`quota::unless`).
+                crate::quota::go_on()?;
+                let (_, row) = read.query_row([rowid], |row| read_row(row, false, None))?;
+                if rest.is_empty()
+                    || rest.matches(&row, &crate::query::haystack(&row), today, &label)
+                        == Some(true)
+                {
+                    found.push(row);
+                }
+            }
+            Ok(found)
+        })
     }
 
     /// How many threads are kept, and how many with their messages. Blocking (disk).
@@ -1320,6 +1314,7 @@ const LEFT_SPAM_AND_TRASH: &str = "left_spam_and_trash";
 /// version, so a database tidied this way still opens in those versions.
 fn tidy(connection: &mut Connection) -> Result<()> {
     keep_columns(connection)?;
+    keep_brief(connection)?;
     keep_decrypted(connection)?;
     keep_listed(connection)?;
     keep_message_ids(connection)?;
@@ -1394,6 +1389,19 @@ fn keep_columns(connection: &mut Connection) -> Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+/// Adds the index that has what is asked of every row kept: when, which kind of row
+/// (`rows_of`), its labels, its messages and when it was kept. Answered from it, a question
+/// of them all (`MailStore::kept`, `kept_for`, `newest_found`) reads a few pages of a large
+/// database, where the rows themselves are most of it. An index older versions do not name
+/// but keep up, so the database still opens in them.
+fn keep_brief(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS threads_brief
+           ON threads (timestamp_ms DESC, id, message_count, labels, fetched_ms);",
+    )?;
     Ok(())
 }
 
@@ -1961,9 +1969,10 @@ fn kept_for(db: &Connection, kept: &Mailbox, since: Option<i64>) -> Result<Vec<K
         .flatten()
         .filter(|_| since.is_none());
     let mut every = db.prepare(&format!(
-        "SELECT {COLUMNS} FROM threads t {NO_CONTENTS}
-         WHERE {} AND (?1 IS NULL OR EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?1))
-           AND (?2 IS NULL OR t.fetched_ms >= ?2)",
+        "SELECT {COLUMNS} FROM threads t {NO_CONTENTS} WHERE t.rowid IN (
+           SELECT rowid FROM threads WHERE {}
+             AND (?1 IS NULL OR EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?1))
+             AND (?2 IS NULL OR fetched_ms >= ?2))",
         rows_of(kept.messages)
     ))?;
     let threads = every
@@ -2304,20 +2313,65 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
     (SELECT json_group_array(m.message_id) FROM message_ids m WHERE m.thread = t.rowid),
     t.received_ms";
 
-/// The newest rows the index finds (`MailStore::search`), with their contents: of `?1` (an
-/// FTS5 query), `?2` at most, none labelled `?3`. They are picked first and only those are
-/// read: a common word is in most of the mail kept, which would all be read to keep a few.
-fn search_sql(messages: bool) -> String {
-    let kind = rows_of(messages);
+/// What `MailStore::kept` asks: how many conversations, their messages, the oldest's time.
+fn kept_sql() -> String {
     format!(
-        "SELECT {COLUMNS} FROM (
-           SELECT t.rowid AS found FROM search s JOIN threads t ON t.rowid = s.rowid
-           WHERE search MATCH ?1 AND {kind}
-             AND NOT EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?3)
-           ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2)
-         JOIN threads t ON t.rowid = found LEFT JOIN contents c ON c.thread = t.rowid
-         ORDER BY t.timestamp_ms DESC, t.rowid DESC"
+        "SELECT count(*), coalesce(sum(message_count), 0), min(timestamp_ms)
+         FROM threads WHERE {}",
+        rows_of(false)
     )
+}
+
+/// Up to this many found, each is looked up; past it, the rows are gone through from the
+/// newest until enough of them are among those found. A common word is in most of the mail
+/// kept, and looking all of that up to sort it takes far longer.
+const LOOK_UP: usize = if cfg!(test) { 10 } else { 1000 };
+
+/// The rows a search finds (`matching`, an FTS5 query), newest first: `most` at most, none a
+/// shared mailbox's.
+fn newest_found(db: &Connection, matching: &str, messages: bool, most: usize) -> Result<Vec<i64>> {
+    crate::quota::go_on()?;
+    let mut found = db
+        .prepare_cached("SELECT rowid FROM search WHERE search MATCH ?1")?
+        .query_map([matching], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    crate::quota::go_on()?;
+    let listed = format!(
+        "{} AND NOT EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?1)",
+        rows_of(messages)
+    );
+    if found.len() <= LOOK_UP {
+        let mut look = db.prepare_cached(&format!(
+            "SELECT timestamp_ms, rowid FROM threads WHERE rowid = ?2 AND {listed}"
+        ))?;
+        let mut rows: Vec<(i64, i64)> = Vec::new();
+        for rowid in found {
+            let row = look.query_row(params![mail::SHARED, rowid], |r| Ok((r.get(0)?, r.get(1)?)));
+            rows.extend(row.optional()?);
+        }
+        rows.sort_unstable_by(|a, b| b.cmp(a));
+        rows.truncate(most);
+        return Ok(rows.into_iter().map(|(_, rowid)| rowid).collect());
+    }
+    found.sort_unstable();
+    let mut newest = Vec::new();
+    let mut every = db.prepare_cached(&newest_first_sql(&listed))?;
+    let mut rows = every.query([mail::SHARED])?;
+    while newest.len() < most
+        && let Some(row) = rows.next()?
+    {
+        let rowid = row.get(0)?;
+        if found.binary_search(&rowid).is_ok() {
+            newest.push(rowid);
+        }
+    }
+    Ok(newest)
+}
+
+/// Every kept row that is `listed`, newest first, from the index that has all it takes
+/// (`keep_brief`).
+fn newest_first_sql(listed: &str) -> String {
+    format!("SELECT rowid FROM threads WHERE {listed} ORDER BY timestamp_ms DESC, rowid DESC")
 }
 
 /// How `threads.authenticity` keeps it (NULL, for rows kept before it was, is `Unknown`).
@@ -3032,5 +3086,7 @@ fn fts_query(query: &Query) -> Option<(String, Query)> {
     Some((matching, rest))
 }
 
+#[cfg(test)]
+mod bench;
 #[cfg(test)]
 mod tests;

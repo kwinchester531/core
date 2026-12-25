@@ -189,10 +189,11 @@ impl Book {
             .note(&name, hearsay, kind, at)
     }
 
-    /// Keeps the book to its size: the people least likely to be wanted go.
-    fn prune(&mut self, now: i64) {
+    /// Keeps the book to its size: the people least likely to be wanted go. Says whether
+    /// someone the user wrote to went.
+    fn prune(&mut self, now: i64) -> bool {
         if self.people.len() <= MOST_PEOPLE {
-            return;
+            return false;
         }
         let mut scored: Vec<(f64, String)> = self
             .people
@@ -200,9 +201,12 @@ impl Book {
             .map(|(address, known)| (known.score(now), address.clone()))
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut wrote = false;
         for (_, address) in scored.into_iter().skip(MOST_PEOPLE) {
-            self.people.remove(&address);
+            let gone = self.people.remove(&address);
+            wrote |= gone.is_some_and(|known| !known.sent.is_empty());
         }
+        wrote
     }
 
     fn merge(&mut self, other: &Book) {
@@ -572,9 +576,8 @@ impl Contacts {
                         .any(|m| m.eq_ignore_ascii_case(met.from.address.trim())));
         }
         if changed {
-            let before = book.people.len();
-            book.prune(now_ms());
-            wrote |= book.people.len() < before;
+            // In a full book each stranger pushes one out, which sorts no mail anew.
+            wrote |= book.prune(now_ms());
             Self::save(&state);
         }
         drop(state);
@@ -1858,6 +1861,24 @@ mod tests {
         book.prune(now);
         assert_eq!(book.people.len(), MOST_PEOPLE);
         assert!(!book.people.keys().any(|a| a.starts_with("old")));
+    }
+
+    #[test]
+    fn a_stranger_in_a_full_book_sorts_no_mail_anew() {
+        let contacts = Contacts::new("me@example.com");
+        let now = now_ms();
+        let from = |address: String, at: i64| met(person("", &address), &[me_person()], at, false);
+        let many: Vec<Met> = (0..MOST_PEOPLE)
+            .map(|i| from(format!("p{i}@example.com"), now - DAY))
+            .collect();
+        contacts.learn(&many);
+        let before = contacts.generation();
+        contacts.learn(&[from("old@example.com".into(), now - 900 * DAY)]);
+        assert_eq!(contacts.generation(), before);
+        // Someone the user wrote to long ago goes: their mail may sort elsewhere.
+        let ben = person("Ben", "ben@example.com");
+        contacts.learn(&[met(me_person(), &[ben], now - 900 * DAY, true)]);
+        assert!(contacts.generation() > before);
     }
 
     #[test]

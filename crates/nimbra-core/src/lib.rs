@@ -51,6 +51,8 @@
 pub mod accounts;
 pub mod avatars;
 pub mod backup;
+#[cfg(test)]
+mod bench;
 pub mod bimi;
 pub mod blocking;
 pub mod composing;
