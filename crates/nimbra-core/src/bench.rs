@@ -1,4 +1,4 @@
-//! Made-up mail for the benchmarks of a large mailbox (`docs/benchmarks.md`), and how they
+//! Made-up mail for the benchmarks of a large mailbox, and how they
 //! time things. The same every run: no clock but for "now", no randomness from the system.
 
 use std::time::{Duration, Instant};

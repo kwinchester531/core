@@ -1,4 +1,4 @@
-//! How long the store takes with a large mailbox, for `docs/benchmarks.md`:
+//! How long the store takes with a large mailbox:
 //! `cargo test --release -p nimbra-core --lib bench_ -- --ignored --nocapture --test-threads=1`.
 
 use std::path::PathBuf;
