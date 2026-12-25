@@ -1103,17 +1103,18 @@ impl Client {
             return;
         };
         let taken = store.snapshot();
-        let mut kept: Vec<KeptRow> = self
-            .rows
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|((id, recipient), (version, row))| {
-                (id.clone(), *recipient, version.clone(), row.clone())
-            })
-            .collect();
-        kept.sort_by_key(|(_, _, _, row)| std::cmp::Reverse(row.timestamp_ms));
-        kept.truncate(KEPT_ROWS);
+        let kept: Vec<KeptRow> = {
+            let rows = self.rows.lock().unwrap();
+            let mut newest: Vec<_> = rows.iter().collect();
+            newest.sort_by_key(|(_, (_, row))| std::cmp::Reverse(row.timestamp_ms));
+            newest.truncate(KEPT_ROWS);
+            newest
+                .into_iter()
+                .map(|((id, recipient), (version, row))| {
+                    (id.clone(), *recipient, version.clone(), row.clone())
+                })
+                .collect()
+        };
         if store.save_newest(ROWS, &kept, taken).is_err() {
             eprintln!("nimbra: could not save the list rows");
         }
