@@ -3015,4 +3015,6 @@ fn fts_query(query: &Query) -> Option<(String, Query)> {
 }
 
 #[cfg(test)]
+mod bench;
+#[cfg(test)]
 mod tests;

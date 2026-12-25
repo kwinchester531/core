@@ -35,7 +35,7 @@ fn inbox(count: usize) -> Arc<Fake> {
 
 impl MailStore {
     /// `search` for what was typed: nothing when it is no search.
-    fn typed(&self, text: &str, count: usize) -> Result<Vec<Row>> {
+    pub(super) fn typed(&self, text: &str, count: usize) -> Result<Vec<Row>> {
         match Query::parse(text) {
             Ok(query) => self.search(&query, count, |_| None),
             Err(_) => Ok(Vec::new()),
@@ -47,7 +47,7 @@ fn ids(rows: &[Row]) -> Vec<String> {
     rows.iter().filter_map(|r| r.id.clone()).collect()
 }
 
-fn changed(fake: &Fake, threads: &[&str]) {
+pub(super) fn changed(fake: &Fake, threads: &[&str]) {
     *fake.changes.lock().unwrap() = Changes {
         latest: "2".into(),
         threads: threads.iter().map(|t| t.to_string()).collect(),

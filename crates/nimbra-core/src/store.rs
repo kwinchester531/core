@@ -44,6 +44,10 @@ impl Json {
         serde_json::to_writer(&mut bytes, value)?;
         Ok(Json(bytes))
     }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
 }
 /// The size of a saved empty list: format, nonce, `[]`, and the cipher's tag.
 const EMPTY_LIST: u64 = 1 + 12 + 2 + 16;
@@ -950,6 +954,13 @@ impl Store {
         self.path(name).ok()?.metadata().ok()?.modified().ok()
     }
 
+    /// When a record was last written, and its size: another one than was written here has
+    /// another.
+    pub(crate) fn stamp(&self, name: &str) -> Option<(std::time::SystemTime, u64)> {
+        let file = self.path(name).ok()?.metadata().ok()?;
+        Some((file.modified().ok()?, file.len()))
+    }
+
     fn path(&self, name: &str) -> Result<PathBuf> {
         record_path(&self.dir, name)
     }
@@ -982,7 +993,7 @@ fn remove_stale_writes(dir: &Path) {
     }
 }
 
-fn random_suffix() -> Result<String> {
+pub(crate) fn random_suffix() -> Result<String> {
     let mut id = [0u8; 6];
     getrandom::fill(&mut id).map_err(|e| anyhow!("no secure random source: {e}"))?;
     Ok(id.iter().map(|b| format!("{b:02x}")).collect())
