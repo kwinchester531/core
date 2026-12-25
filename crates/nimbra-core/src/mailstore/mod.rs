@@ -571,7 +571,8 @@ impl MailStore {
 
     /// Keeps whether threads have files attached and invitations (`Summary::has_attachments`,
     /// `Summary::has_invite`), as `attachment_flags` found, for those the store keeps; the
-    /// others, and what was not found, are left alone. Blocking (disk).
+    /// others, what was not found, and those kept with their messages (which settle it:
+    /// `Content::attached`) are left alone. Blocking (disk).
     pub fn keep_attachment_flags(&self, flags: Vec<(String, mail::Attached)>) -> Result<()> {
         if flags.is_empty() {
             return Ok(());
@@ -579,12 +580,39 @@ impl MailStore {
         self.write(move |tx| {
             let mut statement = tx.prepare_cached(
                 "UPDATE threads SET attachments = coalesce(?2, attachments),
-                   invite = coalesce(?3, invite) WHERE id = ?1",
+                   invite = coalesce(?3, invite)
+                 WHERE id = ?1 AND rowid NOT IN (SELECT thread FROM contents)",
             )?;
             for (id, found) in &flags {
                 statement.execute(params![id, found.files, found.invite])?;
             }
             Ok(())
+        })
+    }
+
+    /// Settles whether threads kept with their messages have files attached and an
+    /// invitation (`Content::attached`) where the row does not say: those kept before
+    /// `put_content` settled it, most on Gmail, whose rows only know it once shown. Up to
+    /// `most` a call; how many it settled. Blocking (disk).
+    pub(crate) fn settle_attachments(&self, most: usize) -> Result<usize> {
+        self.write(move |tx| {
+            let unsettled: Vec<(i64, Vec<u8>)> = tx
+                .prepare_cached(
+                    "SELECT c.thread, c.data FROM contents c JOIN threads t ON t.rowid = c.thread
+                     WHERE t.attachments IS NULL OR t.invite IS NULL LIMIT ?1",
+                )?
+                .query_map([most as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut put = tx.prepare_cached(
+                "UPDATE threads SET attachments = ?2, invite = ?3 WHERE rowid = ?1",
+            )?;
+            for (rowid, data) in &unsettled {
+                // One that no longer reads shows none, rather than being read again each time.
+                let (files, invite) = serde_json::from_slice::<Content>(data)
+                    .map_or((false, false), |content| content.attached());
+                put.execute(params![rowid, files, invite])?;
+            }
+            Ok(unsettled.len())
         })
     }
 
@@ -775,9 +803,10 @@ impl MailStore {
         messages: bool,
         after: Option<&str>,
     ) -> Result<Vec<Row>> {
-        let Some((matching, rest)) = fts_query(query) else {
+        let Some((matching, rest)) = kept_query(query) else {
             return Ok(Vec::new());
         };
+        let words = matching.is_some();
         // Where the page before ended, in the order rows are listed.
         let past: (i64, i64) = match after {
             Some(id) => {
@@ -809,7 +838,7 @@ impl MailStore {
         loop {
             let matching = matching.clone();
             let rows = self.read(move |db| {
-                let mut statement = db.prepare_cached(&search_sql(messages))?;
+                let mut statement = db.prepare_cached(&search_sql(messages, words))?;
                 let rows = statement
                     .query_map(
                         params![
@@ -2340,12 +2369,18 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
 /// The newest rows the index finds (`MailStore::search`), with their contents: of `?1` (an
 /// FTS5 query), `?2` at most past the newest `?4`, none labelled `?3`. They are picked first and only those are
 /// read: a common word is in most of the mail kept, which would all be read to keep a few.
-fn search_sql(messages: bool) -> String {
+fn search_sql(messages: bool, words: bool) -> String {
     let kind = rows_of(messages);
+    // Without words (`kept_query`), the rows with files or an invitation, newest first by
+    // `threads_time` (?1 is NULL then).
+    let rows = if words {
+        "search s JOIN threads t ON t.rowid = s.rowid WHERE search MATCH ?1"
+    } else {
+        "threads t WHERE ?1 IS NULL AND (t.attachments = 1 OR t.invite = 1)"
+    };
     format!(
         "SELECT {COLUMNS} FROM (
-           SELECT t.rowid AS found FROM search s JOIN threads t ON t.rowid = s.rowid
-           WHERE search MATCH ?1 AND {kind}
+           SELECT t.rowid AS found FROM {rows} AND {kind}
              AND NOT EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?3)
              AND (t.timestamp_ms, t.rowid) < (?5, ?6)
            ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2 OFFSET ?4)
@@ -2530,10 +2565,13 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
            attachments = CASE
              WHEN excluded.timestamp_ms <> timestamp_ms
                OR excluded.message_count <> message_count THEN excluded.attachments
+             WHEN attachments IS NOT NULL AND rowid IN (SELECT thread FROM contents)
+               THEN attachments
              ELSE coalesce(excluded.attachments, attachments) END,
            invite = CASE
              WHEN excluded.timestamp_ms <> timestamp_ms
                OR excluded.message_count <> message_count THEN excluded.invite
+             WHEN invite IS NOT NULL AND rowid IN (SELECT thread FROM contents) THEN invite
              ELSE coalesce(excluded.invite, invite) END,
            message_id = coalesce(excluded.message_id, message_id),
            people = coalesce(excluded.people, people),
@@ -2785,6 +2823,11 @@ fn put_content(tx: &Transaction, id: &str, content: &Content, html: Option<&str>
         .chain(content.aside.iter().map(|e| &e.header));
     put_message_ids(tx, kept.rowid, headers.map(|h| h.message_id.as_str()))?;
     put_decrypted(tx, kept.rowid, content)?;
+    let (files, invite) = content.attached();
+    tx.execute(
+        "UPDATE threads SET attachments = ?2, invite = ?3 WHERE rowid = ?1",
+        params![kept.rowid, files, invite],
+    )?;
     index(tx, kept.rowid)?;
     Ok(true)
 }
@@ -2890,6 +2933,25 @@ impl Content {
         row.protect_subject();
     }
 
+    /// Whether its messages have files attached, and an invitation, as the reader lists
+    /// them (`mime`: never a picture the text shows, nor a signature): what the row's
+    /// paperclip and `has:attachment` go by once its messages are kept, whatever the
+    /// server guessed.
+    fn attached(&self) -> (bool, bool) {
+        let mut found = (false, false);
+        let headers = std::iter::once(&self.header)
+            .chain(self.earlier.iter().map(|m| &m.header))
+            .chain(self.aside.iter().map(|m| &m.header));
+        for file in headers.flat_map(|h| &h.attachments) {
+            if mail::is_invite_file(&file.name, &file.mime) {
+                found.1 = true;
+            } else {
+                found.0 = true;
+            }
+        }
+        found
+    }
+
     /// The Subject its messages' encryption hid, newest first (`Row::protect_subject`).
     fn protected_subject(&self) -> Option<&str> {
         std::iter::once(&self.header)
@@ -2974,7 +3036,7 @@ impl Content {
 /// in the index (a word, a phrase, `with:`, `from:`, `to:`, `cc:` or `subject:`), and none
 /// it could only guess at (a word in an `OR` with other kinds of words).
 pub fn can_search(query: &Query) -> bool {
-    fts_query(query).is_some()
+    kept_query(query).is_some()
 }
 
 /// Whether the kept mail answers a search whole, not only surely: words the index finds
@@ -2984,7 +3046,8 @@ pub fn answers_whole(query: &Query) -> bool {
     use crate::query::{Place, Term};
     // What each kept row settles for sure: its people (with its messages kept, as they all
     // are then), subject, flags, date and folders. Not Bcc (others' copies don't show it),
-    // Trash, Spam or Done (the kept mail may not hold them), nor files or Gmail words.
+    // Trash, Spam or Done (the kept mail may not hold them), nor file names or Gmail words.
+    // Files attached are settled by the messages kept (`Content::attached`).
     let settled = |term: &Term| match &term.what {
         What::In(place) => matches!(
             place,
@@ -2997,14 +3060,38 @@ pub fn answers_whole(query: &Query) -> bool {
         | What::Subject(_)
         | What::Is(_)
         | What::Since(_)
-        | What::Before(_) => true,
+        | What::Before(_)
+        | What::Attachment => true,
         _ => false,
     };
-    fts_query(query).is_some_and(|(_, rest)| {
+    kept_query(query).is_some_and(|(_, rest)| {
         rest.groups
             .iter()
             .all(|group| matches!(group.0.as_slice(), [term] if settled(term)))
     })
+}
+
+/// What the kept mail is asked for a search: its words as `fts_query` has them, and the
+/// rest for each row; with no words, a search for files attached (`has:attachment`) reads
+/// the rows that have them, newest first, the rest settled by each. `None` when the kept
+/// mail cannot answer it.
+fn kept_query(query: &Query) -> Option<(Option<String>, Query)> {
+    if let Some((matching, rest)) = fts_query(query) {
+        return Some((Some(matching), rest));
+    }
+    let files = query.groups.iter().any(|group| {
+        matches!(
+            group.0.as_slice(),
+            [Term {
+                not: false,
+                what: What::Attachment
+            }]
+        )
+    });
+    let words = query
+        .terms()
+        .any(|term| matches!(term.what, What::Text(_) | What::With(_)));
+    (files && !words && query.groups.len() <= SEARCH_WORDS).then(|| (None, query.clone()))
 }
 
 /// An FTS5 query for a search's words, and the rest of the search, for each row found: each
