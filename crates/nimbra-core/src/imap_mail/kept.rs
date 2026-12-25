@@ -116,6 +116,8 @@ impl Base {
                 tags: index.tags.clone(),
                 tags_gone: index.tags_gone.clone(),
                 tag_names: index.tag_names.clone(),
+                shared_ids: index.shared_ids.clone(),
+                sent_at: None,
                 ..*index
             },
         })
