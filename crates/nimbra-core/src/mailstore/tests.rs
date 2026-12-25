@@ -2813,6 +2813,24 @@ fn a_search_of_messages_finds_the_kept_message_rows_alone() {
 }
 
 #[test]
+fn a_search_given_up_on_stops() {
+    let db = MailStore::temp();
+    db.write(|tx| {
+        put_thread(tx, &Fake::thread("t0", &["INBOX"], now_ms()), None)?;
+        Ok(())
+    })
+    .unwrap();
+    let query = crate::query::Query::parse("t0").unwrap();
+    let search = || db.search(&query, 10, |_| None);
+    let stop = Arc::new(AtomicBool::new(false));
+    assert!(crate::quota::unless(&stop, search).is_ok());
+    stop.store(true, Ordering::SeqCst);
+    let error = crate::quota::unless(&stop, search).err().unwrap();
+    assert!(error.is::<crate::quota::Held>(), "{error:#}");
+    remove_db(&db);
+}
+
+#[test]
 fn a_search_reads_only_the_newest_rows_it_answers() {
     let db = MailStore::temp();
     // Conversations and message rows, every other one with its contents, some at the same
