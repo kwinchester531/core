@@ -2786,7 +2786,7 @@ fn a_search_reads_only_the_newest_rows_it_answers() {
             .collect::<rusqlite::Result<_>>()?)
     };
     for messages in [false, true] {
-        let sql = search_sql(messages, true);
+        let sql = search_sql(messages, None);
         // The same rows in the same order as every row found, read and sorted.
         let every = format!(
             "SELECT {COLUMNS} FROM search s JOIN threads t ON t.rowid = s.rowid
@@ -3757,6 +3757,9 @@ fn has_attachment_is_answered_by_the_messages_kept() {
     assert_eq!(found("has:attachment"), ["invite", "file"]);
     assert_eq!(found("has:attachment -in:trash"), ["invite", "file"]);
     assert_eq!(found("subject has:attachment"), ["invite", "file"]);
+    assert_eq!(found("-has:attachment"), ["plain", "logo"]);
+    assert!(can_search(&Query::parse("-has:attachment").unwrap()));
+    assert_eq!(db.search_count(&query, |_| None).unwrap(), 2);
     // Listed again with the server's guess: the messages kept still say.
     page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
     let flags = attachment_flags(
