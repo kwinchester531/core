@@ -4,9 +4,14 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+
+- `outbox::CaughtUp` has a new field, `not_made`, so code that builds one must take it in. See Changed.
+
 ### Changed
 
 - **A brand's logo comes from its main domain only.** `bimi::logo` looked up the subdomain a message was sent from first, so a sender using one subdomain per recipient could tell who had received their mail, and when. It now asks only for the organisational domain, once for all of its subdomains, and needs a DMARC policy enforced for those too. The few brands with a logo on a subdomain alone, such as Target, show none.
+- `outbox::CaughtUp::not_made` names the conversations whose waiting changes the server never took, so an app can show them where they still are.
 
 ### Fixed
 
@@ -18,6 +23,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **Folder names and the mail host stay out of the log** when an IMAP message can't be read. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - **A search no longer lists every email on servers that ignore its words.** QQ Mail's IMAP server appears to answer any search with the whole folder, which buried the right results. The engine now checks a doubtful answer once with a word no email has. Where that finds mail too, it searches what it has indexed instead (people, subjects and previews), and `search_count` answers `None`. A server that only trips over `CHARSET UTF-8` is searched without it.
 - **A slow IMAP server no longer gets slower with every check.** A check the app had given up on (`quota::unless`) still signed in and asked the server when its turn on the connection came, for up to two timeouts, so checks piled up for many minutes and held up new mail and waiting changes. It now ends without asking anything.
+- **On Gmail and JMAP accounts, Delete forever deletes only what is in Trash.** Deleting a trashed conversation for good also erased its messages outside Trash. Now what is in Trash goes (with nothing there, what is in Spam), and the rest stays.
+- **On JMAP accounts, deleting a label or emptying Trash never takes a message that is somewhere else too**, and a refusal in the middle of a change is told rather than passed over. A sent message is kept when the account has no Sent mailbox.
+- Changes that waited for the connection are kept while a Gmail server has trouble (5xx), instead of being set aside, and emptying Trash is never made again by itself after a crash, when it could take what was trashed since.
 
 ## [0.1.126] - 2026-12-25
 
