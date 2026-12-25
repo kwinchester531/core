@@ -8,6 +8,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 - `MailStore::search_after`: the next page of a search of the kept mail, after the last thread of the page before. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - `Query::with_me`: `me` in `from:`, `to:`, `cc:` and `bcc:` as the account's own addresses. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `sending::Job::call_back` stops a message that waits to be sent, and `save_draft` puts it in Drafts, saying why when it can't.
 
 ### Fixed
 
