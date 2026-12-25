@@ -999,7 +999,9 @@ fn search_finds_words_in_the_subject_people_and_text() {
         ("invoice is:starred", true),
         ("invoice in:inbox before:2020-01-01", true),
         ("invoice in:trash", false),
-        ("invoice has:attachment", false),
+        ("invoice has:attachment", true),
+        ("has:attachment", true),
+        ("invoice filename:pdf", false),
         ("invoice OR is:unread", false),
     ] {
         assert_eq!(
@@ -2784,7 +2786,7 @@ fn a_search_reads_only_the_newest_rows_it_answers() {
             .collect::<rusqlite::Result<_>>()?)
     };
     for messages in [false, true] {
-        let sql = search_sql(messages);
+        let sql = search_sql(messages, true);
         // The same rows in the same order as every row found, read and sorted.
         let every = format!(
             "SELECT {COLUMNS} FROM search s JOIN threads t ON t.rowid = s.rowid
@@ -3707,5 +3709,76 @@ fn a_long_search_answer_pages_from_the_kept_mail() {
         .map(|n| format!("t{n}"))
         .collect();
     assert_eq!(seen, every);
+    remove_db(&db);
+}
+
+#[test]
+fn has_attachment_is_answered_by_the_messages_kept() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("file", &["INBOX"], 1_000),
+        ("logo", &["INBOX"], 2_000),
+        ("invite", &["INBOX"], 3_000),
+        ("plain", &["INBOX"], 4_000),
+        ("unkept", &["INBOX"], 5_000),
+    ]);
+    // What the server guessed: the logo's message has files; the rest not known (Gmail).
+    fake.threads.lock().unwrap()[1].has_attachments = Some(true);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let keep = |id: &str, file: Option<(&str, &str)>| {
+        let mut messages = fake.thread(id).unwrap();
+        for m in &mut messages {
+            m.attachments = file
+                .map(|(name, mime)| crate::mail::Attachment {
+                    message_id: m.key.clone(),
+                    attachment_id: "2".into(),
+                    name: name.into(),
+                    mime: mime.into(),
+                    size: 300,
+                    rfc_message_id: None,
+                })
+                .into_iter()
+                .collect();
+        }
+        assert!(db.keep_thread(id, messages).unwrap());
+    };
+    keep("file", Some(("plan.pdf", "application/pdf")));
+    // The reader lists no file: its picture is shown in the text.
+    keep("logo", None);
+    keep("invite", Some(("invite.ics", "text/calendar")));
+    keep("plain", None);
+    let query = Query::parse("has:attachment").unwrap();
+    assert!(can_search(&query) && answers_whole(&query));
+    let found = |text: &str| {
+        ids(&db
+            .search(&Query::parse(text).unwrap(), 10, |_| None)
+            .unwrap())
+    };
+    assert_eq!(found("has:attachment"), ["invite", "file"]);
+    assert_eq!(found("has:attachment -in:trash"), ["invite", "file"]);
+    assert_eq!(found("subject has:attachment"), ["invite", "file"]);
+    // Listed again with the server's guess: the messages kept still say.
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let flags = attachment_flags(
+        &*fake,
+        Some(&db),
+        View::Inbox,
+        None,
+        &["logo".into()],
+        now_ms(),
+    );
+    assert!(flags.is_ok());
+    assert_eq!(found("has:attachment"), ["invite", "file"]);
+    // Kept before the messages settled it: settled from them, a few at a time.
+    db.write(|tx| {
+        tx.execute("UPDATE threads SET attachments = NULL, invite = NULL", [])?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(found("has:attachment").is_empty());
+    assert_eq!(db.settle_attachments(3).unwrap(), 3);
+    assert_eq!(db.settle_attachments(3).unwrap(), 1);
+    assert_eq!(db.settle_attachments(3).unwrap(), 0);
+    assert_eq!(found("has:attachment"), ["invite", "file"]);
     remove_db(&db);
 }
