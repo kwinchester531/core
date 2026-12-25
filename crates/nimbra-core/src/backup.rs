@@ -31,7 +31,7 @@ use crate::servers::Servers;
 use crate::settings::{
     AccountRef, AliasSource, AvatarSourceSetting, BadgeCount, CustomColors, MarkRead, NotifyAbout,
     PicturePlacement, PictureSize, SIGNATURES_PER_ACCOUNT, Settings, Signature, SignaturePicture,
-    Space, TextSize, ThemeChoice, ThemeColors, ZOOM_STEPS,
+    Space, Template, TextSize, ThemeChoice, ThemeColors, ZOOM_STEPS,
 };
 
 /// What the file says it is, so another JSON file is never taken for one.
@@ -101,6 +101,10 @@ pub struct Backup {
     /// file made before Spaces; importing it leaves this device's Spaces as they are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spaces: Vec<SpaceBackup>,
+    /// The composer's templates, in order (`Settings::templates`). Empty: none, or a file
+    /// made before templates; importing it leaves this device's as they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub templates: Vec<Template>,
     /// What only one app keeps, by name, as that app wrote it: the app reads and checks it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub app: BTreeMap<String, serde_json::Value>,
@@ -683,6 +687,7 @@ pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> 
         preferences: Preferences::of(settings),
         accounts,
         spaces,
+        templates: settings.templates.clone(),
         app,
     };
     Ok(serde_json::to_vec_pretty(&backup)?)
@@ -919,7 +924,25 @@ impl Backup {
             }
         }
         settings.migrate_spaces();
+        self.put_templates(settings);
         plan
+    }
+
+    /// Replaces this device's templates with the file's, when it has some: each cleaned and
+    /// held to what Settings allows, as one saved here is (`Settings::save_template`).
+    fn put_templates(&self, settings: &mut Settings) {
+        if self.templates.is_empty() {
+            return;
+        }
+        settings.templates.clear();
+        for template in &self.templates {
+            let _ = settings.save_template(
+                &template.name,
+                "Untitled",
+                &template.subject,
+                &template.html,
+            );
+        }
     }
 
     /// Replaces this device's Spaces with the file's, when it has two or more: their names,
@@ -1168,6 +1191,31 @@ mod tests {
         into.switch_space(&work);
         round_trip(&from, &mut into);
         assert_eq!(into.active_space_id(), work);
+    }
+
+    #[test]
+    fn templates_come_back_and_a_file_without_them_leaves_the_ones_here() {
+        let mut from = set_up();
+        from.save_template("Hi", "Untitled", "Hello", "<p>Hi <b>you</b></p>")
+            .unwrap();
+        let mut into = set_up();
+        into.save_template("Mine", "Untitled", "", "<p>m</p>")
+            .unwrap();
+        round_trip(&from, &mut into);
+        assert_eq!(into.templates.len(), 1);
+        assert_eq!(into.templates[0].name, "Hi");
+        assert_eq!(into.templates[0].subject, "Hello");
+        assert_eq!(into.templates[0].html, from.templates[0].html);
+        let none = set_up();
+        round_trip(&none, &mut into);
+        assert_eq!(into.templates[0].name, "Hi");
+        // Edited by hand: cleaned as one saved here is.
+        let mut backup = Backup::read(&export(&from, BTreeMap::new()).unwrap()).unwrap();
+        backup.templates[0].html = "<p>ok</p><script>x()</script>".into();
+        backup.templates.push(Template::default());
+        backup.apply(&mut into);
+        assert_eq!(into.templates.len(), 1);
+        assert!(!into.templates[0].html.contains("script"));
     }
 
     #[test]
