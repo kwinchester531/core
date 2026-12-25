@@ -780,11 +780,11 @@ impl MailStore {
                         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
                         .optional()?;
                     match place {
-                        Some(place) => Some(place),
+                        Some(place) => place,
                         None => return Ok(Vec::new()),
                     }
                 }
-                None => None,
+                None => (i64::MAX, i64::MAX),
             };
             let mut found = Vec::new();
             for rowid in newest_found(&db, &matching, messages, most, past)? {
@@ -2352,13 +2352,13 @@ fn kept_sql() -> String {
 const LOOK_UP: usize = if cfg!(test) { 10 } else { 1000 };
 
 /// The rows a search finds (`matching`, an FTS5 query), newest first: `most` at most, none a
-/// shared mailbox's, and only those listed after `past` (a row's time and rowid) with one.
+/// shared mailbox's, and only those listed after `past` (a row's time and rowid).
 fn newest_found(
     db: &Connection,
     matching: &str,
     messages: bool,
     most: usize,
-    past: Option<(i64, i64)>,
+    past: (i64, i64),
 ) -> Result<Vec<i64>> {
     crate::quota::go_on()?;
     let mut found = db
@@ -2366,20 +2366,20 @@ fn newest_found(
         .query_map([matching], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
     crate::quota::go_on()?;
-    let past = past.map_or(String::new(), |(at, rowid)| {
-        format!(" AND (timestamp_ms < {at} OR (timestamp_ms = {at} AND rowid < {rowid}))")
-    });
     let listed = format!(
-        "{} AND NOT EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?1){past}",
+        "{} AND NOT EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?1)
+         AND (timestamp_ms, rowid) < (?2, ?3)",
         rows_of(messages)
     );
     if found.len() <= LOOK_UP {
         let mut look = db.prepare_cached(&format!(
-            "SELECT timestamp_ms, rowid FROM threads WHERE rowid = ?2 AND {listed}"
+            "SELECT timestamp_ms, rowid FROM threads WHERE rowid = ?4 AND {listed}"
         ))?;
         let mut rows: Vec<(i64, i64)> = Vec::new();
         for rowid in found {
-            let row = look.query_row(params![mail::SHARED, rowid], |r| Ok((r.get(0)?, r.get(1)?)));
+            let row = look.query_row(params![mail::SHARED, past.0, past.1, rowid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            });
             rows.extend(row.optional()?);
         }
         rows.sort_unstable_by(|a, b| b.cmp(a));
@@ -2389,7 +2389,7 @@ fn newest_found(
     found.sort_unstable();
     let mut newest = Vec::new();
     let mut every = db.prepare_cached(&newest_first_sql(&listed))?;
-    let mut rows = every.query([mail::SHARED])?;
+    let mut rows = every.query(params![mail::SHARED, past.0, past.1])?;
     while newest.len() < most
         && let Some(row) = rows.next()?
     {

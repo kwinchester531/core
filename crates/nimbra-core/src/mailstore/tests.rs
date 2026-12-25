@@ -2863,6 +2863,7 @@ fn a_search_reads_only_the_newest_rows_it_answers() {
             "SELECT t.rowid FROM search s JOIN threads t ON t.rowid = s.rowid
              WHERE search MATCH ?1 AND {}
                AND NOT EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?3)
+               AND (t.timestamp_ms, t.rowid) < (?4, ?5)
              ORDER BY t.timestamp_ms DESC, t.rowid DESC LIMIT ?2",
             rows_of(messages)
         );
@@ -2871,9 +2872,13 @@ fn a_search_reads_only_the_newest_rows_it_answers() {
                 for count in [0, 1, 5, 38, 39, 100] {
                     let sorted = c
                         .prepare(&every)?
-                        .query_map(params![word, count, mail::SHARED], |r| r.get(0))?
+                        .query_map(
+                            params![word, count, mail::SHARED, i64::MAX, i64::MAX],
+                            |r| r.get(0),
+                        )?
                         .collect::<rusqlite::Result<Vec<i64>>>()?;
-                    let found = newest_found(c, word, messages, count as usize, None)?;
+                    let found =
+                        newest_found(c, word, messages, count as usize, (i64::MAX, i64::MAX))?;
                     assert_eq!(found, sorted, "{word} {count}");
                     assert_eq!(found.len(), kept.min(count as usize), "{word}");
                 }
@@ -3729,6 +3734,11 @@ fn a_search_narrowed_past_its_words_finds_older_matches_too() {
     assert!(answers_whole(&query));
     let found = db.search(&query, 30, |_| None).unwrap();
     assert_eq!(ids(&found), ["t197", "t198", "t199"]);
+    // Read a few at a time, and no more of them than asked for.
+    for (count, expected) in [(0, 0), (1, 1), (2, 2), (3, 3), (4, 3)] {
+        let found = db.search(&query, count, |_| None).unwrap();
+        assert_eq!(ids(&found), ["t197", "t198", "t199"][..expected]);
+    }
     remove_db(&db);
 }
 

@@ -4,6 +4,22 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+## [0.1.128] - 2026-12-25
+
+### Added
+
+- `MailStore::search_after`: the next page of a search of the kept mail, after the last thread of the page before. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `Query::with_me`: `me` in `from:`, `to:`, `cc:` and `bcc:` as the account's own addresses. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Fixed
+
+- **A narrowed search of the kept mail finds older matches too.** `MailStore::search` settled `is:`, `from:`, `in:` or a date on the newest few matches of its words only, so "invoice is:starred" could find nothing. It now goes on until the page is full or the mail ends. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **A search of an IMAP folder goes past its newest 200 matches.** Each page after the first now takes the next 200 the index does not have, so a long answer lists all of them (#360). Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **`from:me` and `to:me` find your own mail on IMAP and JMAP.** "me" was searched for as text, so it found anyone whose name or address has it, and missed the account's own address. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Each Bcc recipient of S/MIME encrypted mail is sent a message of their own.** `sending::Job` and Send later send theirs first, then the message to everyone else. If one can't be sent, only those not yet sent to are left to try again. `Provider::send_message` and the other direct calls refuse to send such mail together. OpenPGP mail is sent as before.
+
+## [0.1.127] - 2026-12-25
+
 ### Changed
 
 - **A brand's logo comes from its main domain only.** `bimi::logo` looked up the subdomain a message was sent from first, so a sender using one subdomain per recipient could tell who had received their mail, and when. It now asks only for the organisational domain, once for all of its subdomains, and needs a DMARC policy enforced for those too. The few brands with a logo on a subdomain alone, such as Target, show none.

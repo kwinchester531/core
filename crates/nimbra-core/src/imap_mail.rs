@@ -4866,8 +4866,8 @@ impl Client {
             // From the index alone: a first page searched every folder for the tag
             // (`tag_folder`), and the feed keeps what it found up to date. The limit: a
             // folder's matches older than its newest `SEARCH_MATCHES` are listed only when
-            // indexed otherwise (that folder opened and scrolled, the background fill), as
-            // a search's are; the count (`tag_counts`) is of the same rows.
+            // indexed otherwise (that folder opened and scrolled, the background fill);
+            // the count (`tag_counts`) is of the same rows.
             let takes = Shown::new(view, label_id, &shown);
             return self.rows(&all, view, messages, &takes, after, needed);
         }
@@ -21754,28 +21754,6 @@ mod live {
         assert_eq!(found("after:2020 in:inbox"), ["Invoice March", "Lunch"]);
     }
 
-    /// `from:me` finds the account's own mail, not everyone with "me" in their name.
-    #[test]
-    #[ignore]
-    fn live_from_me_is_the_accounts_own_address() {
-        let user = format!("f{}@example.org", std::process::id());
-        let c = client(&user);
-        let from =
-            |who: &str| mail("<f1@x>", "Hello", "", "Hi.").replace("Ana <ana@example.com>", who);
-        put(
-            &c,
-            "INBOX",
-            &from(&format!("Me <{user}>")).replace("<f1@x>", "<f2@x>"),
-            true,
-        );
-        put(&c, "INBOX", &from("Mel <mel@example.com>"), true);
-        let (rows, _) = c
-            .threads_page(View::Search, Some("from:me"), 20, None)
-            .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].sender_address, user);
-    }
-
     /// A search with more matches in a folder than a page takes from it at once
     /// (`SEARCH_MATCHES`) lists them all as the list pages down.
     #[test]
@@ -21804,6 +21782,28 @@ mod live {
             }
         }
         assert_eq!(seen.len(), total);
+    }
+
+    /// `from:me` finds the account's own mail, not everyone with "me" in their name.
+    #[test]
+    #[ignore]
+    fn live_from_me_is_the_accounts_own_address() {
+        let user = format!("f{}@example.org", std::process::id());
+        let c = client(&user);
+        let from =
+            |who: &str| mail("<f1@x>", "Hello", "", "Hi.").replace("Ana <ana@example.com>", who);
+        put(
+            &c,
+            "INBOX",
+            &from(&format!("Me <{user}>")).replace("<f1@x>", "<f2@x>"),
+            true,
+        );
+        put(&c, "INBOX", &from("Mel <mel@example.com>"), true);
+        let (rows, _) = c
+            .threads_page(View::Search, Some("from:me"), 20, None)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sender_address, user);
     }
 
     #[test]
