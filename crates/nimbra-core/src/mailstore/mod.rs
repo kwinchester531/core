@@ -782,6 +782,26 @@ impl MailStore {
         self.search_rows(query, count, label, false, Some(after))
     }
 
+    /// How many kept threads `search` finds in all, read a page at a time, as many as its
+    /// pages list. Blocking (disk).
+    pub fn search_count(
+        &self,
+        query: &Query,
+        label: impl Fn(&str) -> Option<String>,
+    ) -> Result<usize> {
+        const PAGE: usize = 500;
+        let mut count = 0;
+        let mut after: Option<String> = None;
+        loop {
+            let rows = self.search_rows(query, PAGE, &label, false, after.as_deref())?;
+            count += rows.len();
+            match rows.last() {
+                Some(last) if rows.len() == PAGE => after = last.id.clone(),
+                _ => return Ok(count),
+            }
+        }
+    }
+
     /// `search` of the messages kept one by one (`mail::message_row_id`), for a list of
     /// messages (conversations off): each message the search surely finds, newest first,
     /// never a conversation. Only messages listed before are kept so. Blocking (disk).
@@ -806,7 +826,6 @@ impl MailStore {
         let Some((matching, rest)) = kept_query(query) else {
             return Ok(Vec::new());
         };
-        let words = matching.is_some();
         // Where the page before ended, in the order rows are listed.
         let past: (i64, i64) = match after {
             Some(id) => {
@@ -838,7 +857,11 @@ impl MailStore {
         loop {
             let matching = matching.clone();
             let rows = self.read(move |db| {
-                let mut statement = db.prepare_cached(&search_sql(messages, words))?;
+                let (sql, matching) = match matching {
+                    Found::Words(words) => (search_sql(messages, None), Some(words)),
+                    Found::Files(files) => (search_sql(messages, Some(files)), None),
+                };
+                let mut statement = db.prepare_cached(&sql)?;
                 let rows = statement
                     .query_map(
                         params![
@@ -2369,14 +2392,14 @@ const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain
 /// The newest rows the index finds (`MailStore::search`), with their contents: of `?1` (an
 /// FTS5 query), `?2` at most past the newest `?4`, none labelled `?3`. They are picked first and only those are
 /// read: a common word is in most of the mail kept, which would all be read to keep a few.
-fn search_sql(messages: bool, words: bool) -> String {
+fn search_sql(messages: bool, files: Option<bool>) -> String {
     let kind = rows_of(messages);
-    // Without words (`kept_query`), the rows with files or an invitation, newest first by
-    // `threads_time` (?1 is NULL then).
-    let rows = if words {
-        "search s JOIN threads t ON t.rowid = s.rowid WHERE search MATCH ?1"
-    } else {
-        "threads t WHERE ?1 IS NULL AND (t.attachments = 1 OR t.invite = 1)"
+    // Without words (`kept_query`), the rows with files or an invitation, or with neither,
+    // newest first by `threads_time` (?1 is NULL then).
+    let rows = match files {
+        None => "search s JOIN threads t ON t.rowid = s.rowid WHERE search MATCH ?1",
+        Some(true) => "threads t WHERE ?1 IS NULL AND (t.attachments = 1 OR t.invite = 1)",
+        Some(false) => "threads t WHERE ?1 IS NULL AND t.attachments = 0 AND t.invite = 0",
     };
     format!(
         "SELECT {COLUMNS} FROM (
@@ -3072,26 +3095,37 @@ pub fn answers_whole(query: &Query) -> bool {
 }
 
 /// What the kept mail is asked for a search: its words as `fts_query` has them, and the
-/// rest for each row; with no words, a search for files attached (`has:attachment`) reads
-/// the rows that have them, newest first, the rest settled by each. `None` when the kept
+/// rest for each row; with no words, a search for files attached (`has:attachment`) or
+/// none reads the rows that say so, newest first, the rest settled by each. `None` when the kept
 /// mail cannot answer it.
-fn kept_query(query: &Query) -> Option<(Option<String>, Query)> {
+fn kept_query(query: &Query) -> Option<(Found, Query)> {
     if let Some((matching, rest)) = fts_query(query) {
-        return Some((Some(matching), rest));
+        return Some((Found::Words(matching), rest));
     }
-    let files = query.groups.iter().any(|group| {
-        matches!(
-            group.0.as_slice(),
-            [Term {
-                not: false,
-                what: What::Attachment
-            }]
-        )
-    });
+    let files = query
+        .groups
+        .iter()
+        .find_map(|group| match group.0.as_slice() {
+            [
+                Term {
+                    not,
+                    what: What::Attachment,
+                },
+            ] => Some(!not),
+            _ => None,
+        })?;
     let words = query
         .terms()
         .any(|term| matches!(term.what, What::Text(_) | What::With(_)));
-    (files && !words && query.groups.len() <= SEARCH_WORDS).then(|| (None, query.clone()))
+    (!words && query.groups.len() <= SEARCH_WORDS).then(|| (Found::Files(files), query.clone()))
+}
+
+/// What the kept mail reads for a search (`kept_query`): the rows its words find, or with
+/// none, those with files attached (or without).
+#[derive(Clone)]
+enum Found {
+    Words(String),
+    Files(bool),
 }
 
 /// An FTS5 query for a search's words, and the rest of the search, for each row found: each
