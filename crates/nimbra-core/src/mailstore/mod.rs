@@ -772,6 +772,8 @@ impl MailStore {
                 if found.len() == count {
                     break;
                 }
+                // Given up on: something else is typed by now (`quota::unless`).
+                crate::quota::go_on()?;
                 let (_, row) = read.query_row([rowid], |row| read_row(row, false, None))?;
                 if rest.is_empty()
                     || rest.matches(&row, &crate::query::haystack(&row), today, &label)
@@ -2310,10 +2312,12 @@ const LOOK_UP: usize = if cfg!(test) { 10 } else { 1000 };
 /// The rows a search finds (`matching`, an FTS5 query), newest first: `most` at most, none a
 /// shared mailbox's.
 fn newest_found(db: &Connection, matching: &str, messages: bool, most: usize) -> Result<Vec<i64>> {
+    crate::quota::go_on()?;
     let mut found = db
         .prepare_cached("SELECT rowid FROM search WHERE search MATCH ?1")?
         .query_map([matching], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
+    crate::quota::go_on()?;
     let listed = format!(
         "{} AND NOT EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?1)",
         rows_of(messages)
