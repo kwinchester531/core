@@ -22498,9 +22498,14 @@ mod live {
 
         // Moved back by hand: the next sweep leaves it in the inbox.
         let id = &moved[0].id;
-        c.change(id, crate::mail::Change::Unarchive).ok();
-        c.relabel(id, &["INBOX"], &[&folder.id]).ok();
+        c.relabel(id, &["INBOX"], &[&folder.id]).unwrap();
+        let back = || {
+            let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+            inbox.iter().any(|t| t.subject == "Out for delivery")
+        };
+        assert!(back());
         assert_eq!(filters::sweep(&c, &store), 0);
+        assert!(back());
 
         // Mail that came while Nimbra was closed is caught up by the sweep (dated now: one
         // dated before the filters were made is left).

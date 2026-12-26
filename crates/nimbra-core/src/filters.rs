@@ -8,13 +8,16 @@
 //!   puts back in the inbox stays there. `screen` filters mail as it arrives (with the
 //!   blocked senders' screen, which runs first); `sweep` catches up once a session on what
 //!   arrived while Nimbra was closed.
-//! - It judges the newly arrived message alone, as Gmail does, not the older ones of its
-//!   conversation; what is done is done to the conversation, as the app's every action is.
+//! - It judges each newly arrived message alone, and changes only that message, as Gmail
+//!   does: never the older ones of its conversation, nor the user's own replies in it.
 //! - Every filter that matches applies. Trash wins over the rest. A label is added by each
 //!   filter that adds one; a message moves to one folder only, the first matching filter's
 //!   (an account that keeps mail in folders has a message in one).
 //! - A filter whose label or folder is gone (deleted or renamed) skips only that: nothing
-//!   is made for it, and a move that cannot happen leaves the mail in the inbox.
+//!   is made for it, and a move that cannot happen leaves the mail in the inbox. One whose
+//!   search names a label that is gone (`in:Name`) does nothing, rather than guess.
+//! - A change that fails leaves the mail told about as any new mail, and is tried again by
+//!   the next sweep.
 //! - Nothing is asked of the server while an account has no filters. With some, what the
 //!   list of new mail already says (sender, subject, preview) settles most; only a filter
 //!   it cannot settle (words that may be in the text, recipients) reads that one message.
@@ -26,17 +29,30 @@ use crate::store::Store;
 use anyhow::{Result, bail};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::cell::OnceCell;
+use std::collections::{HashMap, VecDeque};
 
 /// The most filters an account keeps.
 pub const MAX: usize = 200;
 /// How many messages filtered are remembered (`Kept::handled`): far more than a session's
 /// new mail, so none is filtered twice.
 const HANDLED: usize = 2000;
-/// How many of the inbox's newest threads a sweep looks through.
+/// How many of the inbox's threads a sweep lists at a time, and the most pages it lists.
 const SWEEP_PAGE: usize = 100;
-/// The most messages a sweep or a screen reads whole, for filters the list cannot settle.
+const SWEEP_PAGES: usize = 10;
+/// How far before the last whole sweep the next one looks (ms): mail is dated by its
+/// sender, and can arrive long after its date.
+const LOOK_BACK_MS: i64 = 2 * DAY_MS;
+/// The furthest back a sweep looks (ms), when none was whole for long.
+const FURTHEST_MS: i64 = 30 * DAY_MS;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// The most messages a sweep reads whole, for filters the list cannot settle.
 const READ_AT_MOST: usize = 50;
+/// The same for a screen, which new mail waits for before it is told about: few enough for
+/// Gmail's limit to give them at once.
+const SCREEN_READS: usize = 20;
+/// How many conversations `apply_to` changes at a time.
+const APPLY_CHUNK: usize = 200;
 
 const KEY: &str = "filters";
 /// How far a message's date and this computer's clock may differ (ms).
@@ -81,11 +97,26 @@ impl Filter {
             || self.trash
     }
 
-    /// Its search, read. An error when it is no search or matches what anything does
-    /// (only words to leave out: every message would match).
+    /// Its search, read. An error when it is no search, has nothing that tells some new
+    /// mail from the rest (only words to leave out, `in:inbox`, `is:unread`, a date: every
+    /// message would match), or has a word only Gmail's own search knows, which cannot be
+    /// judged here.
     pub fn search(&self) -> Result<Query> {
         let query = Query::parse(&self.query)?;
-        if query.is_empty() || query.groups.iter().all(|g| g.0.iter().all(|t| t.not)) {
+        if query.terms().any(|t| matches!(t.what, What::Gmail(_))) {
+            bail!("A filter cannot use a search word only Gmail knows.");
+        }
+        let picks = |term: &query::Term| {
+            !term.not
+                && !matches!(
+                    term.what,
+                    What::In(Place::Inbox | Place::Anywhere)
+                        | What::Is(_)
+                        | What::Since(_)
+                        | What::Before(_)
+                )
+        };
+        if !query.groups.iter().any(|g| g.0.iter().all(picks)) {
             bail!("Add something mail must have to match.");
         }
         Ok(query)
@@ -128,7 +159,8 @@ pub struct Kept {
     /// The messages filtered (or judged and left), newest last, at most `HANDLED`.
     #[serde(default)]
     handled: VecDeque<String>,
-    /// The newest received time a sweep looked at (ms): the next looks only past it.
+    /// When the last whole sweep began (ms): the next looks at mail from then on, and a
+    /// little before (`LOOK_BACK_MS`).
     #[serde(default)]
     swept_ms: i64,
 }
@@ -266,25 +298,26 @@ impl Plan {
         !(self.trash || self.archive || self.read || self.folder.is_some())
     }
 
-    /// Does it to a conversation. Blocking (network: a change or two).
-    pub fn apply(&self, client: &mail::Client, thread: &str) -> Result<()> {
+    /// The changes it takes, in order.
+    fn steps(&self) -> Vec<Step<'_>> {
         if self.trash {
-            return client.change(thread, Change::Trash);
+            return vec![Step::Change(Change::Trash)];
         }
+        let mut steps = Vec::new();
         // Before a move: over IMAP a move gives the message another key.
         if self.star {
-            client.change(thread, Change::Star)?;
+            steps.push(Step::Change(Change::Star));
         }
         let mut add: Vec<&str> = self.labels.iter().map(String::as_str).collect();
         add.extend(self.folder.as_deref());
         if add.is_empty() {
             if self.read {
-                client.change(thread, Change::MarkRead)?;
+                steps.push(Step::Change(Change::MarkRead));
             }
             if self.archive {
-                client.change(thread, Change::Archive)?;
+                steps.push(Step::Change(Change::Archive));
             }
-            return Ok(());
+            return steps;
         }
         let mut remove = Vec::new();
         if self.archive || self.folder.is_some() {
@@ -293,8 +326,45 @@ impl Plan {
         if self.read {
             remove.push("UNREAD");
         }
-        client.relabel(thread, &add, &remove)
+        steps.push(Step::Relabel(add, remove));
+        steps
     }
+
+    /// Does it to a conversation, or to one message (`id` its row id,
+    /// `mail::message_row_id`). Blocking (network: a change or two).
+    pub fn apply(&self, client: &mail::Client, id: &str) -> Result<()> {
+        for step in self.steps() {
+            match step {
+                Step::Change(change) => client.change(id, change)?,
+                Step::Relabel(add, remove) => client.relabel(id, &add, &remove)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// `apply` to many conversations at once: how many it was done to. Blocking (network).
+    fn apply_many(&self, client: &mail::Client, ids: &[String]) -> usize {
+        let mut left = ids.to_vec();
+        for step in self.steps() {
+            let done = match step {
+                Step::Change(change) => client.change_many(&left, change),
+                Step::Relabel(add, remove) => client.relabel_many(&left, &add, &remove),
+            };
+            left = left
+                .into_iter()
+                .zip(done)
+                .filter_map(|(id, done)| done.is_ok().then_some(id))
+                .collect();
+        }
+        left.len()
+    }
+}
+
+/// One change of a plan.
+enum Step<'a> {
+    Change(Change),
+    /// The labels to add, and those to take off.
+    Relabel(Vec<&'a str>, Vec<&'a str>),
 }
 
 /// What is known of one message to judge it by: all of it (`Probe::message`), or what a
@@ -321,7 +391,7 @@ fn pair(person: &mail::Person) -> (String, String) {
 }
 
 impl Probe {
-    /// From a conversation's row, of its latest message.
+    /// From the message's own row (`New::row`).
     fn row(thread: &Summary) -> Probe {
         Probe {
             from: (thread.sender.clone(), thread.sender_address.clone()),
@@ -334,8 +404,7 @@ impl Probe {
             )
             .to_lowercase(),
             whole: false,
-            // A conversation without files has none in its latest message; one with some
-            // may have them in an older one.
+            // Its files' names, and whether some are only an invitation, need the message.
             attached: (thread.has_attachments == Some(false) && thread.has_invite != Some(true))
                 .then_some(false),
             files: None,
@@ -346,7 +415,7 @@ impl Probe {
         }
     }
 
-    /// From the message itself (`subject` and labels: its conversation's).
+    /// From the message itself, and its own row (`New::row`: its subject and labels).
     fn message(message: &Message, thread: &Summary) -> Probe {
         let people = |list: &[mail::Person]| list.iter().map(pair).collect::<Vec<_>>();
         let mut to = people(&message.to);
@@ -361,6 +430,9 @@ impl Probe {
                 to.push((String::new(), address.clone()));
             }
         }
+        // Text cut short, or still encrypted, says nothing of a word that is not in it.
+        let mut whole = !crate::rich::may_be_cut(&message.blocks)
+            && message.security.encryption != crate::protection::Encryption::Locked;
         let mut text = format!(
             "{} {} {} {}",
             message.from.name, message.from.address, thread.subject, message.snippet
@@ -384,6 +456,7 @@ impl Probe {
             .as_deref()
             .filter(|_| message.blocks.is_empty())
         {
+            whole &= html.len() < crate::signature::HTML_LIMIT;
             text.push('\n');
             text.push_str(&crate::signature::to_text(html));
         }
@@ -396,7 +469,7 @@ impl Probe {
                 .clone()
                 .unwrap_or_else(|| thread.subject.clone()),
             text: text.to_lowercase(),
-            whole: true,
+            whole,
             // An invitation is a file too, as the search finds it.
             attached: Some(!message.attachments.is_empty()),
             files: Some(message.attachments.iter().map(|a| a.name.clone()).collect()),
@@ -468,7 +541,7 @@ impl Probe {
                     Place::Sent | Place::Drafts | Place::Trash | Place::Spam | Place::Done => {
                         Some(false)
                     }
-                    Place::Named(name) => Some(label(name).is_some_and(|id| has_label(&id))),
+                    Place::Named(name) => label(name).map(|id| has_label(&id)),
                 },
                 What::Since(when) => Some(self.day? >= when.day(today)?),
                 What::Before(when) => Some(self.day? < when.day(today)?),
@@ -502,26 +575,102 @@ fn day_of(ms: i64) -> Option<NaiveDate> {
         .map(|t| t.with_timezone(&chrono::Local).date_naive())
 }
 
-/// The message a conversation's new mail is judged by, as a key to remember it by: its
-/// latest message, when someone else wrote it and it is in the inbox. `None` for a
-/// conversation whose latest message is the user's own, or that is not in the inbox.
-fn latest_theirs(thread: &Summary) -> Option<String> {
-    let last = thread.message_labels.last();
-    let own = last.is_some_and(|labels| labels.iter().any(|l| l == "SENT" || l == "DRAFT"));
-    let inbox = thread.labels.iter().any(|l| l == "INBOX");
-    if own || !inbox {
-        return None;
-    }
-    Some(match thread.message_ids.last() {
-        Some(id) => id.clone(),
-        None => format!("{}#{}", thread.id, thread.message_count),
-    })
+/// A message that came in: what it is judged by, and what is changed when a filter matches.
+struct New {
+    /// What it is remembered by once judged (`Kept::handled`).
+    key: String,
+    /// What a change is asked for: its row id (`mail::message_row_id`), or its
+    /// conversation's id when it is alone there.
+    id: String,
+    /// The newest of its conversation's messages from others in the inbox: what just came,
+    /// when the conversation just got mail.
+    newest: bool,
+    /// Its own row.
+    row: Summary,
 }
 
-/// The account's label and folder ids as last listed (the sidebar's), when known.
-fn known_places(store: &Store) -> Option<Vec<String>> {
-    let meta: listing::Meta = store.load(listing::META)?;
-    (!meta.labels.is_empty()).then(|| meta.labels.into_iter().map(|l| l.id).collect())
+impl New {
+    fn received(&self) -> i64 {
+        self.row.received_ms.unwrap_or(self.row.timestamp_ms)
+    }
+}
+
+/// What a message alone in its conversation is remembered by: its conversation, whose id
+/// it shares once others join it, and its Message-ID when it has one.
+fn alone_key(thread: &str, row: &Summary) -> String {
+    let id = row.message_ids.first().map_or("", String::as_str);
+    format!("{thread}#{id}")
+}
+
+/// Someone else's message, in the inbox.
+fn came_to_inbox(row: &Summary) -> bool {
+    let has = |label: &str| row.labels.iter().any(|l| l == label);
+    has("INBOX") && !has("SENT") && !has("DRAFT")
+}
+
+/// The messages of `threads` a filter may still act on, by conversation, oldest first: in
+/// the inbox, from someone else and not judged yet. `None` for a conversation whose
+/// messages could not be told apart now. Blocking (network: the rows of the messages of
+/// conversations with several, in one call).
+fn new_messages<'a>(
+    client: &mail::Client,
+    kept: &Kept,
+    threads: impl Iterator<Item = &'a Summary>,
+) -> HashMap<String, Option<Vec<New>>> {
+    let mut found = HashMap::new();
+    let mut several = Vec::new();
+    for thread in threads {
+        if !thread.labels.iter().any(|l| l == "INBOX") {
+            found.insert(thread.id.clone(), Some(Vec::new()));
+        } else if thread.message_count > 1 {
+            several.push(thread.id.clone());
+        } else {
+            let key = alone_key(&thread.id, thread);
+            let new = came_to_inbox(thread) && !kept.handled.contains(&key);
+            let new = new.then(|| New {
+                key,
+                id: thread.id.clone(),
+                newest: true,
+                row: thread.clone(),
+            });
+            found.insert(thread.id.clone(), Some(new.into_iter().collect()));
+        }
+    }
+    if several.is_empty() {
+        return found;
+    }
+    let mut rows = client.message_rows(&several, false).unwrap_or_default();
+    rows.resize(several.len(), None);
+    for (thread, rows) in several.into_iter().zip(rows) {
+        let messages = rows.filter(|rows| !rows.is_empty()).map(|rows| {
+            // One judged while it was alone here is only one of them: another that says
+            // it has the same Message-ID is not it.
+            let mut alone = false;
+            let newest = (rows.iter().rev().find(|row| came_to_inbox(row))).map(|r| r.id.clone());
+            rows.into_iter()
+                .filter(|row| {
+                    if !alone && kept.handled.contains(&alone_key(&thread, row)) {
+                        alone = true;
+                        return false;
+                    }
+                    came_to_inbox(row) && !kept.handled.contains(&row.id)
+                })
+                .map(|row| New {
+                    key: row.id.clone(),
+                    id: row.id.clone(),
+                    newest: newest.as_ref() == Some(&row.id),
+                    row,
+                })
+                .collect()
+        });
+        found.insert(thread, messages);
+    }
+    found
+}
+
+/// The account's label and folder ids as the server has them now. Blocking (network).
+fn places_now(client: &mail::Client) -> Result<Vec<String>> {
+    Ok(client.labels()?.into_iter().map(|l| l.id).collect())
 }
 
 /// The filters ready to judge with (each with its search read), and what the label names
@@ -529,23 +678,21 @@ fn known_places(store: &Store) -> Option<Vec<String>> {
 struct Judge {
     filters: Vec<(Filter, Query)>,
     names: Vec<(String, String)>,
-    known: Option<Vec<String>>,
+    /// The labels and folders there now, asked for once, when a filter first needs them
+    /// (`None`: they could not be listed).
+    places: OnceCell<Option<Vec<String>>>,
 }
 
 impl Judge {
-    fn load(store: &Store) -> Option<(Judge, Kept)> {
+    /// `None` when there is nothing to judge with: no filters, or none that can tell now.
+    /// Blocking (disk; network when a search says `me`: the account's addresses).
+    fn load(client: &mail::Client, store: &Store) -> Option<(Judge, Kept)> {
         let kept = load(store);
-        let filters: Vec<(Filter, Query)> = kept
-            .filters
-            .iter()
-            .filter(|f| f.acts())
-            .filter_map(|f| Some((f.clone(), f.search().ok()?)))
-            .collect();
-        if filters.is_empty() {
+        if kept.filters.is_empty() {
             return None;
         }
-        let meta: Option<listing::Meta> = store.load(listing::META);
-        let names = meta
+        let names: Vec<(String, String)> = store
+            .load::<listing::Meta>(listing::META)
             .map(|m| {
                 m.labels
                     .into_iter()
@@ -553,12 +700,52 @@ impl Judge {
                     .collect()
             })
             .unwrap_or_default();
-        let known = known_places(store);
+        // One that names a label that is gone can tell nothing.
+        let named = |query: &Query| {
+            query.terms().all(|t| match &t.what {
+                What::In(Place::Named(name)) => {
+                    let name = name.to_lowercase();
+                    names.iter().any(|(n, _)| *n == name)
+                }
+                _ => true,
+            })
+        };
+        let mut filters: Vec<(Filter, Query)> = kept
+            .filters
+            .iter()
+            .filter(|f| f.acts())
+            .filter_map(|f| Some((f.clone(), f.search().ok()?)))
+            .filter(|(_, query)| named(query))
+            .collect();
+        let says_me = |query: &Query| query.with_me(&["someone@example.com"]) != *query;
+        if filters.iter().any(|(_, query)| says_me(query)) {
+            let (email, _) = client.profile().ok()?;
+            let aliases = client.send_as();
+            // Without all of its addresses, "not to me" cannot be told.
+            let sure = aliases.is_ok();
+            let mut own = vec![email];
+            own.extend(aliases.unwrap_or_default().into_iter().map(|a| a.address));
+            let own: Vec<&str> = own.iter().map(String::as_str).collect();
+            filters.retain(|(_, query)| {
+                let left_out = Query {
+                    groups: (query.terms().filter(|t| t.not))
+                        .map(|t| query::Group(vec![t.clone()]))
+                        .collect(),
+                };
+                sure || !says_me(&left_out)
+            });
+            for (_, query) in &mut filters {
+                *query = query.with_me(&own);
+            }
+        }
+        if filters.is_empty() {
+            return None;
+        }
         Some((
             Judge {
                 filters,
                 names,
-                known,
+                places: OnceCell::new(),
             },
             kept,
         ))
@@ -572,6 +759,13 @@ impl Judge {
                 .find(|(n, _)| *n == name)
                 .map(|(_, id)| id.clone())
         }
+    }
+
+    /// When the oldest filter was made (ms), the clocks' slack before it: no filter looks at
+    /// mail dated before.
+    fn oldest(&self) -> i64 {
+        let made = self.filters.iter().map(|(f, _)| f.made_ms).min();
+        made.unwrap_or(0) - CLOCKS_MS
     }
 
     /// The filters a probe matches; `None` when one could match and the probe cannot tell.
@@ -593,16 +787,19 @@ impl Judge {
         Some(matched)
     }
 
-    /// Judges one conversation's new message, reading it whole when its row cannot tell
-    /// (while `reads` lasts), and applies what matched. `arrived`: it just came (`screen`),
-    /// whatever date it says; else (`sweep`) it is judged by its date.
-    fn judge(
-        &self,
-        client: &mail::Client,
-        thread: &Summary,
-        arrived: bool,
-        reads: &mut usize,
-    ) -> Judged {
+    /// The message itself. Blocking (network).
+    fn read(client: &mail::Client, new: &New) -> Result<Option<Message>> {
+        if mail::is_message_row(&new.id) {
+            return client.message(&new.id).map(Some);
+        }
+        let messages = client.thread(&new.id)?;
+        Ok(messages.into_iter().rev().find(|m| !m.own_copy && !m.draft))
+    }
+
+    /// Judges one message, reading it whole when its row cannot tell (while `reads`
+    /// lasts), and applies what matched to it. `arrived`: it just came (`screen`),
+    /// whatever date it says; else it is judged by its date.
+    fn judge(&self, client: &mail::Client, new: &New, arrived: bool, reads: &mut usize) -> Judged {
         let unsettled = Judged {
             tell: true,
             settled: false,
@@ -613,49 +810,57 @@ impl Judge {
             settled: true,
             acted: false,
         };
-        let received = thread.received_ms.unwrap_or(thread.timestamp_ms);
-        let since = (!arrived).then_some(received);
-        let matched = match self.matched(&Probe::row(thread), since) {
+        let since = (!arrived).then_some(new.received());
+        let matched = match self.matched(&Probe::row(&new.row), since) {
             Some(matched) => matched,
             None => {
                 if *reads == 0 {
                     return unsettled;
                 }
                 *reads -= 1;
-                let Ok(messages) = client.thread(&thread.id) else {
+                let Ok(message) = Judge::read(client, new) else {
                     return unsettled;
                 };
-                let Some(latest) = messages.iter().rev().find(|m| !m.own_copy && !m.draft) else {
+                let Some(message) = message else {
                     return left;
                 };
-                let probe = Probe::message(latest, thread);
+                let probe = Probe::message(&message, &new.row);
                 let label = self.label();
                 self.filters
                     .iter()
-                    .filter(|(f, _)| f.applies_since(since.map(|r| r.max(latest.timestamp_ms))))
+                    .filter(|(f, _)| f.applies_since(since))
                     .filter(|(_, q)| probe.matches(q, &label) == Some(true))
                     .map(|(f, _)| f)
                     .collect()
             }
         };
-        let plan = Plan::of(matched, self.known.as_deref());
+        let places = if matched.iter().any(|f| f.places().next().is_some()) {
+            let places = self.places.get_or_init(|| places_now(client).ok());
+            if places.is_none() {
+                return unsettled;
+            }
+            places.as_deref()
+        } else {
+            None
+        };
+        let plan = Plan::of(matched, places);
         if plan.is_empty() {
             return left;
         }
-        let done = plan.apply(client, &thread.id);
+        let done = plan.apply(client, &new.id);
         if done.is_err() {
-            eprintln!("nimbra: a filter could not change a conversation");
+            eprintln!("nimbra: a filter could not change a message");
         }
-        // Whatever happened, it is not told as new mail when it was to leave the inbox.
+        // What could not be done leaves it in the inbox: told about as any new mail.
         Judged {
-            tell: plan.notifies(),
+            tell: done.is_err() || plan.notifies(),
             settled: done.is_ok(),
             acted: done.is_ok(),
         }
     }
 }
 
-/// What judging a conversation's new message came to.
+/// What judging a message came to.
 struct Judged {
     /// Still worth telling about: left in the inbox, unread.
     tell: bool,
@@ -666,28 +871,40 @@ struct Judged {
 }
 
 /// Filters new mail (conversations that just got some, as `rows`, with their ids): gives
-/// back the ids of those still worth telling about. Blocking (network: the changes, and
-/// reading a message a filter's words or recipients need).
+/// back the ids of those still worth telling about. Blocking (network: the changes, the
+/// messages' rows of conversations with several, and reading a message a filter's words or
+/// recipients need).
 pub fn screen(client: &mail::Client, store: &Store, rows: Vec<(String, Summary)>) -> Vec<String> {
-    let Some((judge, kept)) = Judge::load(store) else {
+    let Some((judge, kept)) = Judge::load(client, store) else {
         return rows.into_iter().map(|(id, _)| id).collect();
     };
-    let mut reads = READ_AT_MOST;
+    let new = new_messages(client, &kept, rows.iter().map(|(_, thread)| thread));
+    let mut reads = SCREEN_READS;
     let mut handled = Vec::new();
     let told = rows
         .into_iter()
         .filter(|(_, thread)| {
-            let Some(key) = latest_theirs(thread) else {
+            let Some(Some(messages)) = new.get(&thread.id) else {
                 return true;
             };
-            if kept.handled.contains(&key) {
-                return true;
+            let mut judged_any = false;
+            let mut tell = false;
+            for message in messages {
+                // The newest is what just came, whatever its date says. One before it came
+                // with it, or was there before the filters were.
+                let arrived = message.newest;
+                if !arrived && message.received() < judge.oldest() {
+                    continue;
+                }
+                let judged = judge.judge(client, message, arrived, &mut reads);
+                if judged.settled {
+                    handled.push(message.key.clone());
+                }
+                judged_any = true;
+                // One read before is no news.
+                tell |= judged.tell && (arrived || message.row.unread);
             }
-            let judged = judge.judge(client, thread, true, &mut reads);
-            if judged.settled {
-                handled.push(key);
-            }
-            judged.tell
+            tell || !judged_any
         })
         .map(|(id, _)| id)
         .collect();
@@ -696,45 +913,69 @@ pub fn screen(client: &mail::Client, store: &Store, rows: Vec<(String, Summary)>
 }
 
 /// Once a session for each account: filters the inbox's mail that arrived since the last
-/// sweep (while Nimbra was closed), among its newest threads. Gives back how many
-/// conversations a filter changed. Blocking (network: a page of the inbox, then as
-/// `screen`).
+/// whole sweep (while Nimbra was closed). Mail the inbox leaves out (`blocking::Screen`) is
+/// left alone. Gives back how many conversations a filter changed. Blocking (network, in
+/// the background: the inbox's pages back to then, then as `screen`).
 pub fn sweep(client: &mail::Client, store: &Store) -> usize {
-    let Some((judge, kept)) = Judge::load(store) else {
+    crate::quota::background(|| sweep_inbox(client, store))
+}
+
+fn sweep_inbox(client: &mail::Client, store: &Store) -> usize {
+    let Some((judge, kept)) = Judge::load(client, store) else {
         return 0;
     };
-    let Ok((threads, _)) = client.threads_page(mail::View::Inbox, None, SWEEP_PAGE, None) else {
-        return 0;
-    };
-    let made = judge.filters.iter().map(|(f, _)| f.made_ms).min();
-    let since = kept.swept_ms.max(made.unwrap_or(0) - CLOCKS_MS);
+    let now = chrono::Utc::now().timestamp_millis();
+    let since = (kept.swept_ms - LOOK_BACK_MS)
+        .max(judge.oldest())
+        .max(if kept.swept_ms > 0 {
+            now - FURTHEST_MS
+        } else {
+            0
+        });
+    let screen = crate::blocking::Screen::load(store);
+    let received = |thread: &Summary| thread.received_ms.unwrap_or(thread.timestamp_ms);
+    let mut threads = Vec::new();
+    let mut page: Option<String> = None;
+    // Whether all of it was seen and settled.
+    let mut whole = false;
+    for _ in 0..SWEEP_PAGES {
+        let Ok((listed, next)) =
+            client.threads_page(mail::View::Inbox, None, SWEEP_PAGE, page.as_deref())
+        else {
+            break;
+        };
+        let past = listed.last().is_some_and(|t| received(t) < since);
+        threads.extend(listed);
+        page = next;
+        if past || page.is_none() {
+            whole = true;
+            break;
+        }
+    }
+    threads.retain(|t| received(t) >= since && !screen.hides(t));
+    let new = new_messages(client, &kept, threads.iter());
     let mut reads = READ_AT_MOST;
     let mut handled = Vec::new();
     let mut changed = 0;
-    let mut newest = kept.swept_ms;
-    let mut whole = true;
     for thread in &threads {
-        let received = thread.received_ms.unwrap_or(thread.timestamp_ms);
-        if received < since {
-            continue;
-        }
-        let Some(key) = latest_theirs(thread) else {
+        let Some(Some(messages)) = new.get(&thread.id) else {
+            whole = false;
             continue;
         };
-        if kept.handled.contains(&key) {
-            continue;
+        let mut acted = false;
+        for message in messages.iter().filter(|m| m.received() >= since) {
+            let judged = judge.judge(client, message, false, &mut reads);
+            if judged.settled {
+                handled.push(message.key.clone());
+            } else {
+                whole = false;
+            }
+            acted |= judged.acted;
         }
-        let judged = judge.judge(client, thread, false, &mut reads);
-        if judged.settled {
-            handled.push(key);
-            newest = newest.max(received);
-        } else {
-            whole = false;
-        }
-        changed += usize::from(judged.acted);
+        changed += usize::from(acted);
     }
-    // Only past what was all settled: what was not is looked at again next time.
-    remember(store, handled, whole.then_some(newest));
+    // Only when all of it was settled: else the next looks as far back as this one.
+    remember(store, handled, whole.then_some(now));
     changed
 }
 
@@ -761,22 +1002,34 @@ fn remember(store: &Store, handled: Vec<String>, swept_ms: Option<i64>) {
 }
 
 /// Does a filter to conversations already there ("also to the ones that match now"):
-/// what it does to each, with its label or folder skipped when gone. Gives back how many
-/// it changed. Blocking (network: a change or two each).
+/// what it does, to each whole conversation, as the app's own actions do, with its label
+/// or folder skipped when gone. Gives back how many it changed. Blocking (network, in the
+/// background: the labels, then a change or two for every few hundred where the server
+/// takes them together, else for each).
 pub fn apply_to(
     client: &mail::Client,
-    store: &Store,
+    _store: &Store,
     filter: &Filter,
     threads: &[String],
 ) -> usize {
-    let plan = Plan::of([filter], known_places(store).as_deref());
-    if plan.is_empty() {
-        return 0;
-    }
-    threads
-        .iter()
-        .filter(|id| plan.apply(client, id).is_ok())
-        .count()
+    crate::quota::background(|| {
+        let places = if filter.places().next().is_some() {
+            let Ok(places) = places_now(client) else {
+                return 0;
+            };
+            Some(places)
+        } else {
+            None
+        };
+        let plan = Plan::of([filter], places.as_deref());
+        if plan.is_empty() {
+            return 0;
+        }
+        threads
+            .chunks(APPLY_CHUNK)
+            .map(|ids| plan.apply_many(client, ids))
+            .sum()
+    })
 }
 
 #[cfg(test)]
@@ -866,12 +1119,245 @@ mod tests {
         );
         assert_eq!(fake.labels_of("news"), ["INBOX", "UNREAD"]);
         assert_eq!(sweep(&*client, &store), 0);
-        // A new message in it is filtered.
-        news.message_ids.push("b@news".into());
-        news.message_count = 2;
-        fake.add(news);
-        crate::blocking::screen(&*client, &store, fresh(&["news"]));
-        assert_eq!(fake.labels_of("news"), ["UNREAD"]);
+    }
+
+    /// The labels of one message of a conversation made with `add_message`.
+    fn message_labels(fake: &Fake, thread: &str, message: &str) -> Vec<String> {
+        let id = mail::message_row_id(thread, message);
+        let found = fake.messages_of(thread).into_iter().find(|m| m.id == id);
+        found.expect("the message").labels
+    }
+
+    #[test]
+    fn a_filter_changes_the_message_it_matches_never_its_conversation() {
+        let (fake, client, store) = account();
+        add(&store, "from:bot", |f| f.trash = true);
+        fake.add_message("t", "boss", &["INBOX"], 5);
+        fake.add_message("t", "mine", &["SENT"], 6);
+        fake.add_message("t", "bot", &["INBOX", "UNREAD"], 7);
+        assert!(crate::blocking::screen(&*client, &store, fresh(&["t"])).is_empty());
+        assert_eq!(message_labels(&fake, "t", "boss"), ["INBOX"]);
+        assert_eq!(message_labels(&fake, "t", "mine"), ["SENT"]);
+        assert!(message_labels(&fake, "t", "bot").contains(&"TRASH".into()));
+    }
+
+    #[test]
+    fn every_new_message_of_a_conversation_is_judged_and_none_twice() {
+        let (fake, client, store) = account();
+        add(&store, "from:boss", |f| f.star = true);
+        // Two came together, and the user answered from elsewhere.
+        fake.add_message("t", "boss", &["INBOX", "UNREAD"], 5);
+        fake.add_message("t", "ana", &["INBOX", "UNREAD"], 6);
+        fake.add_message("t", "mine", &["SENT"], 7);
+        assert_eq!(
+            crate::blocking::screen(&*client, &store, fresh(&["t"])),
+            ["t"]
+        );
+        assert!(message_labels(&fake, "t", "boss").contains(&"STARRED".into()));
+        assert!(!message_labels(&fake, "t", "ana").contains(&"STARRED".into()));
+        // Its star taken off, it stays off when the conversation gets another.
+        let boss = mail::message_row_id("t", "boss");
+        client.change(&boss, Change::Unstar).unwrap();
+        fake.add_message("t", "bo", &["INBOX", "UNREAD"], 8);
+        crate::blocking::screen(&*client, &store, fresh(&["t"]));
+        assert!(!message_labels(&fake, "t", "boss").contains(&"STARRED".into()));
+    }
+
+    #[test]
+    fn a_message_filtered_alone_is_not_filtered_again_once_others_join_it() {
+        let (fake, client, store) = account();
+        add(&store, "from:first", |f| f.star = true);
+        fake.add_message("t", "first", &["INBOX", "UNREAD"], 5);
+        crate::blocking::screen(&*client, &store, fresh(&["t"]));
+        client.change("t", Change::Unstar).unwrap();
+        fake.add_message("t", "second", &["INBOX", "UNREAD"], 6);
+        crate::blocking::screen(&*client, &store, fresh(&["t"]));
+        assert!(!message_labels(&fake, "t", "first").contains(&"STARRED".into()));
+    }
+
+    #[test]
+    fn an_older_message_is_not_taken_for_new_once_the_newest_was_judged() {
+        let (fake, client, store) = account();
+        // Made now, long after the first message.
+        let filter = Filter {
+            query: "from:first".into(),
+            trash: true,
+            ..Filter::default()
+        };
+        save(&store, filter).unwrap();
+        fake.add_message("t", "first", &["INBOX", "UNREAD"], 5);
+        fake.add_message("t", "second", &["INBOX", "UNREAD"], 6);
+        // Told of twice, as when it is marked unread again.
+        for _ in 0..2 {
+            assert_eq!(
+                crate::blocking::screen(&*client, &store, fresh(&["t"])),
+                ["t"]
+            );
+        }
+        assert!(fake.asked().is_empty());
+    }
+
+    #[test]
+    fn a_message_filed_elsewhere_is_left_though_its_conversation_is_in_the_inbox() {
+        let (fake, client, store) = account();
+        add(&store, "from:list", |f| f.trash = true);
+        fake.add_message("t", "ana", &["INBOX"], 5);
+        fake.add_message("t", "list", &["Label_1", "UNREAD"], 6);
+        crate::blocking::screen(&*client, &store, fresh(&["t"]));
+        assert_eq!(message_labels(&fake, "t", "list"), ["Label_1", "UNREAD"]);
+    }
+
+    #[test]
+    fn a_conversation_whose_messages_cannot_be_told_apart_is_left_for_later() {
+        let (fake, client, store) = account();
+        add(&store, "from:bot", |f| f.trash = true);
+        fake.add_message("t", "ana", &["INBOX"], 5);
+        fake.add_message("t", "bot", &["INBOX", "UNREAD"], 6);
+        let fail = &fake.message_rows_fail;
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            crate::blocking::screen(&*client, &store, fresh(&["t"])),
+            ["t"]
+        );
+        assert!(fake.asked().is_empty());
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sweep(&*client, &store), 1);
+        assert!(message_labels(&fake, "t", "bot").contains(&"TRASH".into()));
+        assert_eq!(message_labels(&fake, "t", "ana"), ["INBOX"]);
+    }
+
+    #[test]
+    fn me_is_the_accounts_address_not_a_word() {
+        let (fake, client, store) = account();
+        // The fake's mail is to me@example.com, and "james" has "me" in it.
+        add(&store, "from:example.com -to:me", |f| f.trash = true);
+        add(&store, "from:me", |f| f.star = true);
+        fake.add(Fake::thread("james", &["INBOX", "UNREAD"], 5));
+        crate::blocking::screen(&*client, &store, fresh(&["james"]));
+        assert!(fake.asked().is_empty(), "{:?}", fake.asked());
+    }
+
+    #[test]
+    fn what_a_filter_leaves_out_is_never_trashed() {
+        let (fake, client, store) = account();
+        add(
+            &store,
+            "from:example.com -subject:keep -\"body of held\"",
+            |f| f.trash = true,
+        );
+        for id in ["keep", "held", "junk"] {
+            fake.add(Fake::thread(id, &["INBOX", "UNREAD"], 5));
+        }
+        crate::blocking::screen(&*client, &store, fresh(&["keep", "held", "junk"]));
+        assert_eq!(fake.labels_of("keep"), ["INBOX", "UNREAD"]);
+        assert_eq!(fake.labels_of("held"), ["INBOX", "UNREAD"]);
+        assert!(fake.labels_of("junk").contains(&"TRASH".into()));
+    }
+
+    #[test]
+    fn a_label_that_is_gone_from_a_search_never_counts_as_not_in_it() {
+        let (fake, client, store) = account();
+        add(&store, "from:shop -in:Keep", |f| f.trash = true);
+        fake.add(Fake::thread("shop", &["INBOX", "UNREAD"], 5));
+        crate::blocking::screen(&*client, &store, fresh(&["shop"]));
+        assert!(fake.asked().is_empty());
+    }
+
+    #[test]
+    fn a_text_that_cannot_be_read_changes_nothing_and_is_tried_again() {
+        let (fake, client, store) = account();
+        add(&store, "body", |f| f.trash = true);
+        fake.add(Fake::thread("a", &["INBOX", "UNREAD"], 5));
+        let row = client.summary("a", false).unwrap();
+        let offline = &fake.offline;
+        offline.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(screen(&*client, &store, vec![("a".into(), row)]), ["a"]);
+        assert!(fake.asked().is_empty() && load(&store).handled.is_empty());
+        offline.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sweep(&*client, &store), 1);
+    }
+
+    #[test]
+    fn what_a_sweep_had_no_reads_left_for_is_done_by_the_next() {
+        let (fake, client, store) = account();
+        add(&store, "body", |f| f.trash = true);
+        for i in 0..60 {
+            fake.add(Fake::thread(&format!("t{i}"), &["INBOX", "UNREAD"], i + 1));
+        }
+        assert_eq!(sweep(&*client, &store), READ_AT_MOST);
+        assert_eq!(load(&store).swept_ms, 0);
+        assert_eq!(sweep(&*client, &store), 10);
+        assert!(load(&store).swept_ms > 0);
+    }
+
+    #[test]
+    fn a_sweep_looks_past_the_first_page_and_at_mail_dated_before_the_last() {
+        let (fake, client, store) = account();
+        add(&store, "from:example.com", |f| f.read = true);
+        let now = chrono::Utc::now().timestamp_millis();
+        for i in 0..250 {
+            fake.add(Fake::thread(
+                &format!("t{i}"),
+                &["INBOX", "UNREAD"],
+                now - i,
+            ));
+        }
+        assert_eq!(sweep(&*client, &store), 250);
+        // Delivered after that sweep, dated an hour before it.
+        fake.add(Fake::thread(
+            "late",
+            &["INBOX", "UNREAD"],
+            now - 60 * 60 * 1000,
+        ));
+        assert_eq!(sweep(&*client, &store), 1);
+    }
+
+    #[test]
+    fn a_newer_filter_leaves_mail_an_older_one_still_looks_at() {
+        let (fake, client, store) = account();
+        add(&store, "zebra", |f| f.star = true); // old, and needs the text read
+        for query in ["body", "from:a@example.com"] {
+            let filter = Filter {
+                query: query.into(),
+                trash: true,
+                ..Filter::default()
+            };
+            save(&store, filter).unwrap();
+        }
+        fake.add(Fake::thread("a", &["INBOX", "UNREAD"], 5));
+        assert_eq!(sweep(&*client, &store), 0);
+        assert_eq!(fake.labels_of("a"), ["INBOX", "UNREAD"]);
+    }
+
+    #[test]
+    fn a_sweep_leaves_what_the_inbox_leaves_out() {
+        let (fake, client, store) = account();
+        add(&store, "from:bad", |f| f.archive = true);
+        crate::blocking::set(&store, "bad@example.com", true).unwrap();
+        fake.add(Fake::thread("bad", &["INBOX", "UNREAD"], 5));
+        assert_eq!(sweep(&*client, &store), 0);
+        assert!(fake.asked().is_empty());
+    }
+
+    #[test]
+    fn text_cut_short_does_not_say_a_word_is_missing() {
+        let row = Fake::thread("a", &["INBOX"], 5);
+        let (fake, client, _) = account();
+        fake.add(row.clone());
+        let mut message = client.thread("a").unwrap().remove(0);
+        let query = Query::parse("from:a -receipt").unwrap();
+        let none = |_: &str| None;
+        assert_eq!(
+            Probe::message(&message, &row).matches(&query, &none),
+            Some(true)
+        );
+        let blocks = message.blocks.clone();
+        message.blocks = crate::rich::from_html(&"<p>word</p>".repeat(700));
+        assert_eq!(Probe::message(&message, &row).matches(&query, &none), None);
+        // Nor does mail this device cannot decrypt.
+        message.blocks = blocks;
+        message.security.encryption = crate::protection::Encryption::Locked;
+        assert_eq!(Probe::message(&message, &row).matches(&query, &none), None);
     }
 
     #[test]
@@ -1034,6 +1520,22 @@ mod tests {
         assert!(refused("-from:a", true));
         assert!(refused("from:a", false));
         assert!(!refused("from:a -subject:b", true));
+        // What all new mail matches, or could never be judged here.
+        for query in [
+            "in:inbox",
+            "in:anywhere",
+            "is:unread",
+            "x OR -x",
+            "after:2020-01-01",
+        ] {
+            assert!(refused(query, true), "{query}");
+        }
+        assert!(refused("from:a larger:5M", true));
+        let within = Filter {
+            query: "from:a in:inbox".into(),
+            ..Filter::default()
+        };
+        assert!(within.search().is_ok());
         // Trash leaves nothing else to move.
         let saved = save(
             &store,
@@ -1076,12 +1578,15 @@ mod tests {
     }
 
     #[test]
-    fn a_change_that_fails_is_tried_again_and_still_never_notifies() {
+    fn a_change_that_fails_is_told_about_and_tried_again() {
         let (fake, client, store) = account();
         add(&store, "from:parcel", |f| f.archive = true);
         fake.add(Fake::thread("parcel", &["INBOX", "UNREAD"], 5));
         fake.refused_threads.lock().unwrap().push("parcel".into());
-        assert!(crate::blocking::screen(&*client, &store, fresh(&["parcel"])).is_empty());
+        assert_eq!(
+            crate::blocking::screen(&*client, &store, fresh(&["parcel"])),
+            ["parcel"]
+        );
         assert_eq!(fake.labels_of("parcel"), ["INBOX", "UNREAD"]);
         fake.refused_threads.lock().unwrap().clear();
         assert_eq!(sweep(&*client, &store), 1);
