@@ -929,19 +929,20 @@ impl Backup {
     }
 
     /// Replaces this device's templates with the file's, when it has some: each cleaned and
-    /// held to what Settings allows, as one saved here is (`Settings::save_template`).
+    /// held to what Settings allows, as one saved here is (`Settings::save_template`). A file
+    /// with none that can be kept leaves this device's as they are.
     fn put_templates(&self, settings: &mut Settings) {
-        if self.templates.is_empty() {
-            return;
-        }
-        settings.templates.clear();
+        let mut read = Settings::default();
         for template in &self.templates {
-            let _ = settings.save_template(
+            let _ = read.save_template(
                 &template.name,
                 "Untitled",
                 &template.subject,
                 &template.html,
             );
+        }
+        if !read.templates.is_empty() {
+            settings.templates = read.templates;
         }
     }
 
@@ -1216,6 +1217,33 @@ mod tests {
         backup.apply(&mut into);
         assert_eq!(into.templates.len(), 1);
         assert!(!into.templates[0].html.contains("script"));
+        // None that can be kept: the ones here stay.
+        backup.templates = vec![Template::default()];
+        backup.apply(&mut into);
+        assert_eq!(into.templates.len(), 1);
+        assert_eq!(into.templates[0].name, "Hi");
+    }
+
+    #[test]
+    fn the_largest_templates_and_pictures_come_back() {
+        let mut from = set_up();
+        let big = format!(
+            "<p>{}</p>",
+            "\"".repeat(crate::settings::MAX_TEMPLATE_BYTES / 8)
+        );
+        let picture = "<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\">";
+        from.save_template("A", "Untitled", "", &big).unwrap();
+        from.save_template("P", "Untitled", "", picture).unwrap();
+        from.save_template("B", "Untitled", "", &big).unwrap();
+        let mut into = set_up();
+        round_trip(&from, &mut into);
+        let kept = |s: &Settings| {
+            s.templates
+                .iter()
+                .map(|t| (t.name.clone(), t.html.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(&into), kept(&from));
     }
 
     #[test]

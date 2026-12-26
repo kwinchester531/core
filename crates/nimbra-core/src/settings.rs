@@ -28,7 +28,8 @@ pub struct Settings {
         std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     /// Messages saved to start others from (the composer's Templates), every account's,
     /// in the order they were made. Their HTML is always `signature::clean_template`ed
-    /// before it is kept here (`save_template`). An older version passes over the field.
+    /// before it is kept here (`save_template`). An older version passes over the field, and
+    /// leaves it out when it saves its settings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub templates: Vec<Template>,
     /// Notify about new mail in the inbox.
@@ -296,6 +297,8 @@ pub struct Template {
 pub const MAX_TEMPLATES: usize = 100;
 /// The longest template name kept, in characters.
 pub const MAX_TEMPLATE_NAME: usize = 100;
+/// The longest template subject kept, in characters.
+pub const MAX_TEMPLATE_SUBJECT: usize = 998;
 /// The most one template's HTML may be (its pictures are in it).
 pub const MAX_TEMPLATE_BYTES: usize = 1024 * 1024;
 /// The most all templates' HTML may be together: they are kept with the settings, which are
@@ -370,7 +373,13 @@ impl Settings {
         let name = Some(template_name(name))
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| template_name(untitled));
-        let subject: String = subject.split_whitespace().collect::<Vec<_>>().join(" ");
+        let subject: String = subject
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(MAX_TEMPLATE_SUBJECT)
+            .collect();
         let replaced = self.template_named(&name).map(|t| t.id.clone());
         let others: usize = self
             .templates
@@ -2824,6 +2833,22 @@ mod tests {
         let picture = "<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\">";
         assert!(s.save_template("", "Untitled", "", picture).is_ok());
         assert_eq!(s.templates[0].name, "Untitled");
+        assert!(s.templates[0].html.contains("data:image/png;base64,"));
+        // More than cleaning reads is too large, not empty.
+        assert_eq!(
+            s.save_template(
+                "Huge",
+                "Untitled",
+                "",
+                &"x".repeat(4 * MAX_TEMPLATE_BYTES + 1)
+            ),
+            Err(TemplateError::TooLarge)
+        );
+        let long = "s".repeat(MAX_TEMPLATE_SUBJECT + 1);
+        let id = s
+            .save_template("Long", "Untitled", &long, "<p>x</p>")
+            .unwrap();
+        assert_eq!(s.template(&id).unwrap().subject.len(), MAX_TEMPLATE_SUBJECT);
         let big = format!("<p>{}</p>", "x".repeat(MAX_TEMPLATE_BYTES));
         assert_eq!(
             s.save_template("Big", "Untitled", "", &big),
