@@ -22406,7 +22406,7 @@ mod live {
     #[ignore]
     fn live_filters_sort_new_mail() {
         use crate::filters::{self, Filter};
-        let user = format!("f{}@example.org", std::process::id());
+        let user = format!("filters{}@example.org", std::process::id());
         let c = client(&user);
         let from = |who: &str, id: &str, subject: &str, body: &str| {
             format!(
