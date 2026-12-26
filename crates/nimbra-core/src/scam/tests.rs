@@ -649,3 +649,11 @@ fn a_reply_that_goes_somewhere_new_is_told() {
     mail.unsubscribe = Some("https://acme.com/u".into());
     assert_eq!(input(&mail), None);
 }
+
+#[test]
+fn the_report_over_an_empty_store_finds_nothing() {
+    let db = crate::mailstore::MailStore::temp();
+    let views = [crate::mail::View::Inbox, crate::mail::View::Done];
+    let report = report(&db, &Senders::default(), &[], &views, 100).unwrap();
+    assert_eq!((report.checked, report.found.len()), (0, 0));
+}

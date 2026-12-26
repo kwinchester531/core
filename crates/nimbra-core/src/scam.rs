@@ -608,6 +608,105 @@ pub fn replies_elsewhere(message: &Input, senders: &Senders) -> Option<String> {
         .then_some(address)
 }
 
+/// A message the checks would warn about, for `report`.
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub subject: String,
+    pub from: Person,
+    pub date_ms: i64,
+    /// Whether its text was kept, so its links were read too; otherwise only what the list
+    /// knows of its sender was.
+    pub full: bool,
+    pub verdict: Verdict,
+}
+
+/// A count-only run over the mail kept on the device: what the checks would say, before any
+/// warning shows. Nothing leaves the device and nothing in the mail changes.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    /// Conversations looked at, and how many of them had their text kept.
+    pub checked: usize,
+    pub full: usize,
+    pub found: Vec<Found>,
+}
+
+/// `Report` over the conversations of `views` that `db` keeps, at most `most` of each, as
+/// `check` would see their latest message not written by the user (`own`: their
+/// addresses). Blocking (disk).
+pub fn report(
+    db: &crate::mailstore::MailStore,
+    senders: &Senders,
+    own: &[String],
+    views: &[crate::mail::View],
+    most: usize,
+) -> anyhow::Result<Report> {
+    let mine = |header: &Header| {
+        header.own_copy
+            || header.draft
+            || own
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(header.from.address.trim()))
+    };
+    let mut report = Report::default();
+    let mut seen = HashSet::new();
+    for view in views {
+        let mut cursor: Option<String> = None;
+        let mut taken = 0;
+        loop {
+            let page = db.page(*view, None, cursor.as_deref(), 200)?;
+            for row in &page.rows {
+                let Some(id) = row.id.clone() else { continue };
+                if !seen.insert(id) {
+                    continue;
+                }
+                taken += 1;
+                report.checked += 1;
+                let thread = db.thread_listed(row)?.filter(|t| t.loaded);
+                let found = match &thread {
+                    Some(thread) => {
+                        report.full += 1;
+                        std::iter::once((&thread.header, &thread.body[..]))
+                            .chain(thread.earlier.iter().map(|e| (&e.header, &e.blocks[..])))
+                            .find(|(header, _)| !mine(header))
+                            .and_then(|(header, blocks)| {
+                                let verdict = check(&Input::of_header(header, blocks), senders)?;
+                                Some((header.from.clone(), header.date_ms, true, verdict))
+                            })
+                    }
+                    None => {
+                        let header = Header {
+                            from: Person {
+                                name: row.sender.clone(),
+                                address: row.sender_address.clone(),
+                            },
+                            authenticity: row.authenticity,
+                            ..Header::default()
+                        };
+                        (!header.from.address.is_empty() && !mine(&header))
+                            .then(|| check(&Input::of_header(&header, &[]), senders))
+                            .flatten()
+                            .map(|verdict| (header.from, row.timestamp_ms, false, verdict))
+                    }
+                };
+                if let Some((from, date_ms, full, verdict)) = found {
+                    report.found.push(Found {
+                        subject: row.subject.clone(),
+                        from,
+                        date_ms,
+                        full,
+                        verdict,
+                    });
+                }
+            }
+            cursor = page.cursor;
+            if cursor.is_none() || page.at_edge || page.rows.is_empty() || taken >= most {
+                break;
+            }
+        }
+    }
+    Ok(report)
+}
+
 /// The sites a message's links may open whatever their text shows: the sender's domain, the
 /// domains that signed it and its unsubscribe link's (a mail service's click tracking).
 fn allowances(message: &Input) -> Vec<String> {
