@@ -2380,6 +2380,7 @@ mod tests {
             delivered_to: Vec::new(),
             security: Default::default(),
             protected_subject: None,
+            shape: None,
         };
         let mut row = Row::default();
         row.fill(vec![
@@ -2432,6 +2433,7 @@ mod tests {
             delivered_to: Vec::new(),
             security: Default::default(),
             protected_subject: None,
+            shape: None,
         }
     }
 

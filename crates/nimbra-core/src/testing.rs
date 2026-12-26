@@ -463,6 +463,7 @@ impl Fake {
             delivered_to: Vec::new(),
             security: Default::default(),
             protected_subject: None,
+            shape: None,
         }
     }
 }

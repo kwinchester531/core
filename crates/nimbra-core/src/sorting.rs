@@ -79,6 +79,12 @@ impl Category {
     }
 }
 
+/// Whether `subject` says a message is about something of the account's own: an order, a
+/// payment, a code (`hints.rs`, in every language the app has).
+pub fn about_own(subject: &str) -> bool {
+    hints::about_own(subject)
+}
+
 /// What a message's headers (`header`: a header's value by name, `None` when missing), its
 /// sender's address and its `subject` say it is. An unsubscribe link alone is no
 /// newsletter: receipts, statements and alerts carry one too; one-click unsubscribing

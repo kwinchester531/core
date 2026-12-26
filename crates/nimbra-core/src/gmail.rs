@@ -4954,6 +4954,11 @@ fn message_of(m: &RawMessage) -> Message {
         ),
         unsubscribe,
         authenticity,
+        shape: Some(crate::sorting::shape(
+            |name| Some(m.header(name)).filter(|v| !v.is_empty()),
+            &address_of(m.header("From")),
+            m.header("Subject"),
+        )),
         own_copy: is_own_copy(&m.label_ids),
         draft: crate::mail::is_unsent(&m.label_ids),
         unread: m.label_ids.iter().any(|l| l == "UNREAD"),

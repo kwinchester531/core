@@ -2696,6 +2696,9 @@ pub struct Message {
     /// The Subject its encryption hid, when it carries protected headers (OpenPGP's Memory
     /// Hole or RFC 9788): shown in place of the outer one (`listing::Row::fill`).
     pub protected_subject: Option<String>,
+    /// What its headers say it is (`sorting::shape`): mail sent in bulk, to a list, by a
+    /// system, or by someone. `None` where its headers were not read (Microsoft).
+    pub shape: Option<crate::sorting::Shape>,
 }
 
 /// The most an empty of Trash or Spam deletes at once (`Provider::empty_bin`): what is past

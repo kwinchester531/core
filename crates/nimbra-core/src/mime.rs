@@ -78,6 +78,11 @@ pub fn message(
     let results = crate::mail::provider_results(&authentication_results(&parsed), receiver);
     let authenticity = crate::mail::authenticity(&results, &from.address, receiver);
     let unsubscribe = header_raw(&parsed, "List-Unsubscribe").and_then(unsubscribe_link);
+    let shape = Some(crate::sorting::shape(
+        |name| header_raw(&parsed, name).map(str::trim),
+        &from.address,
+        parsed.subject().unwrap_or_default(),
+    ));
     Some(Message {
         key: message_key.to_string(),
         authenticity,
@@ -104,6 +109,7 @@ pub fn message(
             authenticity,
         ),
         unsubscribe,
+        shape,
         message_id: ids(parsed.headers().value("Message-ID"))
             .into_iter()
             .next()

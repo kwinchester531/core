@@ -58,6 +58,7 @@ pub mod avatars;
 pub mod backup;
 pub mod bimi;
 pub mod blocking;
+pub mod cleanup;
 pub mod codes;
 pub mod composing;
 pub mod contacts;
