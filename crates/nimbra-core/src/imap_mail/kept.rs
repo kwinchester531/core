@@ -118,7 +118,7 @@ impl Base {
                 tag_names: index.tag_names.clone(),
                 shared_ids: index.shared_ids.clone(),
                 sent_at: None,
-                joined: HashMap::new(),
+                joined: index.joined.clone(),
                 ..*index
             },
         })
