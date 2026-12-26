@@ -81,6 +81,8 @@ pub fn message(
     Some(Message {
         key: message_key.to_string(),
         authenticity,
+        signers: crate::mail::signers(&results, receiver),
+        enforced: crate::mail::enforced(&results, &from.address, receiver),
         // The backend says: Gmail by its labels, IMAP by the mailbox it is in.
         own_copy: false,
         draft: false,

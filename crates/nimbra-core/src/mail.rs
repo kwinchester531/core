@@ -2675,6 +2675,10 @@ pub struct Message {
     pub html: Option<String>,
     /// Whether its sender is vouched for (`authenticity`).
     pub authenticity: Authenticity,
+    /// The organisational domains whose DKIM signatures passed (`signers`).
+    pub signers: Vec<String>,
+    /// DMARC failed under a policy that refuses or quarantines (`enforced`).
+    pub enforced: bool,
     /// The account's own copy of what the user wrote: Gmail labels it `SENT` or `DRAFT`,
     /// or over IMAP a copy of it is in the Sent or Drafts mailbox. Mail that arrived, mail
     /// to self as received, and anything not known is false, so the account's picture shows
@@ -2989,6 +2993,17 @@ pub trait Provider: Send + Sync {
     /// (`None`): kept by `contacts::Learning`, and the provider has their threads sorted
     /// again (the change feed tells of them).
     fn choose_category(&self, _address: &str, _category: Option<crate::sorting::Category>) {}
+    /// What the account's mail says of its senders, for the scam checks (`scam::check`):
+    /// kept by `contacts::Learning`. The default knows no one.
+    fn senders(&self) -> crate::scam::Senders {
+        crate::scam::Senders::default()
+    }
+    /// Trusts a sender's domain (or address at a personal provider) from now on, so the scam
+    /// checks no longer warn about it: kept by `contacts::Learning`.
+    fn trust_sender(&self, _address: &str) {}
+    /// Notes a sender reported as phishing, so its domain never counts as familiar: kept by
+    /// `contacts::Learning`.
+    fn report_sender(&self, _address: &str) {}
     /// Takes up the rows kept in the account's store, and keeps them there from now on.
     fn keep_rows_in(&self, store: &std::sync::Arc<crate::store::Store>);
     /// Looks in the account's mail store for the rows of threads that have not moved since
@@ -3615,6 +3630,40 @@ pub fn authenticity(results: &str, from_address: &str, receiver: &Receiver) -> A
     }
 }
 
+/// Whether DMARC failed for the From address (`authenticity`) and the domain's published
+/// policy asks for the mail to be refused or quarantined, as the provider's result says
+/// (`p=reject`, Microsoft's `action=quarantine`, `policy.published-domain-policy=reject`).
+/// A domain that publishes `p=none` is still testing DMARC, so its failures say little:
+/// mailing lists and forwarding break them every day.
+pub fn enforced(results: &str, from_address: &str, receiver: &Receiver) -> bool {
+    if authenticity(results, from_address, receiver) != Authenticity::Fail {
+        return false;
+    }
+    let from = from_domain(from_address);
+    methods(results).any(|method| {
+        let method = method.to_ascii_lowercase();
+        if verdict(&method).as_deref() != Some("dmarc=fail") {
+            return false;
+        }
+        if header_from(&method).is_some_and(|domain| Some(domain) != from) {
+            return false;
+        }
+        method
+            .split(|c: char| c.is_whitespace() || "();".contains(c))
+            .any(|word| {
+                let Some((key, value)) = word.split_once('=') else {
+                    return false;
+                };
+                let strict = matches!(value, "reject" | "quarantine");
+                match key {
+                    "p" | "dis" | "policy.published-domain-policy" => strict,
+                    "action" => strict || matches!(value, "oreject" | "pct.quarantine"),
+                    _ => false,
+                }
+            })
+    })
+}
+
 /// The domain a method was checked for (`header.from=`), as `ascii_domain` writes it.
 /// `None` when it names none, or not a domain.
 fn header_from(method: &str) -> Option<String> {
@@ -3676,6 +3725,28 @@ pub fn dmarc_domain(results: &str, from_address: &str, receiver: &Receiver) -> O
         }
         (header_from(method)? == from).then_some(from.clone())
     })
+}
+
+/// The organisational domains whose DKIM signatures the user's provider (`receiver`) says
+/// passed, from its own `Authentication-Results` (`results`) alone: proof that mail from a
+/// second domain comes from the company that signed it (`scam`).
+pub fn signers(results: &str, receiver: &Receiver) -> Vec<String> {
+    if !receiver.added(results) {
+        return Vec::new();
+    }
+    let mut found: Vec<String> = methods(results)
+        .filter(|method| verdict(method).as_deref() == Some("dkim=pass"))
+        .filter_map(|method| {
+            method
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("header.d="))
+                .map(|domain| domain.trim_matches(|c| c == '"' || c == ';'))
+                .and_then(organisation)
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 #[cfg(test)]

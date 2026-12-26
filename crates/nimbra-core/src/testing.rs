@@ -456,6 +456,8 @@ impl Fake {
             blocks: crate::rich::from_text(vec![format!("Body of {id}")]),
             html: None,
             authenticity: Default::default(),
+            signers: Vec::new(),
+            enforced: false,
             own_copy: summary.labels.iter().any(|l| l == "SENT" || l == "DRAFT"),
             draft: crate::mail::is_unsent(&summary.labels),
             unread: false,

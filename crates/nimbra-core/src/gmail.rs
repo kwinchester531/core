@@ -4954,6 +4954,15 @@ fn message_of(m: &RawMessage) -> Message {
         ),
         unsubscribe,
         authenticity,
+        signers: crate::mail::signers(
+            m.header("Authentication-Results"),
+            &crate::mail::Receiver::Gmail,
+        ),
+        enforced: crate::mail::enforced(
+            m.header("Authentication-Results"),
+            &person(m.header("From")).address,
+            &crate::mail::Receiver::Gmail,
+        ),
         own_copy: is_own_copy(&m.label_ids),
         draft: crate::mail::is_unsent(&m.label_ids),
         unread: m.label_ids.iter().any(|l| l == "UNREAD"),
