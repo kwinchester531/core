@@ -4169,6 +4169,138 @@ fn the_files_of_kept_mail_are_listed_filtered_and_counted() {
 }
 
 #[test]
+fn files_follow_their_messages_and_are_found_in_any_script() {
+    use crate::mail::{Attachment, Bin};
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("umlaut", &["INBOX"], 1_000),
+        ("binned", &["TRASH"], 2_000),
+        ("meeting", &["INBOX"], 3_000),
+    ]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    page(&*fake, &db, View::Trash, None, None, 10).unwrap();
+    let with = |id: &str, key: &str, name: &str| {
+        let mut message = fake.thread(id).unwrap().remove(0);
+        message.key = key.into();
+        message.message_id = format!("<{key}@example.com>");
+        message.attachments = vec![Attachment {
+            message_id: key.into(),
+            attachment_id: "2".into(),
+            name: name.into(),
+            mime: String::new(),
+            size: 9,
+            rfc_message_id: None,
+        }];
+        message
+    };
+    let names = |name: &str| -> Vec<String> {
+        let filter = FileFilter {
+            name: name.into(),
+            ..Default::default()
+        };
+        let found = db.files(&filter, 10).unwrap();
+        found.into_iter().map(|f| f.attachment.name).collect()
+    };
+    let keep = |id: &str, messages| assert!(db.keep_thread(id, messages).unwrap());
+
+    keep("umlaut", vec![with("umlaut", "u-1", "Über Договор.pdf")]);
+    for typed in ["über", "ÜBER", "договор"] {
+        assert_eq!(names(typed), ["Über Договор.pdf"], "{typed}");
+    }
+
+    // Kept while in Trash: listed once it is taken out.
+    let binned = with("binned", "b-1", "old.zip");
+    assert_eq!(binned.bin, Some(Bin::Trash));
+    keep("binned", vec![binned]);
+    assert!(names("old").is_empty());
+    db.relabel("binned", &["INBOX"], &["TRASH"]).unwrap();
+    assert_eq!(names("old"), ["old.zip"]);
+
+    // An invitation sent again, as long as the first, is another one.
+    let mut moved = with("meeting", "m-2", "invite.ics");
+    moved.timestamp_ms += 100;
+    keep("meeting", vec![with("meeting", "m-1", "invite.ics"), moved]);
+    assert_eq!(names("invite").len(), 2);
+
+    // One of its messages deleted: no file of a message that is gone.
+    db.write(|tx| {
+        let mut summary = stored_thread(tx, "meeting")?.unwrap().summary;
+        summary.message_count = 2;
+        put_thread(tx, &summary, None)?;
+        Ok(())
+    })
+    .unwrap();
+    keep(
+        "meeting",
+        vec![
+            with("meeting", "m-1", "invite.ics"),
+            with("meeting", "m-2", "invite.ics"),
+        ],
+    );
+    assert_eq!(names("invite").len(), 2);
+    db.write(|tx| {
+        let mut summary = stored_thread(tx, "meeting")?.unwrap().summary;
+        summary.message_count = 1;
+        put_thread(tx, &summary, None)?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(names("invite").is_empty());
+    remove_db(&db);
+}
+
+#[test]
+fn a_message_kept_on_its_own_does_not_list_its_files_twice() {
+    use crate::mail::Attachment;
+    let db = MailStore::temp();
+    let fake = fake_with(&[("plans", &["INBOX"], 1_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let message = || {
+        let mut message = fake.thread("plans").unwrap().remove(0);
+        message.attachments = vec![Attachment {
+            message_id: message.key.clone(),
+            attachment_id: "2".into(),
+            name: "plan.pdf".into(),
+            mime: String::new(),
+            size: 9,
+            rfc_message_id: None,
+        }];
+        message
+    };
+    let alone = crate::mail::message_row_id("plans", &message().key);
+    let row = alone.clone();
+    db.write(move |tx| {
+        let mut summary = stored_thread(tx, "plans")?.unwrap().summary;
+        summary.id = row;
+        put_thread(tx, &summary, None)?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(db.keep_thread("plans", vec![message()]).unwrap());
+    assert!(db.keep_thread(&alone, vec![message()]).unwrap());
+    let listed = |db: &MailStore| {
+        let all = FileFilter::default();
+        let ids: Vec<String> = db
+            .files(&all, 10)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.thread_id)
+            .collect();
+        (ids, db.file_kinds(&all).unwrap()[0].1)
+    };
+    assert_eq!(listed(&db), (vec!["plans".to_string()], 1));
+    // Nor when put in from what was kept before.
+    db.write(|tx| {
+        tx.execute_batch("DELETE FROM files; DELETE FROM state WHERE key LIKE 'files_settled%'")?;
+        Ok(())
+    })
+    .unwrap();
+    while db.settle_files(10).unwrap() > 0 {}
+    assert_eq!(listed(&db), (vec!["plans".to_string()], 1));
+    remove_db(&db);
+}
+
+#[test]
 fn a_files_kind_goes_by_its_extension_then_its_type() {
     use crate::mail::FileKind;
     for (name, mime, kind) in [
@@ -4187,6 +4319,7 @@ fn a_files_kind_goes_by_its_extension_then_its_type() {
         ("", "text/calendar", FileKind::Invite),
         ("main.rs", "", FileKind::Code),
         ("mystery.bin", "application/octet-stream", FileKind::Other),
+        ("invoice.exe", "application/pdf", FileKind::Other),
     ] {
         assert_eq!(FileKind::of(name, mime), kind, "{name} {mime}");
         assert_eq!(FileKind::from_number(kind.number()), kind);

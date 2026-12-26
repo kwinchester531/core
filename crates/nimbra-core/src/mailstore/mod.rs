@@ -2710,6 +2710,13 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         )?
         .execute(params![summary.id, summary.timestamp_ms])?
         > 0;
+    // A message of it deleted: its files are not listed, and the others' are again once the
+    // thread is read again.
+    tx.prepare_cached(
+        "DELETE FROM files WHERE thread =
+           (SELECT rowid FROM threads WHERE id = ?1 AND message_count > ?2)",
+    )?
+    .execute(params![summary.id, summary.message_count as i64])?;
     let mut put = tx.prepare_cached(
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,
@@ -3048,7 +3055,10 @@ fn put_data(
         .chain(content.aside.iter().map(|e| &e.header));
     put_message_ids(tx, kept.rowid, headers.map(|h| h.message_id.as_str()))?;
     put_decrypted(tx, kept.rowid, content)?;
-    files::put_files(tx, kept.rowid, content)?;
+    // A message on its own is in its thread too, whose files are listed.
+    if !mail::is_message_row(id) {
+        files::put_files(tx, kept.rowid, content)?;
+    }
     let (files, invite) = content.attached();
     tx.execute(
         "UPDATE threads SET attachments = ?2, invite = ?3 WHERE rowid = ?1",

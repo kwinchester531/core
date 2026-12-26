@@ -1830,6 +1830,9 @@ impl FileKind {
             "ics" => return FileKind::Invite,
             "json" | "xml" | "html" | "htm" | "css" | "js" | "ts" | "rs" | "py" | "sh"
             | "swift" | "yml" | "yaml" | "toml" => return FileKind::Code,
+            // Programs, whatever type the message says they are.
+            "exe" | "msi" | "bat" | "cmd" | "com" | "scr" | "ps1" | "vbs" | "lnk" | "jar"
+            | "app" | "pkg" | "deb" | "rpm" | "apk" | "appimage" => return FileKind::Other,
             _ => {}
         }
         let mime = mime.trim().to_ascii_lowercase();

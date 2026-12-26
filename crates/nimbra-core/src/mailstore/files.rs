@@ -15,6 +15,9 @@ use crate::mail::{self, FileKind, Person};
 const FILES_SETTLED: &str = "files_settled";
 /// How far `settle_files` got: the last thread (rowid) it put in.
 const FILES_SETTLED_TO: &str = "files_settled_to";
+/// The kept messages `settle_files` reads in one write, in bytes, once past it: more would
+/// hold up what waits for the database.
+const SETTLED_AT_ONCE: usize = 8 * 1024 * 1024;
 
 /// Adds the `files` table. A table older versions do not name, so the database still opens
 /// in them; its rows go with their thread's.
@@ -25,6 +28,7 @@ pub(super) fn keep_files(connection: &mut Connection) -> Result<()> {
            message TEXT NOT NULL,
            attachment TEXT NOT NULL,
            name TEXT NOT NULL,
+           name_folded TEXT NOT NULL,
            mime TEXT NOT NULL,
            kind INTEGER NOT NULL,
            size INTEGER NOT NULL,
@@ -43,8 +47,10 @@ pub(super) fn keep_files(connection: &mut Connection) -> Result<()> {
 
 /// Puts the files of thread `rowid`'s kept messages (`content`) in the index, in place of
 /// what it had for it. Left out, as a list of files leaves them out: drafts, messages in
-/// Trash or Spam, and a file sent again later in the same thread (the same name and size,
-/// as replies and forwards carry it): it shows once, at the message that first had it.
+/// Trash or Spam (unless all of them are: `LISTED` hides those, and shows them once the
+/// thread is taken out), and a file sent again later in the same thread (the same name and
+/// size, as replies and forwards carry it): it shows once, at the message that first had
+/// it. An invitation sent again is another one: a new time is often as long as the old.
 /// Pictures the text shows and signatures are never attachments (`mime`).
 pub(super) fn put_files(tx: &Transaction, rowid: i64, content: &Content) -> Result<()> {
     tx.prepare_cached("DELETE FROM files WHERE thread = ?1")?
@@ -52,18 +58,24 @@ pub(super) fn put_files(tx: &Transaction, rowid: i64, content: &Content) -> Resu
     let mut headers: Vec<_> = std::iter::once(&content.header)
         .chain(content.earlier.iter().map(|m| &m.header))
         .chain(content.aside.iter().map(|m| &m.header))
-        .filter(|h| !h.draft && h.bin.is_none())
+        .filter(|h| !h.draft)
         .collect();
+    if headers.iter().any(|h| h.bin.is_none()) {
+        headers.retain(|h| h.bin.is_none());
+    }
     headers.sort_by_key(|h| h.date_ms);
     let mut insert = tx.prepare_cached(
-        "INSERT OR IGNORE INTO files (thread, message, attachment, name, mime, kind, size,
-           sender, sender_address, own, message_id, rfc_message_id, timestamp_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT OR IGNORE INTO files (thread, message, attachment, name, name_folded, mime, kind,
+           size, sender, sender_address, own, message_id, rfc_message_id, timestamp_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
     )?;
     let mut seen = HashSet::new();
     for header in headers {
         for file in &header.attachments {
-            if !seen.insert((file.name.to_lowercase(), file.size)) {
+            let name_folded = file.name.to_lowercase();
+            let kind = FileKind::of(&file.name, &file.mime);
+            let invited_by = (kind == FileKind::Invite).then_some(&header.key);
+            if !seen.insert((name_folded.clone(), file.size, invited_by)) {
                 continue;
             }
             let message = if file.message_id.is_empty() {
@@ -76,8 +88,9 @@ pub(super) fn put_files(tx: &Transaction, rowid: i64, content: &Content) -> Resu
                 message,
                 file.attachment_id,
                 file.name,
+                name_folded,
                 file.mime,
-                FileKind::of(&file.name, &file.mime).number(),
+                kind.number(),
                 file.size as i64,
                 header.from.name,
                 header.from.address,
@@ -172,7 +185,7 @@ fn where_of(filter: &FileFilter, skip: &str) -> (String, Vec<rusqlite::types::Va
     let name = filter.name.trim();
     if !name.is_empty() {
         values.push(Value::Text(name.to_lowercase()));
-        sql.push(format!("instr(lower(f.name), ?{}) > 0", values.len()));
+        sql.push(format!("instr(f.name_folded, ?{}) > 0", values.len()));
     }
     // Last: the filter's own tests are quicker.
     sql.push(LISTED.to_string());
@@ -294,31 +307,41 @@ impl MailStore {
         })
     }
 
-    /// Puts up to `most` threads kept before the index was in it; how many it read (none
-    /// once all are). Blocking (disk).
+    /// Puts up to `most` threads kept before the index was in it, fewer when their messages
+    /// are large (`SETTLED_AT_ONCE`); how many it read (none once all are). Blocking (disk).
     pub fn settle_files(&self, most: usize) -> Result<usize> {
         self.write(move |tx| {
             if get_value::<bool>(tx, FILES_SETTLED)?.is_some() {
                 return Ok(0);
             }
             let from: i64 = get_value(tx, FILES_SETTLED_TO)?.unwrap_or(0);
-            let kept: Vec<(i64, Vec<u8>)> = tx
-                .prepare_cached(
-                    "SELECT thread, data FROM contents WHERE thread > ?1 ORDER BY thread LIMIT ?2",
-                )?
-                .query_map(params![from, most as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            for (rowid, data) in &kept {
+            let mut statement = tx.prepare_cached(
+                "SELECT c.thread, c.data, t.id FROM contents c
+                 JOIN threads t ON t.rowid = c.thread
+                 WHERE c.thread > ?1 ORDER BY c.thread",
+            )?;
+            let mut kept = statement.query([from])?;
+            let (mut read, mut bytes, mut last) = (0, 0, from);
+            // One at a time: with the pictures in them, a few hundred can be a lot of memory.
+            while read < most && bytes < SETTLED_AT_ONCE {
+                let Some(row) = kept.next()? else {
+                    set_value(tx, FILES_SETTLED, &true)?;
+                    return Ok(read);
+                };
+                last = row.get(0)?;
+                let data: Vec<u8> = row.get(1)?;
+                read += 1;
+                bytes += data.len();
+                if mail::is_message_row(&row.get::<_, String>(2)?) {
+                    continue;
+                }
                 // One that no longer reads has none, rather than being read again each time.
-                if let Ok(content) = serde_json::from_slice::<Content>(data) {
-                    put_files(tx, *rowid, &content)?;
+                if let Ok(content) = serde_json::from_slice::<Content>(&data) {
+                    put_files(tx, last, &content)?;
                 }
             }
-            match kept.last() {
-                Some((last, _)) if kept.len() >= most => set_value(tx, FILES_SETTLED_TO, last)?,
-                _ => set_value(tx, FILES_SETTLED, &true)?,
-            }
-            Ok(kept.len())
+            set_value(tx, FILES_SETTLED_TO, &last)?;
+            Ok(read)
         })
     }
 
