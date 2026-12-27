@@ -12,6 +12,7 @@ struct Mail {
     signers: Vec<String>,
     enforced: bool,
     blocks: Vec<Block>,
+    answered: bool,
 }
 
 impl Mail {
@@ -82,6 +83,7 @@ impl Mail {
                 blocks: &self.blocks,
                 own_copy: false,
                 draft: false,
+                answered: self.answered,
             },
             senders,
         )
@@ -721,6 +723,7 @@ fn a_reply_that_goes_somewhere_new_is_told() {
                 blocks: &[],
                 own_copy: false,
                 draft: false,
+                answered: false,
             },
             &senders,
         )
@@ -749,4 +752,52 @@ fn the_report_over_an_empty_store_finds_nothing() {
     let views = [crate::mail::View::Inbox, crate::mail::View::Done];
     let report = report(&db, &Senders::default(), &[], &views, 100).unwrap();
     assert_eq!((report.checked, report.found.len()), (0, 0));
+}
+
+#[test]
+fn a_company_mailbox_at_a_personal_provider_you_answered_is_not_warned_about() {
+    // A partner who writes from a webmail account named for your own company.
+    let mut senders = knowing(&["orders@myco.com"]);
+    senders.set_own(&["me@myco.com".to_string()]);
+    let mut mail = Mail::from("myco", "myco@webmail.cn.example");
+    let unanswered = mail.check(&senders);
+    mail.answered = true;
+    assert_eq!(mail.check(&senders), None);
+    // Unanswered it is still told, but never as the first mail from a mail provider.
+    assert!(!has(&unanswered, |s| matches!(s, Sign::FirstFromDomain { .. })));
+}
+
+#[test]
+fn answered_finds_the_users_message_to_the_sender() {
+    let mine = Header {
+        to: vec![Person {
+            name: String::new(),
+            address: "Partner@Webmail.example".into(),
+        }],
+        ..Header::default()
+    };
+    assert!(answered("partner@webmail.example", [&mine]));
+    assert!(!answered("other@webmail.example", [&mine]));
+    assert!(!answered("", [&mine]));
+}
+
+#[test]
+fn a_service_writing_for_a_company_you_know_is_not_warned_about() {
+    let senders = knowing(&["hello@harborgrill.com", "info@campco.com"]);
+    // Replies go back to the company.
+    let mut trip = Mail::from("Camp Co", "notifications@eventplatform.com");
+    trip.reply_to = Some(Person {
+        name: String::new(),
+        address: "info@campco.com".into(),
+    });
+    assert_eq!(trip.check(&senders), None);
+    // A receipt that links to the restaurant's own site.
+    let receipt = Mail::from("Harbor Grill Restaurant", "no-reply@receiptsvc.com")
+        .link("Visit us", "https://www.harborgrill.com/")
+        .link("View receipt", "https://receiptsvc.com/r/1");
+    assert_eq!(receipt.check(&senders), None);
+    // Leading nowhere near the company, the claim is still told.
+    let fake = Mail::from("Harbor Grill", "no-reply@receiptsvc.com")
+        .link("View receipt", "https://receiptsvc.com/r/1");
+    assert!(has(&fake.check(&senders), |s| matches!(s, Sign::ClaimsCompany { .. })));
 }

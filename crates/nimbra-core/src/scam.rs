@@ -51,11 +51,15 @@ pub enum Sign {
     /// A known domain's name under another ending (`shopify.co`). Quiet.
     OtherEnding { domain: String, like: String },
     /// The sender's name is a company the message links to, or that the user knows, and the
-    /// mail came from a new domain of another company. Quiet.
+    /// mail came from a new domain of another company. Quiet, but weak when the message also
+    /// links to that company's site (`linked_back`): booking and receipt services write for
+    /// companies that way every day.
     ClaimsCompany {
         name: String,
         domain: String,
         site: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        linked_back: bool,
     },
     /// A company's name sent from a personal mailbox (Gmail, iCloud and the like). Strong.
     PersonalMailbox {
@@ -111,10 +115,13 @@ pub enum Sign {
 impl Sign {
     fn level(&self) -> Option<Level> {
         match self {
-            Sign::NameInDomain { .. } | Sign::OtherEnding { .. } | Sign::ClaimsCompany { .. } => {
-                Some(Level::Quiet)
-            }
+            Sign::NameInDomain { .. }
+            | Sign::OtherEnding { .. }
+            | Sign::ClaimsCompany {
+                linked_back: false, ..
+            } => Some(Level::Quiet),
             Sign::RepliesElsewhere { .. }
+            | Sign::ClaimsCompany { .. }
             | Sign::FirstFromDomain { .. }
             | Sign::LinkMismatch { strong: false, .. }
             | Sign::FailedChecks {
@@ -366,6 +373,21 @@ pub struct Input<'a> {
     pub blocks: &'a [Block],
     pub own_copy: bool,
     pub draft: bool,
+    /// The user wrote to this sender in the same conversation (`answered`): a reply from the
+    /// user clears them as one they write to.
+    pub answered: bool,
+}
+
+/// Whether one of `mine` (the user's own messages in a conversation) went to `from`.
+pub fn answered<'h>(from: &str, mine: impl IntoIterator<Item = &'h Header>) -> bool {
+    let from = from.trim();
+    !from.is_empty()
+        && mine.into_iter().any(|h| {
+            h.to.iter()
+                .chain(&h.cc)
+                .chain(&h.bcc)
+                .any(|p| p.address.trim().eq_ignore_ascii_case(from))
+        })
 }
 
 impl<'a> Input<'a> {
@@ -381,6 +403,7 @@ impl<'a> Input<'a> {
             blocks: &m.blocks,
             own_copy: m.own_copy,
             draft: m.draft,
+            answered: false,
         }
     }
 
@@ -396,6 +419,7 @@ impl<'a> Input<'a> {
             blocks,
             own_copy: h.own_copy,
             draft: h.draft,
+            answered: false,
         }
     }
 }
@@ -410,7 +434,9 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
     let from_org = org_of(&from);
     let personal = from_org.as_deref().is_some_and(is_personal);
     let trusted = senders.trusts(&from, from_org.as_deref());
-    let wrote_to = senders.wrote_to.contains(&from) || senders.wrote_personal.contains(&from);
+    let wrote_to = message.answered
+        || senders.wrote_to.contains(&from)
+        || senders.wrote_personal.contains(&from);
     let proven = |org: &str| message.signers.iter().any(|s| s == org);
     // Cleared of looking like someone else: the user's own domain, a domain they write to,
     // or an address they write to. Familiar mail alone never clears a look-alike: a patient
@@ -540,6 +566,14 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
             && Some(org) != from_org.as_deref()
             && !proven(org)
     };
+    // Replies go to the company the name claims: a booking, receipt or newsletter service
+    // writing for that company, not someone passing for it.
+    let replies_back = |site: &str| {
+        message
+            .reply_to
+            .and_then(|p| org_of(p.address.trim()))
+            .is_some_and(|org| org == site)
+    };
     // "Ana via DocuSign": a service writing for someone, not passing for anyone.
     let on_behalf = name.to_lowercase().split_whitespace().any(|w| w == "via");
     let claimed = (!wrote_to && !on_behalf)
@@ -581,11 +615,16 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
                 address: from.clone(),
                 site: site.clone(),
             });
-        } else if new && !official(Some(org)) && senders.known_orgs().any(|known| known == site) {
+        } else if new
+            && !official(Some(org))
+            && senders.known_orgs().any(|known| known == site)
+            && !replies_back(site)
+        {
             signs.push(Sign::ClaimsCompany {
                 name: name.to_string(),
                 domain: org.clone(),
                 site: site.clone(),
+                linked_back: linked.iter().any(|l| l == site),
             });
         }
     }
@@ -622,7 +661,7 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
             signs.push(Sign::RepliesElsewhere { address });
         }
     }
-    if new && !signs.is_empty() {
+    if new && !personal && !signs.is_empty() {
         if let Some(org) = &from_org {
             signs.push(Sign::FirstFromDomain {
                 domain: org.clone(),
@@ -715,7 +754,16 @@ pub fn report(
                             .chain(thread.earlier.iter().map(|e| (&e.header, &e.blocks[..])))
                             .find(|(header, _)| !mine(header))
                             .and_then(|(header, blocks)| {
-                                let verdict = check(&Input::of_header(header, blocks), senders)?;
+                                let input = Input {
+                                    answered: answered(
+                                        &header.from.address,
+                                        std::iter::once(&thread.header)
+                                            .chain(thread.earlier.iter().map(|e| &e.header))
+                                            .filter(|h| mine(h)),
+                                    ),
+                                    ..Input::of_header(header, blocks)
+                                };
+                                let verdict = check(&input, senders)?;
                                 Some((header.from.clone(), header.date_ms, true, verdict))
                             })
                     }
@@ -850,34 +898,44 @@ pub fn kept_senders(
     Ok(found)
 }
 
-/// Everyone the conversations `db` keeps in Sent went to: who the user writes to, learnt
-/// from mail already on the device (`Senders::wrote`). At most `most`. Blocking (disk).
+/// Everyone the user wrote to, learnt from mail already on the device (`Senders::wrote`):
+/// who the conversations `db` keeps in Sent went to, and in `views` those of conversations
+/// the user wrote in (one of `own` among their senders, so the recipients are those of the
+/// user's latest message). At most `most` conversations a view. Blocking (disk).
 pub fn kept_recipients(
     db: &crate::mailstore::MailStore,
+    own: &[String],
+    views: &[crate::mail::View],
     most: usize,
 ) -> anyhow::Result<Vec<String>> {
+    let mine = |address: &str| own.iter().any(|o| o.eq_ignore_ascii_case(address.trim()));
     let mut found = Vec::new();
-    let mut cursor: Option<String> = None;
-    let mut taken = 0;
-    loop {
-        let page = db.page(crate::mail::View::Sent, None, cursor.as_deref(), 500)?;
-        taken += page.rows.len();
-        for row in &page.rows {
-            found.extend(
-                row.cast
-                    .recipients
-                    .iter()
-                    .map(|p| p.address.trim().to_lowercase()),
-            );
-        }
-        cursor = page.cursor;
-        if cursor.is_none() || page.at_edge || page.rows.is_empty() || taken >= most {
-            break;
+    for view in std::iter::once(&crate::mail::View::Sent).chain(views) {
+        let sent = *view == crate::mail::View::Sent;
+        let mut cursor: Option<String> = None;
+        let mut taken = 0;
+        loop {
+            let page = db.page(*view, None, cursor.as_deref(), 500)?;
+            taken += page.rows.len();
+            for row in &page.rows {
+                if sent || row.cast.senders.iter().any(|p| mine(&p.address)) {
+                    found.extend(
+                        row.cast
+                            .recipients
+                            .iter()
+                            .map(|p| p.address.trim().to_lowercase()),
+                    );
+                }
+            }
+            cursor = page.cursor;
+            if cursor.is_none() || page.at_edge || page.rows.is_empty() || taken >= most {
+                break;
+            }
         }
     }
     found.sort();
     found.dedup();
-    found.retain(|a| a.contains('@'));
+    found.retain(|a| a.contains('@') && !mine(a));
     Ok(found)
 }
 
