@@ -775,6 +775,55 @@ fn a_thread_kept_with_its_messages_opens_from_the_store_until_it_changes() {
 }
 
 #[test]
+fn a_files_table_from_before_its_release_is_made_again() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000), ("b", &["INBOX"], 2_000)]);
+    while db.settle_files(10).unwrap() > 0 {}
+    assert!(db.files_settled().unwrap());
+    // The table as those builds made it.
+    db.write(|tx| {
+        tx.execute_batch(
+            "DROP TABLE files;
+             CREATE TABLE files (
+               thread INTEGER NOT NULL REFERENCES threads (rowid) ON DELETE CASCADE,
+               message TEXT NOT NULL, attachment TEXT NOT NULL, name TEXT NOT NULL,
+               mime TEXT NOT NULL, kind INTEGER NOT NULL, size INTEGER NOT NULL,
+               sender TEXT NOT NULL, sender_address TEXT NOT NULL, own INTEGER NOT NULL,
+               message_id TEXT NOT NULL, rfc_message_id TEXT, timestamp_ms INTEGER NOT NULL,
+               PRIMARY KEY (thread, message, attachment)
+             ) WITHOUT ROWID;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    // No messages can be kept, and the fill says the server is at fault.
+    let error = backfill_until_kept(&fake, &db).unwrap_err();
+    eprintln!("the fill's step fails with: {error:?}");
+    assert!(error.root_cause().to_string().contains("SQL logic error"));
+    let loaded = |db: &MailStore, id: &str| db.thread(id).unwrap().unwrap().loaded;
+    assert!(!loaded(&db, "a") && !loaded(&db, "b"));
+
+    let path = db.path().to_path_buf();
+    db.close();
+    drop(db);
+    let db = MailStore::open_at(&path, DbKey::from_bytes([3; 32])).unwrap();
+    assert!(!db.files_settled().unwrap());
+    backfill_until_kept(&fake, &db).unwrap();
+    assert!(loaded(&db, "a") && loaded(&db, "b"));
+    while db.settle_files(10).unwrap() > 0 {}
+    assert!(db.files_settled().unwrap());
+    remove_db(&db);
+}
+
+/// Runs the fill until every thread is kept with its messages, or a step fails.
+fn backfill_until_kept(fake: &Arc<Fake>, db: &MailStore) -> Result<()> {
+    while !super::backfill::progress(db)?.done {
+        backfill_step(&**fake, db)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn messages_kept_under_the_old_html_limits_are_fetched_again_once() {
     let db = MailStore::temp();
     let fake = fake_with(&[

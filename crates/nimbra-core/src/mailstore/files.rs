@@ -22,6 +22,7 @@ const SETTLED_AT_ONCE: usize = 8 * 1024 * 1024;
 /// Adds the `files` table. A table older versions do not name, so the database still opens
 /// in them; its rows go with their thread's.
 pub(super) fn keep_files(connection: &mut Connection) -> Result<()> {
+    replace_draft_table(connection)?;
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS files (
            thread INTEGER NOT NULL REFERENCES threads (rowid) ON DELETE CASCADE,
@@ -42,6 +43,31 @@ pub(super) fn keep_files(connection: &mut Connection) -> Result<()> {
          ) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS files_time ON files (timestamp_ms DESC);",
     )?;
+    Ok(())
+}
+
+/// Test builds only, never for a release: drops the `files` table a build of the index made
+/// before it was released, without `name_folded`. `CREATE TABLE IF NOT EXISTS` leaves that
+/// table as it is, so putting a thread's files in it fails, and with it the write that keeps
+/// the thread's messages. The index is made again from the messages kept (`settle_files`).
+fn replace_draft_table(connection: &mut Connection) -> Result<()> {
+    let (columns, folded): (i64, i64) = connection.query_row(
+        "SELECT count(*), count(CASE WHEN name = 'name_folded' THEN 1 END)
+         FROM pragma_table_info('files')",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if columns == 0 || folded > 0 {
+        return Ok(());
+    }
+    let tx = connection.transaction()?;
+    tx.execute_batch("DROP TABLE files")?;
+    tx.execute(
+        "DELETE FROM state WHERE key IN (?1, ?2)",
+        params![FILES_SETTLED, FILES_SETTLED_TO],
+    )?;
+    tx.commit()?;
+    eprintln!("nimbra: the index of files is made again");
     Ok(())
 }
 
