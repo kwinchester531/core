@@ -11,6 +11,10 @@ struct Mail {
     authenticity: Authenticity,
     signers: Vec<String>,
     enforced: bool,
+    proof: Proof,
+    on_list: bool,
+    subject: String,
+    html: Option<String>,
     blocks: Vec<Block>,
     answered: bool,
 }
@@ -70,6 +74,25 @@ impl Mail {
         self
     }
 
+    /// Its HTML, from a sender the provider proved.
+    fn page(mut self, html: &str) -> Self {
+        self.html = Some(html.into());
+        self.proof = Proof::Sender;
+        self
+    }
+
+    fn subject(mut self, subject: &str) -> Self {
+        self.subject = subject.into();
+        self
+    }
+
+    /// As its provider judged it, without DMARC's word.
+    fn proven(mut self, proof: Proof) -> Self {
+        self.proof = proof;
+        self.authenticity = Authenticity::Unknown;
+        self
+    }
+
     fn check(&self, senders: &Senders) -> Option<Verdict> {
         check(
             &Input {
@@ -80,6 +103,10 @@ impl Mail {
                 authenticity: self.authenticity,
                 signers: &self.signers,
                 enforced: self.enforced,
+                proof: self.proof,
+                on_list: self.on_list,
+                subject: &self.subject,
+                html: self.html.as_deref(),
                 blocks: &self.blocks,
                 own_copy: false,
                 draft: false,
@@ -525,7 +552,7 @@ fn corpus() {
         }
     }
     let mut kinds: Vec<_> = kinds.into_iter().collect();
-    kinds.sort_by(|a, b| b.1.cmp(&a.1));
+    kinds.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     println!(
         "total {} strong {strong} quiet {quiet} leading signs {kinds:?}",
         messages.len()
@@ -580,6 +607,10 @@ fn a_reply_that_goes_somewhere_new_is_told() {
                 authenticity: m.authenticity,
                 signers: &[],
                 enforced: false,
+                proof: Proof::Unread,
+                on_list: false,
+                subject: "",
+                html: None,
                 blocks: &[],
                 own_copy: false,
                 draft: false,
@@ -959,6 +990,55 @@ fn honest_strangers_are_never_warned_about() {
             "a person named like a company",
             Mail::from("Paige Amazon", "paige@writer.net"),
         ),
+        (
+            "a shop whose links all go through a mail service",
+            Mail::from("Oak Rentals", "hello@oakrentals.com")
+                .page(r#"<a href="https://click.mailservice.net/1"><img src="https://img.mailservice.net/1.png"></a>"#),
+        ),
+        (
+            "a letter whose checks a company's mail filter broke",
+            Mail::from("Lee Chan", "lee.chan@smallcharity.org")
+                .page(r#"<p>Hello, the form is at <a href="https://forms.formservice.com/9">this page</a>.</p>"#)
+                .proven(Proof::Nothing),
+        ),
+        (
+            "a newsletter with a long hidden preview line",
+            Mail::from("Oak Rentals", "hello@oakrentals.com")
+                .page(&format!(
+                    r#"<div style="display:none">{}</div><p>Oak Rentals news</p>"#,
+                    "a look at this month in our shop ".repeat(20)
+                )),
+        ),
+        (
+            "a scanner in the office",
+            Mail::from("Scanner", "scan@printer.local")
+                .page("<p>Scan attached</p>")
+                .file("scan.pdf")
+                .proven(Proof::Nothing),
+        ),
+        (
+            "a name in two scripts",
+            Mail::from("ГЛАВCLUB", "news@glavclub.com").subject("Концерт в CLUB"),
+        ),
+        (
+            "a colleague at the user's company",
+            Mail::from("Myco IT", "it@myco.com")
+                .subject("Your mailbox is almost full")
+                .link("Help", "https://helpservice.net/")
+                .proven(Proof::Nothing),
+        ),
+        (
+            "a sign-in mail that greets by address, from a service that is proven",
+            Mail::from("Paper App", "no-reply@paperapp.com")
+                .subject("Log in to Paper App")
+                .page(r#"<p>Hi me@myco.com,</p><a href="https://paperapp.com/in">Log in</a>"#),
+        ),
+        (
+            "a photo from a friend",
+            Mail::from("Maya Lind", "maya.lind@smallhost.net")
+                .page(r#"<img src="cid:1">"#)
+                .proven(Proof::Nothing),
+        ),
     ];
     for (what, mail) in honest {
         assert_eq!(mail.check(&senders), None, "{what}");
@@ -988,4 +1068,242 @@ fn a_provider_that_let_a_failure_through_is_believed() {
     let from = "alerts@mybank.com";
     let gmail = "mx.google.com; dmarc=fail (p=REJECT sp=REJECT dis=NONE) header.from=mybank.com";
     assert!(!enforced(gmail, from, &Receiver::Gmail));
+}
+
+/// A picture to click on that opens `site`.
+fn poster(site: &str) -> String {
+    format!(
+        r#"<p>Claim yours today</p><a href="https://{site}/c"><img src="https://{site}/a.png"></a>"#
+    )
+}
+
+fn quiet(verdict: &Option<Verdict>, pick: fn(&Sign) -> bool) -> bool {
+    level(verdict.clone()) == Some(Level::Quiet) && has(verdict, pick)
+}
+
+#[test]
+fn a_page_that_never_says_who_sent_it_is_quiet() {
+    let nameless = |mail: &Mail| {
+        quiet(&mail.check(&Senders::default()), |s| {
+            matches!(s, Sign::Nameless { .. })
+        })
+    };
+    let mail = |html: &str| Mail::from("Autumn Prize", "info@qzlorem.com").page(html);
+    let page = poster("tk7731.net");
+    assert!(nameless(&mail(&page)));
+    // Says so in its text, a link or a picture, or names the site it opens.
+    for named in [
+        "<p>Sent by Qzlorem</p>",
+        r#"<a href="https://qzlorem.com/">Home</a>"#,
+        r#"<img src="https://img.qzlorem.com/logo.png">"#,
+        "<p>Continue at tk7731.net</p>",
+    ] {
+        assert!(!nameless(&mail(&format!("{page}{named}"))), "{named}");
+    }
+    // A mailing: many links, or one that can be left and that someone answers for.
+    let links: String = (0..5)
+        .map(|n| format!(r#"<a href="https://tk7731.net/{n}">Offer</a>"#))
+        .collect();
+    assert!(!nameless(&mail(&links)));
+    let mut listed = mail(&page);
+    listed.unsubscribe = Some("<https://tk7731.net/u>".into());
+    assert!(!nameless(&listed));
+    assert!(nameless(&listed.proven(Proof::Nothing)));
+    // A person, a proven government office, and a sender the user knows.
+    assert!(!nameless(
+        &Mail::from("Lee Chan", "lee@qzlorem.com").page(&page)
+    ));
+    assert!(!nameless(
+        &Mail::from("Notices", "info@qzlorem.gov").page(&page)
+    ));
+    assert_eq!(mail(&page).check(&knowing(&["info@qzlorem.com"])), None);
+}
+
+#[test]
+fn a_wall_of_hidden_text_is_quiet() {
+    let words = "lorem ipsum dolor amet ".repeat(700);
+    let hidden = |html: &str| {
+        let mail = Mail::from("Qzlorem", "info@qzlorem.com").page(html);
+        quiet(&mail.check(&Senders::default()), |s| *s == Sign::HiddenText)
+    };
+    for style in [
+        "display:none",
+        "color:#fff",
+        "font-size:0",
+        "max-height:0;overflow:hidden",
+        "opacity:0",
+        "position:absolute;left:-9999px",
+    ] {
+        assert!(
+            hidden(&format!(
+                r#"<p>Hello</p><div style="{style}">{words}</div>"#
+            )),
+            "{style}"
+        );
+    }
+    assert!(hidden(&format!(
+        "<style>.x {{ display: none }}</style><p>Hello</p><div class=x>{words}</div>"
+    )));
+    // In plain sight, on a dark background, or on small screens only.
+    for (sheet, style) in [
+        ("", ""),
+        ("", "background:#222;color:#fff"),
+        ("@media (max-width: 600px) { .x { display: none } }", ""),
+    ] {
+        assert!(!hidden(&format!(
+            r#"<style>{sheet}</style><div class="x" style="{style}">{words}</div>"#
+        )));
+    }
+}
+
+#[test]
+fn an_address_no_mail_can_come_from_is_quiet() {
+    let from = |address: &str, proof| {
+        Mail::from("Prize Office", address)
+            .page("<p>Prize Office</p>")
+            .proven(proof)
+            .check(&Senders::default())
+    };
+    for address in [
+        "win@prize",
+        "win@prize.notatld",
+        "win@\u{1d429}\u{1d42b}\u{1d422}\u{1d433}\u{1d41e}.com",
+        "win@\u{1f61e}\u{1f61e}.\u{1f61e}",
+    ] {
+        assert!(
+            quiet(&from(address, Proof::Elsewhere), |s| matches!(
+                s,
+                Sign::ImpossibleAddress { .. }
+            )),
+            "{address}"
+        );
+    }
+    for address in [
+        "win@m\u{fc}nchen.de",
+        "win@prize.example",
+        "win@nas.home.arpa",
+    ] {
+        assert_eq!(from(address, Proof::Elsewhere), None, "{address}");
+    }
+    // A provider that wrote down no checks says nothing of the address either.
+    assert_eq!(from("win@prize.notatld", Proof::Unread), None);
+}
+
+#[test]
+fn letters_that_hide_what_a_name_says_are_quiet() {
+    let odd = |name: &str, subject: &str| {
+        let mail = Mail::from(name, "info@qzlorem.com").subject(subject);
+        quiet(&mail.check(&Senders::default()), |s| {
+            matches!(s, Sign::OddLetters { .. })
+        })
+    };
+    assert!(odd("Netfl\u{456}x", ""));
+    assert!(odd("", "Your pa\u{200b}ssword"));
+    assert!(odd("", "Y\u{43e}ur acc\u{43e}unt"));
+    // One slip of the keyboard in a subject, a family emoji, a soft hyphen, another script.
+    assert!(!odd("", "Meeting t\u{43e}day"));
+    assert!(!odd("", "Hi \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"));
+    assert!(!odd("", "News\u{ad}letter"));
+    assert!(!odd("Анна", "Привет"));
+}
+
+#[test]
+fn mail_that_poses_as_the_users_own_mailbox_is_quiet() {
+    let mut senders = Senders::default();
+    senders.set_own(&["Me@myco.com".into()]);
+    let mail = |name: &str, subject: &str, html: &str| {
+        Mail::from(name, "info@qzlorem.com")
+            .subject(subject)
+            .page(html)
+            .proven(Proof::Elsewhere)
+            .check(&senders)
+    };
+    let link = r#"<p>Qzlorem</p><a href="https://tk7731.net/c">Open</a>"#;
+    for name in ["me@myco.com", "Myco Helpdesk", "myco.com support"] {
+        assert!(
+            quiet(&mail(name, "Password expired", link), |s| matches!(
+                s,
+                Sign::YourName { .. }
+            )),
+            "{name}"
+        );
+    }
+    assert!(quiet(
+        &mail("Qzlorem", "Your mailbox is almost full", link),
+        |s| *s == Sign::MailboxNotice
+    ));
+    assert!(quiet(
+        &mail(
+            "Qzlorem",
+            "Verify your details",
+            "<p>Qzlorem</p><p>Dear me@myco.com,</p>"
+        ),
+        |s| *s == Sign::GreetsByAddress
+    ));
+    // The user's company in passing, and someone else's address.
+    assert_eq!(mail("Qzlorem", "Lunch with Myco", link), None);
+    assert_eq!(
+        mail(
+            "Qzlorem",
+            "Verify",
+            "<p>Qzlorem</p><p>Dear you@else.com,</p>"
+        ),
+        None
+    );
+}
+
+#[test]
+fn a_picture_alone_from_an_unproven_sender_is_quiet() {
+    let html = r#"<img src="https://qzlorem.com/a.png">"#;
+    let mail = |proof| {
+        Mail::from("Qzlorem", "info@qzlorem.com")
+            .page(html)
+            .proven(proof)
+            .check(&Senders::default())
+    };
+    assert!(quiet(&mail(Proof::Nothing), |s| *s == Sign::OnlyPicture));
+    assert_eq!(mail(Proof::Sender), None);
+    assert_eq!(mail(Proof::Unread), None);
+}
+
+#[test]
+fn a_known_companys_name_is_quiet_once_the_mail_asks_or_isnt_proven() {
+    let senders = knowing(&["store@shopify.com"]);
+    let mail = |address: &str, subject: &str, proof| {
+        Mail::from("Shopify", address)
+            .subject(subject)
+            .proven(proof)
+            .check(&senders)
+    };
+    let claims: fn(&Sign) -> bool = |s| matches!(s, Sign::ClaimsCompany { .. });
+    let from = "info@qzlorem.com";
+    assert!(quiet(&mail(from, "News", Proof::Nothing), claims));
+    assert!(quiet(
+        &mail(from, "Your account is locked", Proof::Sender),
+        claims
+    ));
+    assert_eq!(mail(from, "News", Proof::Sender), None);
+    assert_eq!(mail("hi@shopifyemail.com", "News", Proof::Elsewhere), None);
+}
+
+#[test]
+fn a_post_to_a_mailing_list_is_no_ones_second_mailbox() {
+    let mut senders = knowing(&["jane@acme.com"]);
+    senders.set_people([("Jane Park", "jane@acme.com")]);
+    let mut post = Mail::from("Jane Park", "rk1988@gmail.com");
+    assert!(quiet(&post.check(&senders), |s| matches!(
+        s,
+        Sign::KnownName { .. }
+    )));
+    post.on_list = true;
+    assert_eq!(post.check(&senders), None);
+}
+
+#[test]
+fn a_look_alike_link_in_an_older_quoted_message_is_not_the_senders() {
+    let bad = ("www.bigbank.com", "https://www.bigbamk.com/");
+    let mut reply = Mail::from("Qzlorem", "info@qzlorem.com").link(bad.0, bad.1);
+    assert_eq!(level(reply.check(&Senders::default())), Some(Level::Strong));
+    reply.blocks[0].quote = 1;
+    assert_eq!(reply.check(&Senders::default()), None);
 }

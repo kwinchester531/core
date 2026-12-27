@@ -461,6 +461,8 @@ impl Fake {
             authenticity: Default::default(),
             signers: Vec::new(),
             enforced: false,
+            proof: crate::mail::Proof::Unread,
+            on_list: false,
             own_copy: summary.labels.iter().any(|l| l == "SENT" || l == "DRAFT"),
             draft: crate::mail::is_unsent(&summary.labels),
             unread: false,

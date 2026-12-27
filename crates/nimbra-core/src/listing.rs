@@ -177,6 +177,14 @@ pub struct Header {
     /// DMARC failed under an enforced policy (`mail::Message::enforced`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enforced: bool,
+    /// How far its sender is proven (`mail::Message::proof`). `Unread` for a message kept
+    /// before it was read.
+    #[serde(default, skip_serializing_if = "mail::Proof::is_unread")]
+    pub proof: mail::Proof,
+    /// Sent through a mailing list (`mail::Message::on_list`). False for a message kept
+    /// before it was read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_list: bool,
     /// The account's own copy (`mail::Message::own_copy`). False for a message kept before
     /// it was read, until its thread is read again.
     #[serde(default)]
@@ -221,6 +229,8 @@ impl Header {
             authenticity: message.authenticity,
             signers: message.signers.clone(),
             enforced: message.enforced,
+            proof: message.proof,
+            on_list: message.on_list,
             own_copy: message.own_copy,
             draft: message.draft,
             delivered_to: message.delivered_to.clone(),
@@ -2432,6 +2442,8 @@ mod tests {
             authenticity: Default::default(),
             signers: Vec::new(),
             enforced: false,
+            proof: mail::Proof::Unread,
+            on_list: false,
             own_copy: false,
             draft: false,
             unread: sender == "Ben",
@@ -2486,6 +2498,8 @@ mod tests {
             authenticity: Default::default(),
             signers: Vec::new(),
             enforced: false,
+            proof: mail::Proof::Unread,
+            on_list: false,
             own_copy: false,
             draft: false,
             unread: false,
