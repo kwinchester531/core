@@ -128,7 +128,7 @@ fn a_fake_that_borrows_the_real_sites_links_is_named_as_claiming_it() {
     let fake = Mail::from("Shopify", "no-reply@verify-shopify.com")
         .link("Help", "https://help.shopify.com/")
         .link("Verify", "https://verify-shopify.com/login");
-    let verdict = fake.check(&Senders::default());
+    let verdict = fake.check(&knowing(&["store@shopify.com"]));
     assert!(has(
         &verdict,
         |s| matches!(s, Sign::ClaimsCompany { site, .. } if site == "shopify.com")
@@ -242,8 +242,8 @@ fn trusting_a_sender_ends_the_warning() {
 }
 
 #[test]
-fn link_text_showing_another_site_is_strong() {
-    let mail = Mail::from("Bank", "alerts@mybank.com").link(
+fn link_text_showing_another_site_is_strong_when_the_sender_passes_for_it() {
+    let mail = Mail::from("PayPal", "alerts@mybank.com").link(
         "www.paypal.com/account",
         "https://secure-login-pp.top/account",
     );
@@ -251,9 +251,102 @@ fn link_text_showing_another_site_is_strong() {
     assert_eq!(level(verdict.clone()), Some(Level::Strong));
     assert!(has(
         &verdict,
-        |s| matches!(s, Sign::LinkMismatch { shown, opens }
+        |s| matches!(s, Sign::LinkMismatch { shown, opens, strong: true }
         if shown == "paypal.com" && opens == "secure-login-pp.top")
     ));
+    // A link through another site alone is how real mail tracks clicks: a reason at most.
+    let bank = Mail::from("Bank", "alerts@mybank.com").link(
+        "www.paypal.com/account",
+        "https://secure-login-pp.top/account",
+    );
+    assert_eq!(bank.check(&Senders::default()), None);
+}
+
+#[test]
+fn real_mail_from_a_report_is_not_warned_about() {
+    let none = Senders::default();
+    // Click tracking, a company's other link domain, a gateway.
+    for (name, from, text, href) in [
+        (
+            "Radio Plus",
+            "noreply@confirmations.radioplus.com",
+            "radioplus.com",
+            "https://www.radioplusmessages.com/x",
+        ),
+        (
+            "Road Charge Program",
+            "info@roadchargeprogram.com",
+            "roadchargeprogram.com",
+            "https://abc.r.us-east-1.awstrack.me/L0/x",
+        ),
+        (
+            "",
+            "orderstatus@bigstore.com",
+            "www.bigstore.com",
+            "https://click.email-messaging.com/x",
+        ),
+        (
+            "Sam Rivera",
+            "sam@lawfirm-example.com",
+            "lawfirm-example.com",
+            "https://url.emailprotection.link/?x",
+        ),
+    ] {
+        assert_eq!(
+            Mail::from(name, from).link(text, href).check(&none),
+            None,
+            "{from}"
+        );
+    }
+    // The same company's address in the name.
+    assert_eq!(
+        Mail::from("no-reply@clinicpay.com", "no-reply@clinicpay-mail.com").check(&none),
+        None
+    );
+    // Someone known by name, written for by a service or from a company address.
+    let mut people = knowing(&["store@shopify.com"]);
+    people.set_people([
+        ("Robin Hale", "robin.hale@gmail.com"),
+        ("Chris Doe", "cdoe@oldjob.com"),
+    ]);
+    assert_eq!(
+        Mail::from("Robin Hale", "do-not-reply@tripplanner.com").check(&people),
+        None
+    );
+    assert_eq!(
+        Mail::from("Chris Doe", "chris@newstudio.net").check(&people),
+        None
+    );
+    // A government's other ending, and a person via a signing service.
+    let usps = knowing(&["x@usps.com"]);
+    assert_eq!(
+        Mail::from("USPS", "AddressChange@usps.gov")
+            .image("https://www.usps.com/logo.png")
+            .check(&usps),
+        None
+    );
+    let docusign = Mail::from("Pat Lee via Docusign", "dse@docusign.net")
+        .link("Review", "https://patlee-cpa.com/x");
+    assert_eq!(docusign.check(&none), None);
+}
+
+#[test]
+fn a_link_to_a_look_alike_of_its_text_is_strong_from_a_new_sender() {
+    let mut senders = knowing(&["store@shopify.com"]);
+    senders.set_own(&["me@myco.com".into()]);
+    let fake = Mail::from("Account Desk", "desk@mail-center.net")
+        .link("www.bigbank.com", "https://wwwbigbank.com/login");
+    let verdict = fake.check(&senders);
+    assert!(has(&verdict, |s| matches!(s, Sign::LinkLookAlike { opens, .. } if opens == "wwwbigbank.com")));
+    assert_eq!(level(verdict), Some(Level::Strong));
+    // A typo in the signature of someone the user writes to: no banner, only the question
+    // when it's clicked.
+    senders.wrote("advisor@oldmail.net");
+    let typo = Mail::from("Advisor", "advisor@oldmail.net")
+        .link("www.bigbank.com", "https://wwwbigbank.com/");
+    assert_eq!(typo.check(&senders), None);
+    assert!(link_imitation("www.bigbank.com", "https://wwwbigbank.com/login", &[]).is_some());
+    assert!(link_imitation("radioplus.com", "https://radioplusmessages.com/", &[]).is_none());
 }
 
 #[test]
@@ -273,7 +366,7 @@ fn naming_the_shown_site_in_the_address_is_no_excuse() {
         "https://evil.net/www.paypal.com/login",
         "https://evil.net/c?u=https%3A%2F%2Fwww.paypal.com%2F",
     ] {
-        let mail = Mail::from("Service", "news@shop.com").link("www.paypal.com", href);
+        let mail = Mail::from("PayPal", "news@shop.com").link("www.paypal.com", href);
         assert!(
             has(&mail.check(&Senders::default()), |s| matches!(
                 s,
@@ -451,7 +544,7 @@ fn replies_elsewhere_alone_never_warn_but_are_told() {
         address: "jane.acme.finance@gmail.com".into(),
     });
     assert_eq!(mail.check(&knowing(&["jane@acme.com"])), None);
-    let mail = mail.link("www.acme.com", "https://acme-pay.net/x");
+    let mail = mail.link("www.acme.com", "https://acrne.com/x");
     let verdict = mail.check(&knowing(&["jane@acme.com"]));
     assert!(has(&verdict, |s| matches!(
         s,

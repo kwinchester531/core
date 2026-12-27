@@ -63,8 +63,18 @@ pub enum Sign {
         address: String,
         site: String,
     },
-    /// A link whose text is one web address and which opens another site. Strong.
-    LinkMismatch { shown: String, opens: String },
+    /// A link whose text is one web address and which opens another site. Strong when the
+    /// sender passes for the shown site's company from a domain new to the user; otherwise
+    /// weak, as real mail's links go through click tracking and redirects every day.
+    LinkMismatch {
+        shown: String,
+        opens: String,
+        #[serde(default)]
+        strong: bool,
+    },
+    /// A link whose text is one web address and which opens a look-alike of it
+    /// (`wwwexample.com` for `example.com`, `paypa1.com`). Strong.
+    LinkLookAlike { shown: String, opens: String },
     /// A link to a bare number address. Strong.
     NumberLink { opens: String },
     /// The user's provider says DMARC failed for the From domain. Strong when the domain's
@@ -106,6 +116,7 @@ impl Sign {
             }
             Sign::RepliesElsewhere { .. }
             | Sign::FirstFromDomain { .. }
+            | Sign::LinkMismatch { strong: false, .. }
             | Sign::FailedChecks {
                 enforced: false, ..
             } => None,
@@ -168,6 +179,9 @@ pub struct Senders {
     /// Domains the user reported as phishing: never familiar again, never trusted.
     #[serde(default)]
     reported: Vec<String>,
+    /// Addresses at personal mail providers the user wrote to (`wrote`).
+    #[serde(default)]
+    wrote_personal: HashSet<String>,
     /// The user's own organisational domains (not personal providers).
     #[serde(default, skip)]
     own: Vec<String>,
@@ -221,9 +235,13 @@ impl Senders {
 
     /// Notes that the user wrote to `address`.
     pub fn wrote(&mut self, address: &str) -> bool {
-        let Some(org) = org_of(address).filter(|org| !is_personal(org)) else {
+        let Some(org) = org_of(address) else {
             return false;
         };
+        if is_personal(&org) {
+            return self.wrote_personal.len() < MOST_DOMAINS
+                && self.wrote_personal.insert(address.trim().to_lowercase());
+        }
         let seen = self.domains.entry(org).or_default();
         let changed = !seen.wrote;
         seen.wrote = true;
@@ -267,6 +285,7 @@ impl Senders {
         Senders {
             trusted: self.trusted,
             reported: self.reported,
+            wrote_personal: self.wrote_personal,
             ..Senders::default()
         }
     }
@@ -391,7 +410,7 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
     let from_org = org_of(&from);
     let personal = from_org.as_deref().is_some_and(is_personal);
     let trusted = senders.trusts(&from, from_org.as_deref());
-    let wrote_to = senders.wrote_to.contains(&from);
+    let wrote_to = senders.wrote_to.contains(&from) || senders.wrote_personal.contains(&from);
     let proven = |org: &str| message.signers.iter().any(|s| s == org);
     // Cleared of looking like someone else: the user's own domain, a domain they write to,
     // or an address they write to. Familiar mail alone never clears a look-alike: a patient
@@ -435,7 +454,15 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
     }
     let name = message.from.name.trim();
     if let Some(inside) = address_in(name) {
-        if org_of(&inside) != from_org {
+        let inside_org = org_of(&inside);
+        // The same company's other domain (`no-reply@clinicpay.com` from clinicpay-mail.com).
+        let related = match (&inside_org, &from_org) {
+            (Some(a), Some(b)) => {
+                label(a) == label(b) || resembles(a, b).is_some() || resembles(b, a).is_some()
+            }
+            _ => false,
+        };
+        if inside_org != from_org && !related {
             signs.push(Sign::AddressInName {
                 name: name.to_string(),
             });
@@ -450,7 +477,9 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
             .map(|(_, address)| address.as_str())
             .collect();
         let colleague = !personal && usual.iter().any(|u| org_of(u) == from_org);
-        if let (Some(first), false, true) = (usual.first(), colleague, personal || new) {
+        // Only from a personal mailbox: services write in a person's name every day
+        // (`via DocuSign`, a travel app's invitation, a shop's account manager).
+        if let (Some(first), false, true) = (usual.first(), colleague, personal) {
             signs.push(Sign::KnownName {
                 name: name.to_string(),
                 address: from.clone(),
@@ -477,7 +506,18 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
             None => continue,
         }
         if let Some((shown, opens)) = link_warning(&link.text, &href, &allowed) {
-            signs.push(Sign::LinkMismatch { shown, opens });
+            if imitates(&shown, &opens) && (new || !cleared) {
+                signs.push(Sign::LinkLookAlike { shown, opens });
+            } else {
+                let passes_for = from_org.as_deref() != Some(shown.as_str())
+                    && !proven(&shown)
+                    && words(name).iter().any(|w| *w == skeleton(&label(&shown)));
+                signs.push(Sign::LinkMismatch {
+                    strong: new && passes_for,
+                    shown,
+                    opens,
+                });
+            }
         }
     }
 
@@ -500,7 +540,9 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
             && Some(org) != from_org.as_deref()
             && !proven(org)
     };
-    let claimed = (!wrote_to)
+    // "Ana via DocuSign": a service writing for someone, not passing for anyone.
+    let on_behalf = name.to_lowercase().split_whitespace().any(|w| w == "via");
+    let claimed = (!wrote_to && !on_behalf)
         .then(|| {
             linked
                 .iter()
@@ -539,7 +581,7 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
                 address: from.clone(),
                 site: site.clone(),
             });
-        } else if new {
+        } else if new && !official(Some(org)) && senders.known_orgs().any(|known| known == site) {
             signs.push(Sign::ClaimsCompany {
                 name: name.to_string(),
                 domain: org.clone(),
@@ -551,7 +593,11 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
     // The domain itself, against the companies the user knows, when the message passes for
     // that company: by its name, or (for a close spelling) by its links or pictures. The
     // same name in other letters needs nothing more.
-    if let (false, false, Some(org)) = (cleared, personal, &from_org) {
+    if let (false, false, Some(org)) = (
+        cleared || official(from_org.as_deref()),
+        personal,
+        &from_org,
+    ) {
         let found = senders
             .known_orgs()
             .filter(|known| *known != org && !proven(known))
@@ -604,8 +650,8 @@ pub fn replies_elsewhere(message: &Input, senders: &Senders) -> Option<String> {
         return None;
     }
     let known = !personal && org.as_deref().is_some_and(|org| senders.known(org));
-    (!known && !senders.wrote_to.contains(&address) && !senders.trusts(&address, org.as_deref()))
-        .then_some(address)
+    let wrote = senders.wrote_to.contains(&address) || senders.wrote_personal.contains(&address);
+    (!known && !wrote && !senders.trusts(&address, org.as_deref())).then_some(address)
 }
 
 /// A message the checks would warn about, for `report`.
@@ -735,6 +781,104 @@ pub fn link_allowances(message: &Input, senders: &Senders) -> Option<Vec<String>
 /// and it opens a site that is neither that one nor one of `allowed` (`link_allowances`).
 pub fn link_warning(text: &str, href: &str, allowed: &[String]) -> Option<(String, String)> {
     link_mismatch(text, href).filter(|(_, opens)| !allowed.contains(opens))
+}
+
+/// Whether a domain is under an ending only governments, schools or armed forces get
+/// (`usps.gov`, `ox.ac.uk`): no one registers one to pass for a company.
+fn official(org: Option<&str>) -> bool {
+    org.and_then(|org| psl::suffix(org.as_bytes()))
+        .and_then(|s| std::str::from_utf8(s.as_bytes()).ok().map(str::to_string))
+        .is_some_and(|suffix| {
+            suffix
+                .split('.')
+                .any(|part| matches!(part, "gov" | "edu" | "mil" | "ac" | "gob" | "gouv"))
+        })
+}
+
+/// Whether a link's real site `opens` is made to pass for the one its text shows: the same
+/// name in look-alike letters, a letter or two off, or with `www` run into it (`wwwexample.com`).
+pub fn imitates(shown: &str, opens: &str) -> bool {
+    if shown == opens {
+        return false;
+    }
+    let (a, b) = (skeleton(&label(opens)), skeleton(&label(shown)));
+    if a == b
+        || a.strip_prefix("www")
+            .is_some_and(|rest| rest.trim_start_matches('-') == b)
+    {
+        return true;
+    }
+    matches!(resembles(opens, shown), Some(Sign::LookAlike { .. }))
+}
+
+/// For a click: a link whose text shows one site and that opens a look-alike of it
+/// (`imitates`), whatever the message. The rest of `link_warning` is asked only in mail
+/// already warned about.
+pub fn link_imitation(text: &str, href: &str, allowed: &[String]) -> Option<(String, String)> {
+    link_warning(text, href, allowed).filter(|(shown, opens)| imitates(shown, opens))
+}
+
+/// The senders of the conversations `db` keeps in `views` whose mail passed DMARC, with
+/// when: what the account's history of genuine senders learns from mail already on the
+/// device (`Senders::heard`). At most `most` conversations of each view. Blocking (disk).
+pub fn kept_senders(
+    db: &crate::mailstore::MailStore,
+    views: &[crate::mail::View],
+    most: usize,
+) -> anyhow::Result<Vec<(String, i64)>> {
+    let mut found = Vec::new();
+    for view in views {
+        let mut cursor: Option<String> = None;
+        let mut taken = 0;
+        loop {
+            let page = db.page(*view, None, cursor.as_deref(), 500)?;
+            taken += page.rows.len();
+            found.extend(
+                page.rows
+                    .iter()
+                    .filter(|r| {
+                        r.authenticity == Authenticity::Pass && !r.sender_address.is_empty()
+                    })
+                    .map(|r| (r.sender_address.clone(), r.timestamp_ms)),
+            );
+            cursor = page.cursor;
+            if cursor.is_none() || page.at_edge || page.rows.is_empty() || taken >= most {
+                break;
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Everyone the conversations `db` keeps in Sent went to: who the user writes to, learnt
+/// from mail already on the device (`Senders::wrote`). At most `most`. Blocking (disk).
+pub fn kept_recipients(
+    db: &crate::mailstore::MailStore,
+    most: usize,
+) -> anyhow::Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut taken = 0;
+    loop {
+        let page = db.page(crate::mail::View::Sent, None, cursor.as_deref(), 500)?;
+        taken += page.rows.len();
+        for row in &page.rows {
+            found.extend(
+                row.cast
+                    .recipients
+                    .iter()
+                    .map(|p| p.address.trim().to_lowercase()),
+            );
+        }
+        cursor = page.cursor;
+        if cursor.is_none() || page.at_edge || page.rows.is_empty() || taken >= most {
+            break;
+        }
+    }
+    found.sort();
+    found.dedup();
+    found.retain(|a| a.contains('@'));
+    Ok(found)
 }
 
 /// Whether a sender's name is a company's, `label` (`paypal`), and nothing else but words a
