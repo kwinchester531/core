@@ -849,7 +849,11 @@ impl<P: Provider> Learning<P> {
         self.contacts.learn(&mets);
         self.contacts.heard(
             rows.iter()
-                .filter(|row| row.brand_domain.is_some())
+                .filter(|row| {
+                    row.brand_domain.is_some()
+                        || crate::scam::teaches(&row.sender_address, row.authenticity)
+                })
+                .filter(|row| !row.labels.iter().any(|l| l == "SPAM"))
                 .map(|row| (row.sender_address.as_str(), row.timestamp_ms)),
         );
     }
@@ -860,7 +864,7 @@ impl<P: Provider> Learning<P> {
         self.contacts.heard(
             messages
                 .iter()
-                .filter(|m| m.authenticity == mail::Authenticity::Pass && !m.own_copy)
+                .filter(|m| crate::scam::teaches(&m.from.address, m.authenticity) && !m.own_copy)
                 .filter(|m| m.bin != Some(mail::Bin::Spam))
                 .map(|m| (m.from.address.as_str(), m.timestamp_ms)),
         );

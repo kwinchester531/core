@@ -2,11 +2,17 @@
 //! is weighed against the senders the user already gets genuine mail from (`Senders`) and
 //! against itself (who its name and links say it is, against where it came from).
 //!
-//! A strong sign alone gives `Level::Strong`. A sign about the sender's domain gives only
-//! `Level::Quiet`, and only for a domain new to the user with nothing to show it belongs to
-//! the company it resembles: a company's own second domain looks the same on its first
-//! message. Weak signs (`Sign::RepliesElsewhere`, `Sign::FirstFromDomain`) never warn
-//! alone; they only add reasons. Nothing here ever says a message is safe.
+//! What decides each rule: would an honest sender ever do this? Honest mail disagrees with
+//! itself every day. A shop's receipt comes from a till company, links go through click
+//! tracking, people have a second mailbox, a company has a second domain. So a
+//! disagreement alone (`WEAK`) never warns: it is only told beside something that does.
+//! What warns is a disguise, which only makes sense to someone hiding who they are: letters
+//! swapped for look-alikes, a known company's name joined to "verify" or "login", a program
+//! dressed as a document, mail its own domain says to refuse. That is `Level::Strong`; what
+//! an honest sender does only rarely is `Level::Quiet`. Mail that failed the checks on where
+//! it came from has lost the benefit of the doubt, so there a disagreement is quiet too.
+//!
+//! Nothing here ever says a message is safe.
 
 use std::collections::{HashMap, HashSet};
 
@@ -40,97 +46,73 @@ pub enum Level {
 }
 
 /// A reason, as the app words it. Domains are organisational domains (`mail::organisation`).
+/// How much each one weighs is `check`'s to say, as it depends on the rest of the message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "sign", rename_all = "snake_case")]
 pub enum Sign {
     /// One or two letters off a domain the user knows, or the same name written with
-    /// letters that only look alike (`paypa1.com`, Cyrillic `о`). Strong.
+    /// letters that only look alike (`paypa1.com`, Cyrillic `о`).
     LookAlike { domain: String, like: String },
-    /// A known company's name inside a new domain (`verify-shopify.com`). Quiet.
+    /// A known company's name inside a new domain (`verify-shopify.com`).
     NameInDomain { domain: String, like: String },
-    /// A known domain's name under another ending (`shopify.co`). Quiet.
+    /// A known domain's name under another ending (`shopify.co`): most often the same
+    /// company in another country.
     OtherEnding { domain: String, like: String },
-    /// The sender's name is a company the message links to, or that the user knows, and the
-    /// mail came from a new domain of another company. Quiet, but weak when the message also
-    /// links to that company's site (`linked_back`): booking and receipt services write for
-    /// companies that way every day.
+    /// The sender's name is a company the user knows, and the mail came from a new domain of
+    /// another company: how every booking, receipt and newsletter service writes.
     ClaimsCompany {
         name: String,
         domain: String,
         site: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        linked_back: bool,
     },
-    /// A company's name sent from a personal mailbox (Gmail, iCloud and the like). Strong.
+    /// A company's name sent from a personal mailbox (Gmail, iCloud and the like).
     PersonalMailbox {
         name: String,
         address: String,
         site: String,
     },
-    /// A link whose text is one web address and which opens another site. Strong when the
-    /// sender passes for the shown site's company from a domain new to the user; otherwise
-    /// weak, as real mail's links go through click tracking and redirects every day.
-    LinkMismatch {
-        shown: String,
-        opens: String,
-        #[serde(default)]
-        strong: bool,
-    },
+    /// A link whose text is one web address and which opens another site: how click tracking
+    /// works.
+    LinkMismatch { shown: String, opens: String },
     /// A link whose text is one web address and which opens a look-alike of it
-    /// (`wwwexample.com` for `example.com`, `paypa1.com`). Strong.
+    /// (`wwwexample.com` for `example.com`, `paypa1.com`).
     LinkLookAlike { shown: String, opens: String },
-    /// A link to a bare number address. Strong.
+    /// A link, whatever its text, to a site made to pass for a company the user knows or the
+    /// sender's name claims (`Named::disguised`).
+    OpensLookAlike { like: String, opens: String },
+    /// A link that opens a bare number address on the internet, and doesn't show it.
     NumberLink { opens: String },
-    /// The user's provider says DMARC failed for the From domain. Strong when the domain's
-    /// policy refuses or quarantines such mail (`enforced`); otherwise weak, as mailing lists
-    /// and forwarding break it every day.
-    FailedChecks {
-        domain: String,
-        #[serde(default)]
-        enforced: bool,
-    },
-    /// The sender's name is someone the user writes to, from an address that isn't one of
-    /// theirs and that the user never wrote to. Strong.
+    /// The user's provider says DMARC failed for the From domain.
+    FailedChecks { domain: String },
+    /// The sender's name is someone the user writes to, from a personal mailbox that isn't
+    /// one of theirs and says nothing of them.
     KnownName {
         name: String,
         address: String,
         usual: String,
     },
-    /// The sender's name is a company, but the address is empty or can't be read. Strong.
+    /// The sender's name is a company, but the address is empty or can't be read.
     UnreadableSender { name: String, site: String },
-    /// The message names a company, and a link opens a page on a service where anyone can
-    /// make one (`web.app`, `github.io`: the Public Suffix List's private part). Strong.
+    /// The message names a company, and its links open a page on a service where anyone can
+    /// make one (`web.app`, `github.io`: the Public Suffix List's private part).
     HostedPage { site: String, opens: String },
-    /// An email address in the sender's name that isn't theirs. Strong.
+    /// An email address in the sender's name that isn't theirs.
     AddressInName { name: String },
-    /// A file made to look like another kind (`invoice.pdf.exe`, a right-to-left mark), or a
-    /// program or web page sent by a new sender. Strong.
+    /// A file made to look like another kind (`invoice.pdf.exe`), or a program or web page
+    /// sent by a new sender.
     RiskyFile { name: String },
-    /// Replies go to a domain other than the sender's, to an address never written to. Weak.
+    /// Replies go to a domain other than the sender's, to an address never written to.
     RepliesElsewhere { address: String },
-    /// The first genuine mail from this domain. Weak.
+    /// The first genuine mail from this domain.
     FirstFromDomain { domain: String },
 }
 
-impl Sign {
-    fn level(&self) -> Option<Level> {
-        match self {
-            Sign::NameInDomain { .. }
-            | Sign::OtherEnding { .. }
-            | Sign::ClaimsCompany {
-                linked_back: false, ..
-            } => Some(Level::Quiet),
-            Sign::RepliesElsewhere { .. }
-            | Sign::ClaimsCompany { .. }
-            | Sign::FirstFromDomain { .. }
-            | Sign::LinkMismatch { strong: false, .. }
-            | Sign::FailedChecks {
-                enforced: false, ..
-            } => None,
-            _ => Some(Level::Strong),
-        }
-    }
-}
+/// What a sign weighs in a message: enough to warn on its own, or `WEAK`.
+type Weight = Option<Level>;
+const STRONG: Weight = Some(Level::Strong);
+const QUIET: Weight = Some(Level::Quiet);
+/// What honest senders do every day: told beside a sign that warns, never a warning.
+const WEAK: Weight = None;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verdict {
@@ -171,6 +153,29 @@ impl Seen {
     fn last(&self) -> i64 {
         self.days.first().copied().unwrap_or(0)
     }
+
+    /// Counts genuine mail on `day`. Whether that changed anything.
+    fn note(&mut self, day: i64) -> bool {
+        if self.days.contains(&day) {
+            return false;
+        }
+        // Past the days kept, a day is counted only when older than any counted yet (the
+        // history fill reads newest first); one between may have been counted before.
+        let place = self.days.partition_point(|d| *d > day);
+        if place >= DAYS_KEPT {
+            if self.first.is_some_and(|first| day < first) {
+                self.first = Some(day);
+                self.count += 1;
+                return true;
+            }
+            return false;
+        }
+        self.count = self.count.max(self.days.len()) + 1;
+        self.first = Some(self.first.map_or(day, |first| first.min(day)));
+        self.days.insert(place, day);
+        self.days.truncate(DAYS_KEPT);
+        true
+    }
 }
 
 /// The domains the user gets genuine mail from (DMARC passed for them) or writes to, and the
@@ -189,6 +194,10 @@ pub struct Senders {
     /// Addresses at personal mail providers the user wrote to (`wrote`).
     #[serde(default)]
     wrote_personal: HashSet<String>,
+    /// Addresses at personal mail providers genuine mail came from (`heard`): there the
+    /// address, not the domain, is who writes.
+    #[serde(default)]
+    mailboxes: HashMap<String, Seen>,
     /// The user's own organisational domains (not personal providers).
     #[serde(default, skip)]
     own: Vec<String>,
@@ -204,40 +213,45 @@ pub struct Senders {
     wrote_to: HashSet<String>,
 }
 
+/// What `Senders::estrange` took.
+struct Estranged {
+    domain: Option<(String, Seen)>,
+    mailbox: Option<(String, Seen)>,
+    wrote_personal: Option<String>,
+    wrote_to: Option<String>,
+    trusted: Vec<String>,
+    people: Vec<(String, String)>,
+}
+
 impl Senders {
     /// Notes genuine mail from `address` (DMARC passed for its domain) at `at_ms`.
     pub fn heard(&mut self, address: &str, at_ms: i64) -> bool {
-        let Some(org) = org_of(address).filter(|org| !is_personal(org)) else {
+        let Some(org) = org_of(address) else {
             return false;
         };
+        let day = at_ms.div_euclid(DAY_MS);
+        if is_personal(&org) {
+            // At a personal provider the address is the sender, not the domain.
+            let address = address.trim().to_lowercase();
+            if self.reported.contains(&address) {
+                return false;
+            }
+            let fresh = !self.mailboxes.contains_key(&address);
+            let changed = self.mailboxes.entry(address).or_default().note(day);
+            if fresh {
+                prune(&mut self.mailboxes);
+            }
+            return changed;
+        }
         if self.reported.contains(&org) {
             return false;
         }
-        let day = at_ms.div_euclid(DAY_MS);
         let fresh = !self.domains.contains_key(&org);
-        let seen = self.domains.entry(org).or_default();
-        if seen.days.contains(&day) {
-            return false;
-        }
-        // Past the days kept, a day is counted only when older than any counted yet (the
-        // history fill reads newest first); one between may have been counted before.
-        let place = seen.days.partition_point(|d| *d > day);
-        if place >= DAYS_KEPT {
-            if seen.first.is_some_and(|first| day < first) {
-                seen.first = Some(day);
-                seen.count += 1;
-                return true;
-            }
-            return false;
-        }
-        seen.count = seen.count.max(seen.days.len()) + 1;
-        seen.first = Some(seen.first.map_or(day, |first| first.min(day)));
-        seen.days.insert(place, day);
-        seen.days.truncate(DAYS_KEPT);
+        let changed = self.domains.entry(org).or_default().note(day);
         if fresh {
-            self.prune();
+            prune(&mut self.domains);
         }
-        true
+        changed
     }
 
     /// Notes that the user wrote to `address`.
@@ -283,6 +297,8 @@ impl Senders {
             if !self.reported.contains(&org) {
                 self.reported.push(org);
             }
+        } else if self.mailboxes.remove(&address).is_some() || !self.reported.contains(&address) {
+            self.reported.push(address);
         }
     }
 
@@ -326,6 +342,53 @@ impl Senders {
         self.own.iter().any(|o| o == org) || self.domains.get(org).is_some_and(Seen::known)
     }
 
+    /// Whether `org` writes to the user from its own domain as a habit, so that mail in its
+    /// name from a personal mailbox is out of character: a domain the user only wrote to, or
+    /// their own, says nothing of that.
+    fn writes_often(&self, org: &str) -> bool {
+        self.provider.iter().any(|p| p == org)
+            || self.domains.get(org).is_some_and(|seen| {
+                Seen {
+                    wrote: false,
+                    ..seen.clone()
+                }
+                .known()
+            })
+    }
+
+    /// Forgets all that `address` and its domain have earned, giving it back for `restore`:
+    /// what the checks would say were this the first the user heard of them (`report`).
+    fn estrange(&mut self, address: &str) -> Estranged {
+        let address = address.trim().to_lowercase();
+        let org = org_of(&address).filter(|org| !is_personal(org));
+        let mine = |entry: &String| *entry == address || Some(entry) == org.as_ref();
+        let (trusted, kept) = std::mem::take(&mut self.trusted)
+            .into_iter()
+            .partition(mine);
+        self.trusted = kept;
+        let (people, kept) = std::mem::take(&mut self.people)
+            .into_iter()
+            .partition(|(_, a)| *a == address);
+        self.people = kept;
+        Estranged {
+            domain: org.and_then(|org| self.domains.remove_entry(&org)),
+            mailbox: self.mailboxes.remove_entry(&address),
+            wrote_personal: self.wrote_personal.take(&address),
+            wrote_to: self.wrote_to.take(&address),
+            trusted,
+            people,
+        }
+    }
+
+    fn restore(&mut self, was: Estranged) {
+        self.domains.extend(was.domain);
+        self.mailboxes.extend(was.mailbox);
+        self.wrote_personal.extend(was.wrote_personal);
+        self.wrote_to.extend(was.wrote_to);
+        self.trusted.extend(was.trusted);
+        self.people.extend(was.people);
+    }
+
     /// The companies a sender may pass for: the user's own, their mail provider's, and the
     /// domains they know.
     fn known_orgs(&self) -> impl Iterator<Item = &str> {
@@ -340,23 +403,22 @@ impl Senders {
                     .map(|(org, _)| org.as_str()),
             )
     }
+}
 
-    /// Past the limit, the domains heard from longest ago go, never ones written to.
-    fn prune(&mut self) {
-        if self.domains.len() <= MOST_DOMAINS {
-            return;
-        }
-        let mut lasts: Vec<i64> = self
-            .domains
-            .values()
-            .filter(|s| !s.wrote)
-            .map(Seen::last)
-            .collect();
-        lasts.sort_unstable();
-        let excess = self.domains.len() - PRUNED_TO;
-        if let Some(&cut) = lasts.get(excess.saturating_sub(1)) {
-            self.domains.retain(|_, s| s.wrote || s.last() > cut);
-        }
+/// Past the limit, the senders heard from longest ago go, never ones written to.
+fn prune(heard: &mut HashMap<String, Seen>) {
+    if heard.len() <= MOST_DOMAINS {
+        return;
+    }
+    let mut lasts: Vec<i64> = heard
+        .values()
+        .filter(|s| !s.wrote)
+        .map(Seen::last)
+        .collect();
+    lasts.sort_unstable();
+    let excess = heard.len() - PRUNED_TO;
+    if let Some(&cut) = lasts.get(excess.saturating_sub(1)) {
+        heard.retain(|_, s| s.wrote || s.last() > cut);
     }
 }
 
@@ -437,49 +499,76 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
     let wrote_to = message.answered
         || senders.wrote_to.contains(&from)
         || senders.wrote_personal.contains(&from);
+    let familiar_mailbox = personal && senders.mailboxes.get(&from).is_some_and(Seen::known);
     let proven = |org: &str| message.signers.iter().any(|s| s == org);
     // Cleared of looking like someone else: the user's own domain, a domain they write to,
     // or an address they write to. Familiar mail alone never clears a look-alike: a patient
     // scammer can earn that.
     let cleared = match from_org.as_deref() {
         Some(org) if !personal => {
-            senders.own.iter().any(|o| o == org)
+            wrote_to
+                || senders.own.iter().any(|o| o == org)
                 || senders.domains.get(org).is_some_and(|seen| seen.wrote)
         }
         Some(_) => wrote_to,
         None => false,
     };
-    // New to the user: a domain without genuine mail on enough days, or anyone at a personal
-    // provider not trusted or written to (an address there says nothing of who it is).
+    // New to the user: a domain without genuine mail on enough days, or someone at a personal
+    // provider not heard from for weeks, trusted or written to.
     let new = match from_org.as_deref() {
-        Some(org) if !personal => !senders.known(org),
-        Some(_) => !trusted && !wrote_to,
+        Some(org) if !personal => !cleared && !senders.known(org),
+        Some(_) => !trusted && !wrote_to && !familiar_mailbox,
         None => false,
     };
-    let mut signs = Vec::new();
+    // Failed the checks on where it came from, and not passed on by a service the user gets
+    // mail from (a mailing list or forwarding, which break those checks and sign it anew).
+    let forged = message.authenticity == Authenticity::Fail
+        && !message.signers.iter().any(|s| senders.known(s));
+    // What a disagreement between a name, an address and a link weighs: honest senders have
+    // one every day, but not in mail that isn't shown to be theirs.
+    let disagreement = if forged { QUIET } else { WEAK };
+    let mut signs: Vec<(Sign, Weight)> = Vec::new();
 
-    let links = links(message);
     for file in message.attachments {
-        if tricky_file(&file.name) || (new && !trusted && risky_file(&file.name)) {
-            signs.push(Sign::RiskyFile {
-                name: file.name.clone(),
-            });
-        }
+        let name = file.name.trim();
+        let stranger = new && !trusted;
+        let weight = if tricky_file(name) {
+            STRONG
+        } else if stranger && (is_program(name) || page_as_document(name)) {
+            QUIET
+        } else if stranger && is_page(name) {
+            // Secure mail services and invoices come as web pages, and logos as pictures
+            // of the same kind.
+            disagreement
+        } else {
+            continue;
+        };
+        let name = file.name.clone();
+        signs.push((Sign::RiskyFile { name }, weight));
     }
     if trusted {
         return verdict(signs);
     }
     let listed = message.unsubscribe.is_some();
-    if message.authenticity == Authenticity::Fail {
-        if let Some(org) = &from_org {
-            signs.push(Sign::FailedChecks {
-                domain: org.clone(),
-                enforced: message.enforced,
-            });
-        }
+    if let (true, Some(org)) = (message.authenticity == Authenticity::Fail, &from_org) {
+        // Strong when the domain itself says to refuse such mail, unless it came through a
+        // list: anyone can add an unsubscribe link, so one that isn't known is still told.
+        let weight = match (message.enforced, forged) {
+            (true, true) if listed && !message.signers.is_empty() => QUIET,
+            (true, true) => STRONG,
+            _ => WEAK,
+        };
+        let domain = org.clone();
+        signs.push((Sign::FailedChecks { domain }, weight));
     }
     let name = message.from.name.trim();
-    if let Some(inside) = address_in(name) {
+    // "Ana via DocuSign": a service writing for someone, not passing for anyone.
+    let on_behalf = name.to_lowercase().split_whitespace().any(|w| w == "via");
+    // A name that is only the mailbox's own ("acme" <acme@163.com>), as mail programs fill it
+    // in when none is set, says nothing more than the address.
+    let own_name = joined(name) == joined(from.split('@').next().unwrap_or_default());
+
+    if let Some(inside) = address_in(name).filter(|_| !wrote_to && !on_behalf) {
         let inside_org = org_of(&inside);
         // The same company's other domain (`no-reply@clinicpay.com` from clinicpay-mail.com).
         let related = match (&inside_org, &from_org) {
@@ -489,184 +578,242 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
             _ => false,
         };
         if inside_org != from_org && !related {
-            signs.push(Sign::AddressInName {
-                name: name.to_string(),
-            });
+            // Services put the address of whom they write for in the name ("ana@acme.com"
+            // shared a file). A personal mailbox writes for no one: there it is someone's
+            // second address, which shares something with the first, or a borrowed one.
+            let company = inside_org.as_deref().filter(|org| !is_personal(org));
+            let weight =
+                match company {
+                    Some(org) if personal && new && !kindred(&inside, &from) => {
+                        if senders.known(org) { STRONG } else { QUIET }
+                    }
+                    _ => disagreement,
+                };
+            let name = name.to_string();
+            signs.push((Sign::AddressInName { name }, weight));
         }
     }
-    // Someone the user writes to, by name, from an address of no one they write to.
-    if let (false, Some(key)) = (wrote_to, name_key(name)) {
-        let usual: Vec<&str> = senders
-            .people
-            .iter()
-            .filter(|(k, _)| *k == key)
-            .map(|(_, address)| address.as_str())
-            .collect();
-        let colleague = !personal && usual.iter().any(|u| org_of(u) == from_org);
-        // Only from a personal mailbox: services write in a person's name every day
-        // (`via DocuSign`, a travel app's invitation, a shop's account manager).
-        if let (Some(first), false, true) = (usual.first(), colleague, personal) {
-            signs.push(Sign::KnownName {
-                name: name.to_string(),
-                address: from.clone(),
-                usual: first.to_string(),
-            });
+
+    // Someone the user writes to, by name, from a personal mailbox new to them. Most often
+    // it is that person's own second one, and carries some of their name or of their usual
+    // address.
+    if let (true, true, false, Some(key)) = (personal, new, own_name, name_key(name)) {
+        let usual = || senders.people.iter().filter(|(k, _)| *k == key);
+        let mailbox = joined(from.split('@').next().unwrap_or_default());
+        let theirs = key
+            .split(' ')
+            .any(|word| word.chars().count() >= 3 && mailbox.contains(word))
+            || usual().any(|(_, address)| kindred(address, &from));
+        if let (Some((_, usual)), false) = (usual().next(), theirs) {
+            signs.push((
+                Sign::KnownName {
+                    name: name.to_string(),
+                    address: from.clone(),
+                    usual: usual.clone(),
+                },
+                QUIET,
+            ));
         }
     }
+
+    let links = links(message);
+    let mut opened: Vec<String> = Vec::new();
     let allowed = allowances(message);
     for link in &links {
-        let Some(href) = unwrapped(&link.href) else {
-            continue;
-        };
-        let Ok(url) = url::Url::parse(&href) else {
+        let Some(url) = unwrapped(&link.href).and_then(|h| url::Url::parse(&h).ok()) else {
             continue;
         };
         match url.host() {
-            Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => {
-                signs.push(Sign::NumberLink {
-                    opens: url.host_str().unwrap_or_default().to_string(),
-                });
+            Some(url::Host::Domain(_)) => {}
+            // One that hides behind other words. Written out, it hides nothing, and a device
+            // on the user's own network links to itself by number.
+            Some(host) if new && public_address(&host) => {
+                let opens = url.host_str().unwrap_or_default().to_string();
+                if !link.text.contains(&opens) {
+                    signs.push((Sign::NumberLink { opens }, STRONG));
+                }
                 continue;
             }
-            Some(url::Host::Domain(_)) => {}
-            None => continue,
+            _ => continue,
         }
-        if let Some((shown, opens)) = link_warning(&link.text, &href, &allowed) {
-            if imitates(&shown, &opens) && (new || !cleared) {
-                signs.push(Sign::LinkLookAlike { shown, opens });
+        opened.extend(host_org(url.as_str()));
+        if let Some((shown, opens)) = link_warning(&link.text, url.as_str(), &allowed) {
+            if new && imitates(&shown, &opens) {
+                // Someone proven to write from the very site shown gains nothing by faking
+                // it: a slip in their signature.
+                let theirs =
+                    from_org.as_ref() == Some(&shown) && message.authenticity == Authenticity::Pass;
+                let weight = if theirs { WEAK } else { STRONG };
+                signs.push((Sign::LinkLookAlike { shown, opens }, weight));
             } else {
-                let passes_for = from_org.as_deref() != Some(shown.as_str())
-                    && !proven(&shown)
-                    && words(name).iter().any(|w| *w == skeleton(&label(&shown)));
-                signs.push(Sign::LinkMismatch {
-                    strong: new && passes_for,
-                    shown,
-                    opens,
-                });
+                signs.push((Sign::LinkMismatch { shown, opens }, WEAK));
             }
         }
     }
+    opened.sort();
+    opened.dedup();
 
     // Who the message says it is: a company it links to or shows pictures from, named by the
     // sender; or a company the user knows, when the name is that company and no one else
     // ("PayPal", "PayPal Support", never "Mark Chase").
-    let mut linked: Vec<String> = links
-        .iter()
-        .filter_map(|l| unwrapped(&l.href).and_then(|h| host_org(&h)))
-        .chain(images(message).filter_map(|src| host_org(&src)))
-        .filter(|org| Some(org) != from_org.as_ref() && !is_personal(org))
-        .collect();
-    linked.sort();
-    linked.dedup();
     let pictured: Vec<String> = images(message).filter_map(|src| host_org(&src)).collect();
+    let linked = |org: &str| {
+        Some(org) != from_org.as_deref()
+            && !is_personal(org)
+            && opened.iter().chain(&pictured).any(|l| l == org)
+    };
+    // Worked out once, as the user may know thousands; empty for a sender they write to,
+    // who passes for no one.
+    let mut known: Vec<Company> = Vec::new();
+    if !cleared {
+        known.extend(senders.known_orgs().filter_map(Company::of));
+    }
     let name_words = words(name);
+    let sender_words = plain_words(name);
     let named = |org: &str| name_words.iter().any(|w| *w == skeleton(&label(org)));
     let claimable = |org: &str| {
         label(org).chars().count() >= SHORTEST_NAME
             && Some(org) != from_org.as_deref()
             && !proven(org)
     };
-    // Replies go to the company the name claims: a booking, receipt or newsletter service
-    // writing for that company, not someone passing for it.
-    let replies_back = |site: &str| {
-        message
-            .reply_to
-            .and_then(|p| org_of(p.address.trim()))
-            .is_some_and(|org| org == site)
-    };
-    // "Ana via DocuSign": a service writing for someone, not passing for anyone.
-    let on_behalf = name.to_lowercase().split_whitespace().any(|w| w == "via");
-    let claimed = (!wrote_to && !on_behalf)
+    let claimed = (!wrote_to && !familiar_mailbox && !on_behalf && !own_name)
         .then(|| {
-            linked
+            known
                 .iter()
-                .map(String::as_str)
-                .find(|org| claimable(org) && named(org))
+                .find(|c| names_company(&sender_words, &c.name) && claimable(c.org))
+                .map(|c| c.org)
                 .or_else(|| {
-                    senders
-                        .known_orgs()
-                        .find(|org| claimable(org) && names_company(name, &label(org)))
+                    opened
+                        .iter()
+                        .chain(&pictured)
+                        .map(String::as_str)
+                        .find(|org| linked(org) && claimable(org) && named(org))
                 })
                 .map(str::to_string)
         })
         .flatten();
-    if let (Some(site), None) = (&claimed, &from_org) {
-        signs.push(Sign::UnreadableSender {
-            name: name.to_string(),
-            site: site.clone(),
-        });
-    }
-    if let (Some(site), true) = (&claimed, new || from_org.is_none()) {
-        if let Some(opens) = links
-            .iter()
-            .filter_map(|l| unwrapped(&l.href).and_then(|h| host_org(&h)))
-            .find(|org| hosted(org) && Some(org) != from_org.as_ref())
-        {
-            signs.push(Sign::HostedPage {
-                site: site.clone(),
-                opens,
-            });
-        }
-    }
-    if let (Some(site), Some(org)) = (&claimed, &from_org) {
-        if personal {
-            signs.push(Sign::PersonalMailbox {
-                name: name.to_string(),
-                address: from.clone(),
-                site: site.clone(),
-            });
-        } else if new
-            && !official(Some(org))
-            && senders.known_orgs().any(|known| known == site)
-            && !replies_back(site)
-        {
-            signs.push(Sign::ClaimsCompany {
-                name: name.to_string(),
-                domain: org.clone(),
-                site: site.clone(),
-                linked_back: linked.iter().any(|l| l == site),
-            });
+    if let Some(site) = &claimed {
+        let known = known.iter().any(|c| c.org == site);
+        let (name, site) = (name.to_string(), site.clone());
+        match &from_org {
+            None => signs.push((Sign::UnreadableSender { name, site }, STRONG)),
+            Some(_) if personal => {
+                // A company that always writes from its own domain doesn't turn to a personal
+                // mailbox; a small one may well have nothing else.
+                let weight = if senders.writes_often(&site) {
+                    QUIET
+                } else {
+                    disagreement
+                };
+                let address = from.clone();
+                signs.push((
+                    Sign::PersonalMailbox {
+                        name,
+                        address,
+                        site,
+                    },
+                    weight,
+                ));
+            }
+            Some(org) if new && known && !official(Some(org)) => {
+                let domain = org.clone();
+                signs.push((Sign::ClaimsCompany { name, domain, site }, disagreement));
+            }
+            Some(_) => {}
         }
     }
 
-    // The domain itself, against the companies the user knows, when the message passes for
-    // that company: by its name, or (for a close spelling) by its links or pictures. The
-    // same name in other letters needs nothing more.
+    // A company named, and every link that isn't its own goes to a page anyone can make. Not
+    // when that page is under the company's very name (a shop's `acme.myshopify.com`), nor
+    // beside a site of the sender's own: files and pictures are kept on such services.
+    if let (Some(site), true) = (&claimed, new || from_org.is_none()) {
+        let mut elsewhere = opened.iter().filter(|org| *org != site).peekable();
+        let first = elsewhere.peek().map(|org| org.to_string());
+        let all = elsewhere.all(|org| hosted(org) && label(org) != label(site));
+        if let (Some(opens), true) = (first, all) {
+            let weight = if senders.known(site) { STRONG } else { QUIET };
+            let site = site.clone();
+            signs.push((Sign::HostedPage { site, opens }, weight));
+        }
+    }
+
+    // The domain itself, against the companies the user knows. The same name in look-alike
+    // letters needs nothing more; anything looser needs the message to pass for that company,
+    // by its name or its pictures.
+    if let Some(site) = &claimed
+        && !known.iter().any(|c| c.org == site)
+    {
+        known.extend(Company::of(site));
+    }
     if let (false, false, Some(org)) = (
         cleared || official(from_org.as_deref()),
         personal,
         &from_org,
     ) {
-        let found = senders
-            .known_orgs()
-            .filter(|known| *known != org && !proven(known))
-            .find_map(|known| {
-                let sign = resembles(org, known)?;
-                let shown = named(known) || pictured.iter().any(|p| p == known);
-                let ok = match &sign {
-                    Sign::LookAlike { .. } if skeleton(&label(org)) == skeleton(&label(known)) => {
-                        true
+        let domain = Named::of(org);
+        let found = known
+            .iter()
+            .filter(|company| company.org != org && !proven(company.org))
+            .filter_map(|company| {
+                let sign = domain.resembles(company)?;
+                let shown =
+                    name_words.contains(&company.name) || pictured.iter().any(|p| p == company.org);
+                let weight = match &sign {
+                    Sign::LookAlike { .. } if domain.name == company.name => STRONG,
+                    Sign::LookAlike { .. } if shown => STRONG,
+                    Sign::LookAlike { .. } => return None,
+                    Sign::NameInDomain { .. } if new => {
+                        match (lure(&domain.name, &company.name), shown) {
+                            (Lure::Asks, true) => STRONG,
+                            (Lure::Asks, false) | (Lure::Official, true) => QUIET,
+                            (_, true) => disagreement,
+                            _ => return None,
+                        }
                     }
-                    Sign::LookAlike { .. } => shown || linked.iter().any(|l| l == known),
-                    _ => new && shown,
+                    _ if new && shown => disagreement,
+                    _ => return None,
                 };
-                ok.then_some(sign)
+                Some((sign, weight))
+            })
+            .max_by_key(|(_, weight)| match weight {
+                Some(Level::Strong) => 2,
+                Some(Level::Quiet) => 1,
+                None => 0,
             });
         signs.extend(found);
+    }
+
+    // Where a stranger's links lead, whatever their text says: a button to a disguised site.
+    if new {
+        for org in &opened {
+            if Some(org) == from_org.as_ref() || senders.known(org) || is_personal(org) {
+                continue;
+            }
+            let site = Named::of(org);
+            if let Some(company) = known
+                .iter()
+                .find(|company| company.org != org && site.disguised(company))
+            {
+                signs.push((
+                    Sign::OpensLookAlike {
+                        like: company.org.to_string(),
+                        opens: org.clone(),
+                    },
+                    STRONG,
+                ));
+            }
+        }
     }
 
     if let Some(reply) = message.reply_to {
         let address = reply.address.trim().to_lowercase();
         if !listed && org_of(&address) != from_org && !address.is_empty() {
-            signs.push(Sign::RepliesElsewhere { address });
+            signs.push((Sign::RepliesElsewhere { address }, WEAK));
         }
     }
-    if new && !personal && !signs.is_empty() {
-        if let Some(org) = &from_org {
-            signs.push(Sign::FirstFromDomain {
-                domain: org.clone(),
-            });
-        }
+    if let (true, false, false, Some(org)) = (new, personal, signs.is_empty(), &from_org) {
+        let domain = org.clone();
+        signs.push((Sign::FirstFromDomain { domain }, WEAK));
     }
     verdict(signs)
 }
@@ -703,6 +850,11 @@ pub struct Found {
     /// knows of its sender was.
     pub full: bool,
     pub verdict: Verdict,
+    pub authenticity: Authenticity,
+    /// Whether the user is known to have written to the sender: anywhere, and in this
+    /// conversation.
+    pub wrote: bool,
+    pub answered: bool,
 }
 
 /// A count-only run over the mail kept on the device: what the checks would say, before any
@@ -713,6 +865,10 @@ pub struct Report {
     pub checked: usize,
     pub full: usize,
     pub found: Vec<Found>,
+    /// The same run with each message taken as the first ever heard from its sender, all
+    /// else the user knows kept: a rule that is only quiet because these senders are old
+    /// friends is found out here, before it meets someone else's mail.
+    pub strangers: Vec<Found>,
 }
 
 /// `Report` over the conversations of `views` that `db` keeps, at most `most` of each, as
@@ -734,6 +890,7 @@ pub fn report(
     };
     let mut report = Report::default();
     let mut seen = HashSet::new();
+    let mut senders = senders.clone();
     for view in views {
         let mut cursor: Option<String> = None;
         let mut taken = 0;
@@ -747,49 +904,66 @@ pub fn report(
                 taken += 1;
                 report.checked += 1;
                 let thread = db.thread_listed(row)?.filter(|t| t.loaded);
-                let found = match &thread {
+                let listed;
+                let (header, blocks, answered) = match &thread {
                     Some(thread) => {
                         report.full += 1;
-                        std::iter::once((&thread.header, &thread.body[..]))
-                            .chain(thread.earlier.iter().map(|e| (&e.header, &e.blocks[..])))
-                            .find(|(header, _)| !mine(header))
-                            .and_then(|(header, blocks)| {
-                                let input = Input {
-                                    answered: answered(
-                                        &header.from.address,
-                                        std::iter::once(&thread.header)
-                                            .chain(thread.earlier.iter().map(|e| &e.header))
-                                            .filter(|h| mine(h)),
-                                    ),
-                                    ..Input::of_header(header, blocks)
-                                };
-                                let verdict = check(&input, senders)?;
-                                Some((header.from.clone(), header.date_ms, true, verdict))
-                            })
+                        let all = || {
+                            std::iter::once((&thread.header, &thread.body[..]))
+                                .chain(thread.earlier.iter().map(|e| (&e.header, &e.blocks[..])))
+                        };
+                        let Some((header, blocks)) = all().find(|(header, _)| !mine(header)) else {
+                            continue;
+                        };
+                        let from_user = all().map(|(h, _)| h).filter(|h| mine(h));
+                        (header, blocks, answered(&header.from.address, from_user))
                     }
                     None => {
-                        let header = Header {
+                        listed = Header {
                             from: Person {
                                 name: row.sender.clone(),
                                 address: row.sender_address.clone(),
                             },
                             authenticity: row.authenticity,
+                            date_ms: row.timestamp_ms,
                             ..Header::default()
                         };
-                        (!header.from.address.is_empty() && !mine(&header))
-                            .then(|| check(&Input::of_header(&header, &[]), senders))
-                            .flatten()
-                            .map(|verdict| (header.from, row.timestamp_ms, false, verdict))
+                        if listed.from.address.is_empty() || mine(&listed) {
+                            continue;
+                        }
+                        (&listed, &[][..], false)
                     }
                 };
-                if let Some((from, date_ms, full, verdict)) = found {
-                    report.found.push(Found {
-                        subject: row.subject.clone(),
-                        from,
-                        date_ms,
-                        full,
-                        verdict,
-                    });
+                let input = Input {
+                    answered,
+                    ..Input::of_header(header, blocks)
+                };
+                let address = header.from.address.trim().to_lowercase();
+                let found = |verdict: Verdict, senders: &Senders| Found {
+                    subject: row.subject.clone(),
+                    from: header.from.clone(),
+                    date_ms: header.date_ms,
+                    full: thread.is_some(),
+                    verdict,
+                    authenticity: header.authenticity,
+                    wrote: senders.wrote_to.contains(&address)
+                        || senders.wrote_personal.contains(&address),
+                    answered,
+                };
+                if let Some(verdict) = check(&input, &senders) {
+                    report.found.push(found(verdict, &senders));
+                }
+                let was = senders.estrange(&address);
+                let first = check(
+                    &Input {
+                        answered: false,
+                        ..input
+                    },
+                    &senders,
+                );
+                senders.restore(was);
+                if let Some(verdict) = first {
+                    report.strangers.push(found(verdict, &senders));
                 }
             }
             cursor = page.cursor;
@@ -866,7 +1040,18 @@ pub fn link_imitation(text: &str, href: &str, allowed: &[String]) -> Option<(Str
     link_warning(text, href, allowed).filter(|(shown, opens)| imitates(shown, opens))
 }
 
-/// The senders of the conversations `db` keeps in `views` whose mail passed DMARC, with
+/// Whether mail counts toward its sender's history (`Senders::heard`): it passed DMARC, or
+/// is from a personal mailbox and didn't fail. Some personal providers publish no policy, so
+/// their users' mail never passes; what is learnt there is only the name a mailbox goes by.
+pub fn teaches(address: &str, authenticity: Authenticity) -> bool {
+    match authenticity {
+        Authenticity::Pass => !address.trim().is_empty(),
+        Authenticity::Unknown => org_of(address).as_deref().is_some_and(is_personal),
+        Authenticity::Fail => false,
+    }
+}
+
+/// The senders of the conversations `db` keeps in `views` whose mail counts (`teaches`), with
 /// when: what the account's history of genuine senders learns from mail already on the
 /// device (`Senders::heard`). At most `most` conversations of each view. Blocking (disk).
 pub fn kept_senders(
@@ -884,9 +1069,7 @@ pub fn kept_senders(
             found.extend(
                 page.rows
                     .iter()
-                    .filter(|r| {
-                        r.authenticity == Authenticity::Pass && !r.sender_address.is_empty()
-                    })
+                    .filter(|r| teaches(&r.sender_address, r.authenticity))
                     .map(|r| (r.sender_address.clone(), r.timestamp_ms)),
             );
             cursor = page.cursor;
@@ -939,30 +1122,35 @@ pub fn kept_recipients(
     Ok(found)
 }
 
-/// Whether a sender's name is a company's, `label` (`paypal`), and nothing else but words a
-/// company's mail goes by ("PayPal", "Pay Pal", "PayPal Customer Service"): not a person
-/// who happens to share the name ("Mark Chase").
-fn names_company(name: &str, label: &str) -> bool {
-    let target = skeleton(label);
-    let words: Vec<String> = skeleton(name)
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect();
-    if words.is_empty() || target.chars().count() < SHORTEST_NAME {
-        return false;
-    }
-    let service: Vec<String> = SERVICE_WORDS.iter().map(|w| skeleton(w)).collect();
+/// Whether a sender's name (`words`, as `plain_words` gives them) is a company's, `name` (a
+/// skeleton: `paypal`), and nothing else but words a company's mail goes by ("PayPal", "Pay
+/// Pal", "PayPal Customer Service"): not a person who happens to share the name ("Mark
+/// Chase").
+fn names_company(words: &[String], name: &str) -> bool {
     (1..=3.min(words.len())).any(|len| {
         (0..=words.len() - len).any(|start| {
-            words[start..start + len].concat() == target
+            words[start..start + len]
+                .iter()
+                .try_fold(name, |rest, word| rest.strip_prefix(word.as_str()))
+                == Some("")
                 && words
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| *i < start || *i >= start + len)
-                    .all(|(_, w)| w.chars().count() <= 2 || service.contains(w))
+                    .all(|(_, w)| {
+                        w.chars().count() <= 2 || SERVICE_WORDS.iter().any(|s| skeleton(s) == *w)
+                    })
         })
     })
+}
+
+/// The words of a sender's name, as skeletons.
+fn plain_words(name: &str) -> Vec<String> {
+    skeleton(name)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Words a company's mail goes by beside its name. Only ever narrows `names_company`.
@@ -1046,46 +1234,259 @@ fn name_key(name: &str) -> Option<String> {
     (words.len() >= 2).then(|| words.join(" "))
 }
 
-fn verdict(mut signs: Vec<Sign>) -> Option<Verdict> {
-    signs.dedup();
-    let level = signs
-        .iter()
-        .filter_map(Sign::level)
-        .max_by_key(|l| *l == Level::Strong)?;
-    signs.sort_by_key(|s| match s.level() {
+/// The verdict on signs with their weights, if any of them warns: the strongest first.
+fn verdict(mut signs: Vec<(Sign, Weight)>) -> Option<Verdict> {
+    let rank = |weight: &Weight| match weight {
         Some(Level::Strong) => 0,
         Some(Level::Quiet) => 1,
         None => 2,
-    });
-    Some(Verdict { level, signs })
+    };
+    signs.sort_by_key(|(_, weight)| rank(weight));
+    let level = signs.first()?.1?;
+    let mut told: Vec<Sign> = Vec::with_capacity(signs.len());
+    for (sign, _) in signs {
+        if !told.contains(&sign) {
+            told.push(sign);
+        }
+    }
+    Some(Verdict { level, signs: told })
 }
 
 /// How `org` resembles `known` (both organisational domains), if it does.
 fn resembles(org: &str, known: &str) -> Option<Sign> {
-    let (a, b) = (label(org), label(known));
-    if b.chars().count() < SHORTEST_NAME {
-        return None;
+    Company::of(known).and_then(|known| Named::of(org).resembles(&known))
+}
+
+/// A domain compared with many companies: its name (`label`), and that as a skeleton.
+struct Named<'a> {
+    org: &'a str,
+    label: String,
+    name: String,
+    length: usize,
+}
+
+impl<'a> Named<'a> {
+    fn of(org: &'a str) -> Self {
+        let label = label(org);
+        let name = skeleton(&label);
+        Named {
+            org,
+            length: name.chars().count(),
+            label,
+            name,
+        }
     }
-    let sign = |make: fn(String, String) -> Sign| Some(make(org.to_string(), known.to_string()));
-    if a == b {
-        return sign(|domain, like| Sign::OtherEnding { domain, like });
+
+    fn resembles(&self, known: &Company) -> Option<Sign> {
+        let sign = |make: fn(String, String) -> Sign| {
+            Some(make(self.org.to_string(), known.org.to_string()))
+        };
+        if self.label == known.label {
+            return sign(|domain, like| Sign::OtherEnding { domain, like });
+        }
+        let length = known.name.chars().count();
+        let close = match length {
+            n if n >= 10 => 2,
+            n if n >= 5 => 1,
+            _ => 0,
+        };
+        if self.name == known.name
+            || close > 0
+                && self.length.abs_diff(length) <= close
+                && distance(&self.name, &known.name) <= close
+        {
+            return sign(|domain, like| Sign::LookAlike { domain, like });
+        }
+        if self.name.contains('-') && self.name.split('-').any(|part| part == known.name)
+            || length >= 5
+                && (self.name.starts_with(&known.name) || self.name.ends_with(&known.name))
+        {
+            return sign(|domain, like| Sign::NameInDomain { domain, like });
+        }
+        None
     }
-    let (sa, sb) = (skeleton(&a), skeleton(&b));
-    let close = match sb.chars().count() {
-        n if n >= 10 => 2,
-        n if n >= 5 => 1,
-        _ => 0,
+
+    /// Whether this site is made to pass for `company`: its name in look-alike letters, or
+    /// joined to a word that asks for a sign-in (`paypa1.com`, `verify-paypal.com`,
+    /// `paypal-login.web.app`). Nothing looser: sites an ordinary message links to are near
+    /// one name or another by chance.
+    fn disguised(&self, company: &Company) -> bool {
+        if self.name == company.name {
+            return self.label != company.label;
+        }
+        self.name.contains(&company.name)
+            && matches!(self.resembles(company), Some(Sign::NameInDomain { .. }))
+            && lure(&self.name, &company.name) == Lure::Asks
+    }
+}
+
+/// A company a message may pass for, with its domain's name (`label`) and that name as
+/// `skeleton` gives it, worked out once a message: a user knows thousands.
+struct Company<'a> {
+    org: &'a str,
+    label: String,
+    name: String,
+}
+
+impl<'a> Company<'a> {
+    fn of(org: &'a str) -> Option<Self> {
+        let label = label(org);
+        (label.chars().count() >= SHORTEST_NAME).then(|| Company {
+            org,
+            name: skeleton(&label),
+            label,
+        })
+    }
+}
+
+/// What a domain adds to the company's name it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lure {
+    /// Something for the user to do about their account ("verify", "login", "unlock").
+    Asks,
+    /// An office that has to do with it ("support", "billing"): some companies do run such a
+    /// domain.
+    Official,
+    /// Anything else ("mail", "news", "invoices"): how companies name their second domains.
+    Plain,
+}
+
+/// The words of `Lure::Asks` and `Lure::Official`, in the languages scams come in most.
+const ASKS: &[&str] = &[
+    "verify",
+    "verified",
+    "verification",
+    "login",
+    "logon",
+    "signin",
+    "signon",
+    "unlock",
+    "unlocked",
+    "suspended",
+    "suspension",
+    "reactivate",
+    "reactivation",
+    "restore",
+    "recover",
+    "recovery",
+    "validate",
+    "validation",
+    "password",
+    "confirm",
+    "verificar",
+    "verificacion",
+    "verificacao",
+    "verifizieren",
+    "verifizierung",
+    "anmelden",
+    "anmeldung",
+    "passwort",
+    "connexion",
+    "acceso",
+    "accesso",
+    "verifica",
+    "conferma",
+];
+const OFFICIAL: &[&str] = &[
+    "secure",
+    "security",
+    "support",
+    "helpdesk",
+    "account",
+    "accounts",
+    "billing",
+    "payment",
+    "payments",
+    "refund",
+    "refunds",
+    "claims",
+    "alert",
+    "alerts",
+    "protection",
+    "sicherheit",
+    "securite",
+    "seguridad",
+    "sicurezza",
+    "konto",
+    "compte",
+    "cuenta",
+];
+
+/// What a domain's name adds to the `company`'s inside it (both skeletons).
+fn lure(name: &str, company: &str) -> Lure {
+    let rest = name.replacen(company, "-", 1);
+    let has = |list: &[&str]| {
+        rest.split(|c: char| !c.is_alphabetic())
+            .filter(|word| !word.is_empty())
+            .any(|word| {
+                list.iter().map(|w| skeleton(w)).any(|lure| {
+                    word == lure
+                        || lure.len() >= 5 && (word.starts_with(&lure) || word.ends_with(&lure))
+                })
+            })
     };
-    if sa == sb || (close > 0 && distance(&sa, &sb) <= close) {
-        return sign(|domain, like| Sign::LookAlike { domain, like });
+    // An order's confirmation is no request to confirm.
+    if has(ASKS) && !rest.contains("confirmation") {
+        Lure::Asks
+    } else if has(OFFICIAL) {
+        Lure::Official
+    } else {
+        Lure::Plain
     }
-    let parts: Vec<&str> = sa.split('-').collect();
-    if parts.len() > 1 && parts.contains(&sb.as_str())
-        || sb.chars().count() >= 5 && (sa.starts_with(&sb) || sa.ends_with(&sb))
-    {
-        return sign(|domain, like| Sign::NameInDomain { domain, like });
+}
+
+/// Whether two addresses look to be one person's or one business's: a part of the first
+/// (its name, or its company's) is in the second's name, or the other way round.
+fn kindred(one: &str, other: &str) -> bool {
+    let parts = |address: &str| -> Vec<String> {
+        let (local, _) = address.split_once('@').unwrap_or((address, ""));
+        skeleton(local)
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|p| p.chars().count() >= 3)
+            .map(str::to_string)
+            .collect()
+    };
+    let company = org_of(one).map(|org| skeleton(&label(&org)));
+    let (first, second) = (parts(one), parts(other));
+    let whole = second.concat();
+    first
+        .iter()
+        .chain(&company)
+        .any(|p| p.chars().count() >= 3 && whole.contains(p.as_str()))
+        || second.iter().any(|p| first.concat().contains(p.as_str()))
+}
+
+/// Text as one word: its letters and digits as `skeleton` gives them.
+fn joined(text: &str) -> String {
+    skeleton(text)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// Whether a number address is on the internet, not on a home or office network or the
+/// computer itself.
+fn public_address(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Ipv4(ip) => {
+            let shared = ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]);
+            !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || shared)
+        }
+        url::Host::Ipv6(ip) => {
+            !(ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local())
+        }
+        url::Host::Domain(_) => false,
     }
-    None
+}
+
+/// A web page named as a document (`invoice.pdf.html`).
+fn page_as_document(name: &str) -> bool {
+    is_page(name)
+        && name
+            .trim()
+            .rsplit_once('.')
+            .and_then(|(stem, _)| extension(stem))
+            .is_some_and(|inner| DOCUMENTS.contains(&inner.trim()))
 }
 
 struct Link {
@@ -1196,7 +1597,6 @@ fn org_of(address: &str) -> Option<String> {
 /// An organisational domain's name before its public suffix, in Unicode (`shop` for
 /// `shop.co.uk`, `pаypal` for its `xn--` form).
 fn label(org: &str) -> String {
-    let unicode = url::quirks::domain_to_unicode(org);
     let suffix = psl::suffix(org.as_bytes())
         .map(|s| s.as_bytes().len())
         .unwrap_or(0);
@@ -1204,6 +1604,7 @@ fn label(org: &str) -> String {
     if !ascii_label.contains("xn--") {
         return ascii_label.to_string();
     }
+    let unicode = url::quirks::domain_to_unicode(org);
     unicode.split('.').next().unwrap_or(ascii_label).to_string()
 }
 
@@ -1244,12 +1645,7 @@ fn skeleton(text: &str) -> String {
 /// The words of a sender's name, as skeletons, with the whole name run together as one more
 /// (`Pay Pal` and `PayPal` both give `paypal`).
 fn words(name: &str) -> Vec<String> {
-    let skeleton = skeleton(name);
-    let mut words: Vec<String> = skeleton
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect();
+    let mut words = plain_words(name);
     let joined: String = words.concat();
     if words.len() > 1 {
         words.push(joined);
@@ -1264,32 +1660,43 @@ fn address_in(name: &str) -> Option<String> {
 }
 
 const PROGRAMS: &[&str] = &[
-    "exe", "scr", "com", "pif", "bat", "cmd", "js", "jse", "vbs", "vbe", "wsf", "hta", "lnk",
-    "msi", "jar", "ps1", "iso", "img", "vhd", "app", "dmg", "pkg", "apk",
+    "exe", "scr", "pif", "bat", "cmd", "js", "jse", "vbs", "vbe", "wsf", "hta", "lnk", "msi",
+    "jar", "ps1", "iso", "img", "vhd", "app", "dmg", "pkg", "apk",
 ];
 const PAGES: &[&str] = &["html", "htm", "shtml", "xhtml", "svg"];
+/// The kinds a program is dressed up as (`invoice.pdf.exe`).
+const DOCUMENTS: &[&str] = &[
+    "pdf", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx", "rtf", "txt", "odt", "ods", "jpg",
+    "jpeg", "png", "gif", "heic", "mp3", "mp4", "wav", "zip",
+];
 
 fn extension(name: &str) -> Option<String> {
     let (_, ext) = name.trim().rsplit_once('.')?;
     Some(ext.to_ascii_lowercase())
 }
 
-/// A file named to pass for another kind: a right-to-left mark, or a program behind a
-/// document's extension (`invoice.pdf.exe`).
+/// A program named to pass for a document: behind one's extension (`invoice.pdf.exe`, also
+/// the old `.com`), or with its own turned round by a mark that reverses the text after it.
+/// The mark alone is nothing: names in Arabic and Hebrew hold them.
 fn tricky_file(name: &str) -> bool {
-    if name.contains(['\u{202e}', '\u{202d}', '\u{2066}', '\u{2067}', '\u{2068}']) {
-        return true;
-    }
     let Some(ext) = extension(name) else {
         return false;
     };
+    let program = PROGRAMS.contains(&ext.as_str());
+    if name.contains(['\u{202e}', '\u{202d}']) && (program || PAGES.contains(&ext.as_str())) {
+        return true;
+    }
     let stem = &name.trim()[..name.trim().len() - ext.len() - 1];
-    PROGRAMS.contains(&ext.as_str()) && extension(stem).is_some_and(|inner| inner.len() <= 4)
+    (program || ext == "com")
+        && extension(stem).is_some_and(|inner| DOCUMENTS.contains(&inner.trim()))
 }
 
-fn risky_file(name: &str) -> bool {
-    extension(name)
-        .is_some_and(|ext| PROGRAMS.contains(&ext.as_str()) || PAGES.contains(&ext.as_str()))
+fn is_program(name: &str) -> bool {
+    extension(name).is_some_and(|ext| PROGRAMS.contains(&ext.as_str()))
+}
+
+fn is_page(name: &str) -> bool {
+    extension(name).is_some_and(|ext| PAGES.contains(&ext.as_str()))
 }
 
 /// Edit distance, by characters.

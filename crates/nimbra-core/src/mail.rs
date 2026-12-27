@@ -3638,7 +3638,8 @@ pub fn authenticity(results: &str, from_address: &str, receiver: &Receiver) -> A
 
 /// Whether DMARC failed for the From address (`authenticity`) and the domain's published
 /// policy asks for the mail to be refused or quarantined, as the provider's result says
-/// (`p=reject`, Microsoft's `action=quarantine`, `policy.published-domain-policy=reject`).
+/// (`p=reject`, Microsoft's `action=quarantine`, `policy.published-domain-policy=reject`),
+/// unless the provider says it overrode it (`dis=none`).
 /// A domain that publishes `p=none` is still testing DMARC, so its failures say little:
 /// mailing lists and forwarding break them every day.
 pub fn enforced(results: &str, from_address: &str, receiver: &Receiver) -> bool {
@@ -3654,19 +3655,23 @@ pub fn enforced(results: &str, from_address: &str, receiver: &Receiver) -> bool 
         if header_from(&method).is_some_and(|domain| Some(domain) != from) {
             return false;
         }
-        method
-            .split(|c: char| c.is_whitespace() || "();".contains(c))
-            .any(|word| {
-                let Some((key, value)) = word.split_once('=') else {
-                    return false;
-                };
-                let strict = matches!(value, "reject" | "quarantine");
-                match key {
-                    "p" | "dis" | "policy.published-domain-policy" => strict,
-                    "action" => strict || matches!(value, "oreject" | "pct.quarantine"),
-                    _ => false,
-                }
-            })
+        let words = || {
+            method
+                .split(|c: char| c.is_whitespace() || "();".contains(c))
+                .filter_map(|word| word.split_once('='))
+        };
+        let strict = |value: &str| matches!(value, "reject" | "quarantine");
+        // What the provider did about it, when it says, over what the domain asked for: one
+        // that let the mail through all the same knew it for a list's or a forwarder's.
+        let done = words().find(|(key, _)| matches!(*key, "dis" | "policy.applied-disposition"));
+        match done {
+            Some((_, disposition)) => strict(disposition),
+            None => words().any(|(key, value)| match key {
+                "p" | "policy.published-domain-policy" => strict(value),
+                "action" => strict(value) || matches!(value, "oreject" | "pct.quarantine"),
+                _ => false,
+            }),
+        }
     })
 }
 
