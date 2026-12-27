@@ -3125,6 +3125,9 @@ pub trait Provider: Send + Sync {
     /// Notes a sender reported as phishing, so its domain never counts as familiar: kept by
     /// `contacts::Learning`.
     fn report_sender(&self, _address: &str) {}
+    /// Takes that back, as their message was moved out of Spam: kept by
+    /// `contacts::Learning`.
+    fn unreport_sender(&self, _address: &str) {}
     /// Learns, once (`scam::Senders::learnt_kept`), from the mail kept on the device before
     /// senders were (`scam::kept`). Kept by `contacts::Learning`.
     fn learn_kept(&self, _kept: &crate::scam::Kept) {}

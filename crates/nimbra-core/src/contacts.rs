@@ -671,6 +671,14 @@ impl Contacts {
         Self::save(&mut state);
     }
 
+    /// Takes that back (`scam::Senders::unreport`).
+    pub fn unreport_sender(&self, address: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.book.senders.unreport(address) {
+            Self::save(&mut state);
+        }
+    }
+
     /// The people who match what is being typed (`token`), best first, with their scores.
     pub fn suggest(&self, token: &str) -> Vec<(Person, f64)> {
         let token = &fold(token);
@@ -913,6 +921,9 @@ impl<P: Provider> Provider for Learning<P> {
     }
     fn report_sender(&self, address: &str) {
         self.contacts.report_sender(address);
+    }
+    fn unreport_sender(&self, address: &str) {
+        self.contacts.unreport_sender(address);
     }
     fn learn_kept(&self, kept: &crate::scam::Kept) {
         self.contacts.learn_kept(kept);
