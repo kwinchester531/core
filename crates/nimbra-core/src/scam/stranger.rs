@@ -21,7 +21,8 @@ const ASKING_CHARS: usize = 1500;
 /// A message of fewer letters than this around a picture is the picture.
 const FEW_LETTERS: usize = 100;
 
-/// Mail services that sign with their own domain: a link to them is not one to the sender.
+/// Mail services that sign with their own domain and count clicks through it: a link to
+/// them is not one to the sender, nor does it tell where it leads.
 const SENDING_SERVICES: &[&str] = &["amazonses.com", "sendgrid.net", "mailgun.org"];
 
 /// What `signs` weighs, read once from a message.
@@ -116,8 +117,38 @@ impl<'a> Facts<'a> {
         start(&self.text, OPENING_CHARS)
     }
 
-    /// Whether a reader sees `org` named anywhere.
+    /// Whether a reader sees `org` named anywhere: whole, by the words it is the initials
+    /// of, or but for what a site adds to its name (`oakrentals-app.com`).
     fn names(&self, org: &str) -> bool {
+        self.names_whole(org) || self.names_initials(org) || self.names_all_but_service(org)
+    }
+
+    /// "American Homes 4 Rent" for `ah4r.com`. Four letters and more: fewer turn up in any
+    /// text.
+    fn names_initials(&self, org: &str) -> bool {
+        let short: Vec<char> = run(&fold(&label(org))).chars().collect();
+        let initials: Vec<char> = self
+            .seen
+            .split(|c: char| !c.is_alphanumeric())
+            .filter_map(|word| word.chars().next())
+            .collect();
+        short.len() >= 4 && initials.windows(short.len()).any(|words| words == short)
+    }
+
+    fn names_all_but_service(&self, org: &str) -> bool {
+        let name = fold(&label(org));
+        let (service, own): (Vec<&str>, Vec<&str>) = name
+            .split('-')
+            .filter(|part| !part.is_empty())
+            .partition(|part| super::SERVICE_WORDS.contains(part));
+        !service.is_empty()
+            && !own.is_empty()
+            && own
+                .iter()
+                .all(|part| part.chars().count() >= 5 && self.run.contains(part))
+    }
+
+    fn names_whole(&self, org: &str) -> bool {
         let name = label(org);
         let (short, whole) = (run(&fold(&name)), run(&fold(org)));
         let letters = short.chars().count();
@@ -136,16 +167,35 @@ impl<'a> Facts<'a> {
     fn nameless(&self) -> Option<Sign> {
         let message = self.message;
         let org = self.org.as_deref().filter(|org| !is_personal(org))?;
-        let opens = self.opened.first()?;
+        let opens = self
+            .opened
+            .iter()
+            .find(|site| !SENDING_SERVICES.contains(&site.as_str()))?;
         message.html?;
         // Leaving a list takes a sender someone answers for, and so does a government's own
-        // domain, once proven.
+        // domain, unless it is shown not to be theirs.
         let answers = message.unsubscribe.is_some() && message.proof != Proof::Nothing
-            || self.proven() && is_government(org);
-        if answers || self.links >= MANY_LINKS || self.goes_home(org) || self.shows(org) {
+            || !self.unproven() && is_government(org);
+        // A message passed on, or all quoted: its links are those of whoever wrote it first.
+        let passed_on = crate::quoted::carries_another_message(message.blocks)
+            || super::links(message).is_empty()
+                && message
+                    .blocks
+                    .iter()
+                    .any(|block| block.spans.iter().any(|span| span.link.is_some()));
+        if answers
+            || passed_on
+            || self.links >= MANY_LINKS
+            || self.goes_home(org)
+            || self.shows(org)
+        {
             return None;
         }
-        if self.opened.iter().any(|site| self.names(site)) || self.is_person() {
+        if self.opened.iter().any(|site| self.names(site))
+            || self.is_person()
+            || self.answers_to_named(org)
+            || self.address_names()
+        {
             return None;
         }
         let page = self.is_page() || !self.page.images.is_empty();
@@ -154,6 +204,26 @@ impl<'a> Facts<'a> {
             domain: org.to_string(),
             opens: opens.clone(),
         })
+    }
+
+    /// Whether replies go to another company's own domain, which the message names: a
+    /// service writing for it.
+    fn answers_to_named(&self, org: &str) -> bool {
+        self.message
+            .reply_to
+            .and_then(|person| org_of(&person.address))
+            .is_some_and(|to| to != org && !is_personal(&to) && self.names(&to))
+    }
+
+    /// Without a name, the address is what a reader sees as the sender: whether what comes
+    /// before its `@` says whose message this is (`oakrentals.reply@…` about Oak Rentals).
+    fn address_names(&self) -> bool {
+        let local = fold(self.from.split('@').next().unwrap_or_default());
+        self.name.is_empty()
+            && local
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| word.chars().count() >= 5 && !super::SERVICE_WORDS.contains(word))
+                .any(|word| self.run.contains(word))
     }
 
     /// Whether a link goes to the sender's site or that of whoever signed for them.
@@ -426,11 +496,15 @@ fn plain(message: &Input) -> Page {
     page
 }
 
-/// The site an address opens: its organisational domain, or a bare host (a number) as is.
+/// The site an address opens: its organisational domain, or a bare number as is. None for a
+/// name no site can have (`http://c/`), which a broken link or a network's own page leaves.
 fn site(href: &str) -> Option<String> {
     super::host_org(href).or_else(|| {
         let url = url::Url::parse(href.trim()).ok()?;
-        url.host_str().map(str::to_ascii_lowercase)
+        match url.host()? {
+            url::Host::Domain(_) => None,
+            number => Some(number.to_string()),
+        }
     })
 }
 

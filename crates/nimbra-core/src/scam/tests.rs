@@ -1033,6 +1033,59 @@ fn honest_strangers_are_never_warned_about() {
                 .subject("Log in to Paper App")
                 .page(r#"<p>Hi me@myco.com,</p><a href="https://paperapp.com/in">Log in</a>"#),
         ),
+        ("a service writing for a company it names", {
+            let mut mail = Mail::from("Oak | OakRentals", "notices@qzlorem.com")
+                .page(&poster("trips-7731.net"));
+            mail.reply_to = Some(Person {
+                name: String::new(),
+                address: "info@oakrentals.com".into(),
+            });
+            mail
+        }),
+        (
+            "a company named by the words its site is the initials of",
+            Mail::from("", "cdr@qzlorem.com")
+                .subject("Payment options with Oak Homes 4 Rent")
+                .page(&poster("oh4r.com")),
+        ),
+        (
+            "a company whose site adds a word to its name",
+            Mail::from("Tickets | OakRentals", "notices@qzlorem.com")
+                .page(&poster("oakrentals-app.com")),
+        ),
+        (
+            "a sender without a name, whose address says who it is",
+            Mail::from("", "oakrentals.reply@qzlorem.com")
+                .subject("OakRentals: a home for you")
+                .page(&poster("tk7731.net")),
+        ),
+        (
+            "links that only a mail service counts",
+            Mail::from("Amy", "amy@qzlorem.com").page(&poster("u1.ct.sendgrid.net")),
+        ),
+        (
+            "a link that opens no site",
+            Mail::from("", "mt@qzlorem.com").page(&poster("c")),
+        ),
+        ("a message passed on", {
+            let mut mail = Mail::from("", "mt@qzlorem.com").page(&poster("tk7731.net"));
+            for line in [
+                "See below",
+                "---------- Forwarded message ---------",
+                "From: Sales <sales@tk7731.net>",
+                "Subject: Offer",
+            ] {
+                mail = mail.link(line, "");
+                mail.blocks.last_mut().unwrap().spans.clear();
+            }
+            mail.link("Offer", "https://tk7731.net/c")
+        }),
+        (
+            "a government office, from a provider that wrote down no checks",
+            Mail::from("", "office@qzlorem.gov")
+                .page(&poster("tk7731.net"))
+                .proven(Proof::Unread),
+        ),
         (
             "a photo from a friend",
             Mail::from("Maya Lind", "maya.lind@smallhost.net")
