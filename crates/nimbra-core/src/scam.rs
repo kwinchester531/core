@@ -142,6 +142,15 @@ pub struct Verdict {
     pub signs: Vec<Sign>,
 }
 
+/// What a sender is trusted or reported by: their domain, or their address at a personal
+/// mail provider.
+fn entry_of(address: &str) -> String {
+    match org_of(address) {
+        Some(org) if !is_personal(&org) => org,
+        _ => address.trim().to_lowercase(),
+    }
+}
+
 /// What the user's own mail says of a domain.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Seen {
@@ -244,16 +253,6 @@ pub struct Senders {
     companies: OnceLock<Vec<Company>>,
 }
 
-/// What `Senders::estrange` took.
-struct Estranged {
-    domain: Option<(String, Seen)>,
-    mailbox: Option<(String, Seen)>,
-    wrote_personal: Option<String>,
-    wrote_to: Option<String>,
-    trusted: Vec<String>,
-    people: Vec<(String, String)>,
-}
-
 /// Whether they know the same, so that a check says the same with either.
 impl PartialEq for Senders {
     fn eq(&self, other: &Self) -> bool {
@@ -318,14 +317,13 @@ impl Senders {
         changed
     }
 
-    /// Learns from the mail kept on the device before senders were: genuine mail heard from
-    /// each address, at its time (`kept_senders`), and who the user wrote to
-    /// (`kept_recipients`). Mail kept from then on is learnt from as it comes.
-    pub fn learn_kept(&mut self, heard: &[(String, i64)], wrote: &[String]) {
-        for (address, at) in heard {
+    /// Learns from the mail kept on the device before senders were (`kept`). Mail kept from
+    /// then on is learnt from as it comes.
+    pub fn learn_kept(&mut self, kept: &Kept) {
+        for (address, at) in &kept.heard {
             self.heard(address, *at);
         }
-        for address in wrote {
+        for address in &kept.wrote {
             self.wrote(address);
         }
         self.learnt_kept = true;
@@ -338,36 +336,36 @@ impl Senders {
 
     /// Trusts `address`'s domain, or the address itself at a personal mail provider.
     pub fn trust(&mut self, address: &str) {
-        let address = address.trim().to_lowercase();
-        let entry = match org_of(&address) {
-            Some(org) if !is_personal(&org) => org,
-            _ => address,
-        };
-        self.reported.retain(|r| *r != entry);
+        let entry = entry_of(address);
+        self.unreport(address);
         if !self.trusted.contains(&entry) {
             self.trusted.push(entry);
         }
     }
 
-    /// Reported as phishing: `address`'s domain is forgotten and never becomes familiar, and
-    /// the sender is no longer trusted.
+    /// Reported as phishing: `address`'s domain (the address itself at a personal mail
+    /// provider) is not familiar, however much came from it, and the sender is no longer
+    /// trusted. Not a domain the user wrote to.
     pub fn report(&mut self, address: &str) {
+        let entry = entry_of(address);
         let address = address.trim().to_lowercase();
-        let org = org_of(&address);
-        self.trusted
-            .retain(|t| *t != address && Some(t) != org.as_ref());
-        if let Some(org) = org.filter(|org| !is_personal(org)) {
-            if self.domains.get(&org).is_some_and(|seen| seen.wrote) {
-                return;
-            }
-            self.changed();
-            self.domains.remove(&org);
-            if !self.reported.contains(&org) {
-                self.reported.push(org);
-            }
-        } else if self.mailboxes.remove(&address).is_some() || !self.reported.contains(&address) {
-            self.reported.push(address);
+        self.trusted.retain(|t| *t != address && *t != entry);
+        if self.domains.get(&entry).is_some_and(|seen| seen.wrote) {
+            return;
         }
+        if !self.reported.contains(&entry) {
+            self.changed();
+            self.reported.push(entry);
+        }
+    }
+
+    /// `report` taken back: its message was moved out of Spam. Whether it had been reported.
+    pub fn unreport(&mut self, address: &str) -> bool {
+        let entry = entry_of(address);
+        let before = self.reported.len();
+        self.changed();
+        self.reported.retain(|r| *r != entry);
+        self.reported.len() < before
     }
 
     /// What is left once the mail kept on the device is cleared: only the senders the user
@@ -413,7 +411,14 @@ impl Senders {
     }
 
     fn known(&self, org: &str) -> bool {
-        self.own.iter().any(|o| o == org) || self.domains.get(org).is_some_and(Seen::known)
+        self.own.iter().any(|o| o == org) || self.seen(org).is_some_and(Seen::known)
+    }
+
+    /// What is known of a domain, unless it was reported.
+    fn seen(&self, org: &str) -> Option<&Seen> {
+        self.domains
+            .get(org)
+            .filter(|_| !self.reported.iter().any(|r| r == org))
     }
 
     /// Whether `org` writes to the user from its own domain as a habit, so that mail in its
@@ -421,7 +426,7 @@ impl Senders {
     /// their own, says nothing of that.
     fn writes_often(&self, org: &str) -> bool {
         self.provider.iter().any(|p| p == org)
-            || self.domains.get(org).is_some_and(|seen| {
+            || self.seen(org).is_some_and(|seen| {
                 Seen {
                     wrote: false,
                     ..seen.clone()
@@ -430,50 +435,15 @@ impl Senders {
             })
     }
 
-    /// Forgets all that `address` and its domain have earned, giving it back for `restore`:
-    /// what the checks would say were this the first the user heard of them (`report`).
-    fn estrange(&mut self, address: &str) -> Estranged {
-        self.changed();
-        let address = address.trim().to_lowercase();
-        let org = org_of(&address).filter(|org| !is_personal(org));
-        let mine = |entry: &String| *entry == address || Some(entry) == org.as_ref();
-        let (trusted, kept) = std::mem::take(&mut self.trusted)
-            .into_iter()
-            .partition(mine);
-        self.trusted = kept;
-        let (people, kept) = std::mem::take(&mut self.people)
-            .into_iter()
-            .partition(|(_, a)| *a == address);
-        self.people = kept;
-        Estranged {
-            domain: org.and_then(|org| self.domains.remove_entry(&org)),
-            mailbox: self.mailboxes.remove_entry(&address),
-            wrote_personal: self.wrote_personal.take(&address),
-            wrote_to: self.wrote_to.take(&address),
-            trusted,
-            people,
-        }
-    }
-
-    fn restore(&mut self, was: Estranged) {
-        self.changed();
-        self.domains.extend(was.domain);
-        self.mailboxes.extend(was.mailbox);
-        self.wrote_personal.extend(was.wrote_personal);
-        self.wrote_to.extend(was.wrote_to);
-        self.trusted.extend(was.trusted);
-        self.people.extend(was.people);
-    }
-
     /// The companies a sender may pass for: the user's own, their mail provider's, and the
     /// domains they know. Worked out the first time after a change.
     fn companies(&self) -> &[Company] {
         self.companies.get_or_init(|| {
-            let known = self.domains.iter().filter(|(_, seen)| seen.known());
+            let known = self.domains.keys().filter(|org| self.known(org));
             self.own
                 .iter()
                 .chain(&self.provider)
-                .chain(known.map(|(org, _)| org))
+                .chain(known)
                 .filter_map(|org| Company::of(org))
                 .collect()
         })
@@ -593,7 +563,9 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
     let wrote_to = message.answered
         || senders.wrote_to.contains(&from)
         || senders.wrote_personal.contains(&from);
-    let familiar_mailbox = personal && senders.mailboxes.get(&from).is_some_and(Seen::known);
+    let familiar_mailbox = personal
+        && senders.mailboxes.get(&from).is_some_and(Seen::known)
+        && !senders.reported.contains(&from);
     let proven = |org: &str| message.signers.iter().any(|s| s == org);
     // Cleared of looking like someone else: the user's own domain, a domain they write to,
     // or an address they write to. Familiar mail alone never clears a look-alike: a patient
@@ -959,149 +931,6 @@ pub fn replies_elsewhere(message: &Input, senders: &Senders) -> Option<String> {
     (!known && !wrote && !senders.trusts(&address, org.as_deref())).then_some(address)
 }
 
-/// A message the checks would warn about, for `report`.
-#[derive(Clone, Debug)]
-pub struct Found {
-    pub subject: String,
-    pub from: Person,
-    pub date_ms: i64,
-    /// Whether its text was kept, so its links were read too; otherwise only what the list
-    /// knows of its sender was.
-    pub full: bool,
-    pub verdict: Verdict,
-    pub authenticity: Authenticity,
-    /// Whether the user is known to have written to the sender: anywhere, and in this
-    /// conversation.
-    pub wrote: bool,
-    pub answered: bool,
-}
-
-/// A count-only run over the mail kept on the device: what the checks would say, before any
-/// warning shows. Nothing leaves the device and nothing in the mail changes.
-#[derive(Clone, Debug, Default)]
-pub struct Report {
-    /// Conversations looked at, and how many of them had their text kept.
-    pub checked: usize,
-    pub full: usize,
-    pub found: Vec<Found>,
-    /// The same run with each message taken as the first ever heard from its sender, all
-    /// else the user knows kept: a rule that is only quiet because these senders are old
-    /// friends is found out here, before it meets someone else's mail.
-    pub strangers: Vec<Found>,
-}
-
-/// `Report` over the conversations of `views` that `db` keeps, at most `most` of each, as
-/// `check` would see their latest message not written by the user (`own`: their
-/// addresses). Blocking (disk).
-pub fn report(
-    db: &crate::mailstore::MailStore,
-    senders: &Senders,
-    own: &[String],
-    views: &[crate::mail::View],
-    most: usize,
-) -> anyhow::Result<Report> {
-    let mine = |header: &Header| {
-        header.own_copy
-            || header.draft
-            || own
-                .iter()
-                .any(|o| o.eq_ignore_ascii_case(header.from.address.trim()))
-    };
-    let mut report = Report::default();
-    let mut seen = HashSet::new();
-    let mut senders = senders.clone();
-    for view in views {
-        let mut cursor: Option<String> = None;
-        let mut taken = 0;
-        loop {
-            let page = db.page(*view, None, cursor.as_deref(), 200)?;
-            for row in &page.rows {
-                let Some(id) = row.id.clone() else { continue };
-                if !seen.insert(id) {
-                    continue;
-                }
-                taken += 1;
-                report.checked += 1;
-                let thread = db.thread_listed(row)?.filter(|t| t.loaded);
-                let listed;
-                let (header, blocks, html, answered) = match &thread {
-                    Some(thread) => {
-                        report.full += 1;
-                        let all = || {
-                            let latest = (&thread.header, &thread.body[..], thread.html.as_ref());
-                            std::iter::once(latest).chain(
-                                thread
-                                    .earlier
-                                    .iter()
-                                    .map(|e| (&e.header, &e.blocks[..], e.html.as_ref())),
-                            )
-                        };
-                        let Some((header, blocks, html)) = all().find(|(h, ..)| !mine(h)) else {
-                            continue;
-                        };
-                        let from_user = all().map(|(h, ..)| h).filter(|h| mine(h));
-                        let answered = answered(&header.from.address, from_user);
-                        (header, blocks, html, answered)
-                    }
-                    None => {
-                        listed = Header {
-                            from: Person {
-                                name: row.sender.clone(),
-                                address: row.sender_address.clone(),
-                            },
-                            authenticity: row.authenticity,
-                            date_ms: row.timestamp_ms,
-                            ..Header::default()
-                        };
-                        if listed.from.address.is_empty() || mine(&listed) {
-                            continue;
-                        }
-                        (&listed, &[][..], None, false)
-                    }
-                };
-                let input = Input {
-                    answered,
-                    subject: &row.subject,
-                    html: html.map(|html| &html[..]),
-                    ..Input::of_header(header, blocks)
-                };
-                let address = header.from.address.trim().to_lowercase();
-                let found = |verdict: Verdict, senders: &Senders| Found {
-                    subject: row.subject.clone(),
-                    from: header.from.clone(),
-                    date_ms: header.date_ms,
-                    full: thread.is_some(),
-                    verdict,
-                    authenticity: header.authenticity,
-                    wrote: senders.wrote_to.contains(&address)
-                        || senders.wrote_personal.contains(&address),
-                    answered,
-                };
-                if let Some(verdict) = check(&input, &senders) {
-                    report.found.push(found(verdict, &senders));
-                }
-                let was = senders.estrange(&address);
-                let first = check(
-                    &Input {
-                        answered: false,
-                        ..input
-                    },
-                    &senders,
-                );
-                senders.restore(was);
-                if let Some(verdict) = first {
-                    report.strangers.push(found(verdict, &senders));
-                }
-            }
-            cursor = page.cursor;
-            if cursor.is_none() || page.at_edge || page.rows.is_empty() || taken >= most {
-                break;
-            }
-        }
-    }
-    Ok(report)
-}
-
 /// The sites a message's links may open whatever their text shows: the sender's domain, the
 /// domains that signed it and its unsubscribe link's (a mail service's click tracking).
 fn allowances(message: &Input) -> Vec<String> {
@@ -1190,48 +1019,29 @@ pub fn teaches(address: &str, authenticity: Authenticity) -> bool {
     }
 }
 
-/// The senders of the conversations `db` keeps in `views` whose mail counts (`teaches`), with
-/// when: what the account's history of genuine senders learns from mail already on the
-/// device (`Senders::heard`). At most `most` conversations of each view. Blocking (disk).
-pub fn kept_senders(
-    db: &crate::mailstore::MailStore,
-    views: &[crate::mail::View],
-    most: usize,
-) -> anyhow::Result<Vec<(String, i64)>> {
-    let mut found = Vec::new();
-    for view in views {
-        let mut cursor: Option<String> = None;
-        let mut taken = 0;
-        loop {
-            let page = db.page(*view, None, cursor.as_deref(), 500)?;
-            taken += page.rows.len();
-            found.extend(
-                page.rows
-                    .iter()
-                    .filter(|r| teaches(&r.sender_address, r.authenticity))
-                    .map(|r| (r.sender_address.clone(), r.timestamp_ms)),
-            );
-            cursor = page.cursor;
-            if cursor.is_none() || page.at_edge || page.rows.is_empty() || taken >= most {
-                break;
-            }
-        }
-    }
-    Ok(found)
+/// What the mail kept on a device tells of the people in it (`kept`).
+#[derive(Debug, Default)]
+pub struct Kept {
+    /// The senders whose mail counts (`teaches`), each with when it came.
+    pub heard: Vec<(String, i64)>,
+    /// Everyone the user wrote to, each once, in lowercase.
+    pub wrote: Vec<String>,
 }
 
-/// Everyone the user wrote to, learnt from mail already on the device (`Senders::wrote`):
-/// who the conversations `db` keeps in Sent went to, and in `views` those of conversations
-/// the user wrote in (one of `own` among their senders, so the recipients are those of the
-/// user's latest message). At most `most` conversations a view. Blocking (disk).
-pub fn kept_recipients(
+/// What the account's history of senders learns from mail already on the device
+/// (`Senders::learn_kept`): from the conversations `db` keeps in `views`, who genuine mail
+/// came from, and who the user's latest message in each went to (one in Sent: anyone can
+/// write the user's address in From); from Sent, who it went to. At most `most`
+/// conversations a view, each view read once. Blocking (disk).
+pub fn kept(
     db: &crate::mailstore::MailStore,
     own: &[String],
     views: &[crate::mail::View],
     most: usize,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<Kept> {
     let mine = |address: &str| own.iter().any(|o| o.eq_ignore_ascii_case(address.trim()));
-    let mut found = Vec::new();
+    let mut heard = Vec::new();
+    let mut wrote = HashSet::new();
     for view in std::iter::once(&crate::mail::View::Sent).chain(views) {
         let sent = *view == crate::mail::View::Sent;
         let mut cursor: Option<String> = None;
@@ -1240,13 +1050,12 @@ pub fn kept_recipients(
             let page = db.page(*view, None, cursor.as_deref(), 500)?;
             taken += page.rows.len();
             for row in &page.rows {
-                if sent || row.cast.senders.iter().any(|p| mine(&p.address)) {
-                    found.extend(
-                        row.cast
-                            .recipients
-                            .iter()
-                            .map(|p| p.address.trim().to_lowercase()),
-                    );
+                if !sent && teaches(&row.sender_address, row.authenticity) {
+                    heard.push((row.sender_address.clone(), row.timestamp_ms));
+                }
+                if sent || row.labels.iter().any(|l| l == "SENT") {
+                    let to = row.cast.recipients.iter();
+                    wrote.extend(to.map(|p| p.address.trim().to_lowercase()));
                 }
             }
             cursor = page.cursor;
@@ -1255,10 +1064,12 @@ pub fn kept_recipients(
             }
         }
     }
-    found.sort();
-    found.dedup();
-    found.retain(|a| a.contains('@') && !mine(a));
-    Ok(found)
+    let mut wrote: Vec<_> = wrote
+        .into_iter()
+        .filter(|a| a.contains('@') && !mine(a))
+        .collect();
+    wrote.sort();
+    Ok(Kept { heard, wrote })
 }
 
 /// Whether a sender's name (`words`, as `plain_words` gives them) is a company's, `name` (a
@@ -1658,7 +1469,7 @@ struct Link {
 /// The web links of what the sender wrote: not of the older messages quoted under it, whose
 /// links are someone else's (`link_imitation` still asks before one of those opens).
 fn links(message: &Input) -> Vec<Link> {
-    let own = crate::quoted::history_block(message.blocks).unwrap_or(message.blocks.len());
+    let own = crate::quoted::written(message.blocks);
     message
         .blocks
         .iter()

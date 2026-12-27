@@ -658,9 +658,9 @@ impl Contacts {
     }
 
     /// Learns from mail kept before senders were (`scam::Senders::learn_kept`).
-    pub fn learn_kept(&self, heard: &[(String, i64)], wrote: &[String]) {
+    pub fn learn_kept(&self, kept: &crate::scam::Kept) {
         let mut state = self.state.lock().unwrap();
-        state.book.senders.learn_kept(heard, wrote);
+        state.book.senders.learn_kept(kept);
         Self::save(&mut state);
     }
 
@@ -669,6 +669,14 @@ impl Contacts {
         let mut state = self.state.lock().unwrap();
         state.book.senders.report(address);
         Self::save(&mut state);
+    }
+
+    /// Takes that back (`scam::Senders::unreport`).
+    pub fn unreport_sender(&self, address: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.book.senders.unreport(address) {
+            Self::save(&mut state);
+        }
     }
 
     /// The people who match what is being typed (`token`), best first, with their scores.
@@ -914,8 +922,11 @@ impl<P: Provider> Provider for Learning<P> {
     fn report_sender(&self, address: &str) {
         self.contacts.report_sender(address);
     }
-    fn learn_kept(&self, heard: &[(String, i64)], wrote: &[String]) {
-        self.contacts.learn_kept(heard, wrote);
+    fn unreport_sender(&self, address: &str) {
+        self.contacts.unreport_sender(address);
+    }
+    fn learn_kept(&self, kept: &crate::scam::Kept) {
+        self.contacts.learn_kept(kept);
     }
     fn choose_category(&self, address: &str, category: Option<crate::sorting::Category>) {
         self.contacts.choose(address, category);

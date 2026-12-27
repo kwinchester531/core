@@ -472,93 +472,6 @@ fn signers_are_read_from_the_providers_own_results() {
     );
 }
 
-/// Counts what the checks find in a folder of raw messages (`SCAM_CORPUS`), with no sender
-/// history: `cargo test -p nimbra-core --lib corpus -- --ignored --nocapture`. `SCAM_KNOWN`
-/// names domains the user knows. `SCAM_LEARN` instead teaches it every sender in the folder,
-/// then takes each message as the first from its own: for a folder of honest mail, what a
-/// new sender meets in a mailbox that knows everyone else. `SCAM_SHOW` prints what is found.
-#[test]
-#[ignore]
-fn corpus() {
-    let Ok(dir) = std::env::var("SCAM_CORPUS") else {
-        return;
-    };
-    let set = |name: &str| std::env::var(name).is_ok();
-    let receiver = crate::mail::Receiver::Imap(
-        std::env::var("SCAM_RECEIVER").unwrap_or_else(|_| "outlook.com".into()),
-    );
-    let paths: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let share = paths.len().div_ceil(threads).max(1);
-    let messages: Vec<Message> = std::thread::scope(|scope| {
-        let work: Vec<_> = paths
-            .chunks(share)
-            .map(|paths| {
-                let receiver = &receiver;
-                scope.spawn(move || {
-                    let keys = crate::smime::Keys::default();
-                    paths
-                        .iter()
-                        .filter_map(|path| std::fs::read(path).ok())
-                        .filter_map(|raw| crate::mime::message(&raw, "k", receiver, &keys))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        work.into_iter().flat_map(|w| w.join().unwrap()).collect()
-    });
-    let mut senders = Senders::default();
-    for org in std::env::var("SCAM_KNOWN").unwrap_or_default().split(',') {
-        for day in [0, 10, 20] {
-            senders.heard(&format!("x@{}", org.trim()), day * DAY);
-        }
-    }
-    if set("SCAM_LEARN") {
-        for m in &messages {
-            for day in [0, 10, 20] {
-                senders.heard(&m.from.address, day * DAY);
-            }
-        }
-        senders.set_people(
-            messages
-                .iter()
-                .map(|m| (m.from.name.as_str(), m.from.address.as_str())),
-        );
-    }
-    let (mut strong, mut quiet) = (0, 0);
-    let mut kinds: HashMap<String, usize> = HashMap::new();
-    for message in &messages {
-        let was = senders.estrange(&message.from.address);
-        let found = check(&Input::of_message(message), &senders);
-        senders.restore(was);
-        let Some(v) = found else { continue };
-        match v.level {
-            Level::Strong => strong += 1,
-            Level::Quiet => quiet += 1,
-        }
-        let first = serde_json::to_value(&v.signs[0]).unwrap();
-        *kinds
-            .entry(first["sign"].as_str().unwrap().to_string())
-            .or_default() += 1;
-        if set("SCAM_SHOW") {
-            println!(
-                "{:?} {} <{}> | {first}",
-                v.level, message.from.name, message.from.address
-            );
-        }
-    }
-    let mut kinds: Vec<_> = kinds.into_iter().collect();
-    kinds.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
-    println!(
-        "total {} strong {strong} quiet {quiet} leading signs {kinds:?}",
-        messages.len()
-    );
-}
-
 #[test]
 fn an_enforced_dmarc_failure_is_told_from_a_policy_that_only_watches() {
     use crate::mail::{Receiver, enforced};
@@ -635,14 +548,6 @@ fn a_reply_that_goes_somewhere_new_is_told() {
     mail.reply_to = to("x@gmail.com");
     mail.unsubscribe = Some("https://acme.com/u".into());
     assert_eq!(input(&mail), None);
-}
-
-#[test]
-fn the_report_over_an_empty_store_finds_nothing() {
-    let db = crate::mailstore::MailStore::temp();
-    let views = [crate::mail::View::Inbox, crate::mail::View::Done];
-    let report = report(&db, &Senders::default(), &[], &views, 100).unwrap();
-    assert_eq!((report.checked, report.found.len()), (0, 0));
 }
 
 #[test]
@@ -1099,23 +1004,6 @@ fn honest_strangers_are_never_warned_about() {
 }
 
 #[test]
-fn a_sender_estranged_is_judged_as_new_and_given_back() {
-    let mut senders = knowing(&["store@shopify.com", "x@verify-shopify.com"]);
-    senders.wrote("pal@gmail.com");
-    senders.trust("x@verify-shopify.com");
-    let mail = Mail::from("Shopify", "x@verify-shopify.com");
-    assert_eq!(mail.check(&senders), None);
-    let before = serde_json::to_value(&senders).unwrap();
-    let was = senders.estrange("X@verify-shopify.com");
-    assert_eq!(level(mail.check(&senders)), Some(Level::Strong));
-    senders.restore(was);
-    let was = senders.estrange("pal@gmail.com");
-    assert!(!senders.wrote_personal.contains("pal@gmail.com"));
-    senders.restore(was);
-    assert_eq!(serde_json::to_value(&senders).unwrap(), before);
-}
-
-#[test]
 fn a_provider_that_let_a_failure_through_is_believed() {
     use crate::mail::{Receiver, enforced};
     let from = "alerts@mybank.com";
@@ -1359,6 +1247,15 @@ fn a_look_alike_link_in_an_older_quoted_message_is_not_the_senders() {
     assert_eq!(level(reply.check(&Senders::default())), Some(Level::Strong));
     reply.blocks[0].quote = 1;
     assert_eq!(reply.check(&Senders::default()), None);
+    // As Yahoo quotes it: only a line over it says whose it is.
+    reply.blocks[0].quote = 0;
+    let mut said = crate::rich::from_text(vec![
+        "Thanks, noted.".into(),
+        "On Friday, December 4, 2026, Ben Ortiz <ben@example.com> wrote:".into(),
+    ]);
+    said.append(&mut reply.blocks);
+    reply.blocks = said;
+    assert_eq!(reply.check(&Senders::default()), None);
 }
 
 #[test]
@@ -1377,27 +1274,40 @@ fn a_company_is_known_as_soon_as_it_is_learnt_and_no_longer_once_reported() {
     senders.wrote("ana@globex.com");
     senders.set_own(&["me@initech.com".into()]);
     assert_eq!(orgs(&senders), ["acme.com", "globex.com", "initech.com"]);
-    let was = senders.estrange("mail@acme.com");
-    assert_eq!(orgs(&senders), ["globex.com", "initech.com"]);
-    senders.restore(was);
     senders.report("mail@acme.com");
     assert_eq!(orgs(&senders), ["globex.com", "initech.com"]);
+}
+
+#[test]
+fn a_report_taken_back_leaves_the_sender_as_known_as_before() {
+    let mut senders = knowing(&["mail@acme.com", "pal@gmail.com"]);
+    let before = senders.clone();
+    for address in ["Mail@acme.com", "pal@gmail.com"] {
+        senders.report(address);
+        assert!(senders != before, "{address}");
+        assert!(senders.unreport(address), "{address}");
+        assert!(senders == before, "{address}");
+        assert!(!senders.unreport(address), "{address}");
+    }
 }
 
 #[test]
 fn kept_mail_is_learnt_from_once_until_it_is_cleared() {
     let mut senders = Senders::default();
     assert!(!senders.learnt_kept());
-    let heard: Vec<_> = [0, 10, 20]
-        .map(|day| ("mail@acme.com".to_string(), day * DAY))
-        .into();
-    senders.learn_kept(&heard, &["ana@globex.com".to_string()]);
+    let kept_mail = Kept {
+        heard: [0, 10, 20]
+            .map(|day| ("mail@acme.com".to_string(), day * DAY))
+            .into(),
+        wrote: vec!["ana@globex.com".to_string()],
+    };
+    senders.learn_kept(&kept_mail);
     assert!(senders.known("acme.com") && senders.known("globex.com"));
     let kept: Senders = serde_json::from_str(&serde_json::to_string(&senders).unwrap()).unwrap();
     assert!(kept.learnt_kept() && kept == senders);
     // Learnt already: the same again changes nothing.
     let mut again = kept.clone();
-    again.learn_kept(&heard, &[]);
+    again.learn_kept(&kept_mail);
     assert!(again == kept);
     assert!(!senders.forget().learnt_kept());
 }
