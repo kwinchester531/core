@@ -37,6 +37,13 @@ const DAYS_KEPT: usize = 8;
 const MOST_DOMAINS: usize = 4000;
 /// Past `MOST_DOMAINS`, pruned down to this many, so a full history isn't sorted per message.
 const PRUNED_TO: usize = 3600;
+/// The most sites one message's links are compared by, and the most signs told: a crafted
+/// one can hold tens of thousands.
+const MOST_SITES: usize = 1000;
+const MOST_SIGNS: usize = 40;
+/// Names shorter than this that differ only in `i` and `l` are words of their own
+/// (`mail`, `mall`).
+const SHORTEST_SWAP: usize = 6;
 /// The shortest company name (a domain's label) compared: shorter ones match by chance.
 const SHORTEST_NAME: usize = 4;
 
@@ -337,6 +344,10 @@ impl Senders {
     /// Trusts `address`'s domain, or the address itself at a personal mail provider.
     pub fn trust(&mut self, address: &str) {
         let entry = entry_of(address);
+        // No address: trusting it would trust everyone who hides theirs.
+        if entry.is_empty() {
+            return;
+        }
         self.unreport(address);
         if !self.trusted.contains(&entry) {
             self.trusted.push(entry);
@@ -344,15 +355,15 @@ impl Senders {
     }
 
     /// Reported as phishing: `address`'s domain (the address itself at a personal mail
-    /// provider) is not familiar, however much came from it, and the sender is no longer
-    /// trusted. Not a domain the user wrote to.
+    /// provider) is not familiar, however much came from it or the user wrote to it, and the
+    /// sender is no longer trusted.
     pub fn report(&mut self, address: &str) {
         let entry = entry_of(address);
-        let address = address.trim().to_lowercase();
-        self.trusted.retain(|t| *t != address && *t != entry);
-        if self.domains.get(&entry).is_some_and(|seen| seen.wrote) {
+        if entry.is_empty() {
             return;
         }
+        let address = address.trim().to_lowercase();
+        self.trusted.retain(|t| *t != address && *t != entry);
         if !self.reported.contains(&entry) {
             self.changed();
             self.reported.push(entry);
@@ -368,13 +379,55 @@ impl Senders {
         self.reported.len() < before
     }
 
+    /// Adds what `other` learnt, and the choices made there, which are the later ones.
+    pub(crate) fn merge(&mut self, other: &Senders) {
+        self.changed();
+        for (mine, theirs) in [
+            (&mut self.domains, &other.domains),
+            (&mut self.mailboxes, &other.mailboxes),
+        ] {
+            for (sender, seen) in theirs {
+                let known = mine.entry(sender.clone()).or_default();
+                known.wrote |= seen.wrote;
+                for day in seen.days.iter().chain(&seen.first) {
+                    known.note(*day);
+                }
+            }
+            prune(mine);
+        }
+        for entry in &other.trusted {
+            self.reported.retain(|r| r != entry);
+            if !self.trusted.contains(entry) {
+                self.trusted.push(entry.clone());
+            }
+        }
+        for entry in &other.reported {
+            self.trusted.retain(|t| t != entry);
+            if !self.reported.contains(entry) {
+                self.reported.push(entry.clone());
+            }
+        }
+        self.wrote_personal
+            .extend(other.wrote_personal.iter().cloned());
+        self.learnt_kept |= other.learnt_kept;
+    }
+
+    /// Whether nothing was learnt or chosen.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.domains.is_empty()
+            && self.mailboxes.is_empty()
+            && self.trusted.is_empty()
+            && self.reported.is_empty()
+            && self.wrote_personal.is_empty()
+            && !self.learnt_kept
+    }
+
     /// What is left once the mail kept on the device is cleared: only the senders the user
-    /// chose to trust.
+    /// chose to trust or reported.
     pub fn forget(self) -> Self {
         Senders {
             trusted: self.trusted,
             reported: self.reported,
-            wrote_personal: self.wrote_personal,
             ..Senders::default()
         }
     }
@@ -405,9 +458,11 @@ impl Senders {
 
     fn trusts(&self, address: &str, org: Option<&str>) -> bool {
         let address = address.trim().to_lowercase();
-        self.trusted
-            .iter()
-            .any(|t| *t == address || org.is_some_and(|org| t == org))
+        !address.is_empty()
+            && self
+                .trusted
+                .iter()
+                .any(|t| *t == address || org.is_some_and(|org| t == org))
     }
 
     fn known(&self, org: &str) -> bool {
@@ -435,6 +490,25 @@ impl Senders {
             })
     }
 
+    /// Whether the user knew `org` from its own mail before `other`'s: the one that came later
+    /// is the one that may pass for the first, never the other way round.
+    fn known_before(&self, org: &str, other: &str) -> bool {
+        let first = |org: &str| {
+            let seen = self.seen(org)?;
+            let oldest = *seen.days.last()?;
+            Some(seen.first.map_or(oldest, |first| first.min(oldest)))
+        };
+        let settled =
+            |org: &str| self.own.iter().any(|o| o == org) || self.provider.iter().any(|p| p == org);
+        self.writes_often(org)
+            && !settled(other)
+            && !self.seen(other).is_some_and(|seen| seen.wrote)
+            && match (first(org), first(other)) {
+                (Some(org), Some(other)) => org < other,
+                _ => false,
+            }
+    }
+
     /// The companies a sender may pass for: the user's own, their mail provider's, and the
     /// domains they know. Worked out the first time after a change.
     fn companies(&self) -> &[Company] {
@@ -457,16 +531,16 @@ impl Senders {
 
 /// Past the limit, the senders heard from longest ago go, never ones written to.
 fn prune(heard: &mut HashMap<String, Seen>) {
-    if heard.len() <= MOST_DOMAINS {
-        return;
-    }
     let mut lasts: Vec<i64> = heard
         .values()
         .filter(|s| !s.wrote)
         .map(Seen::last)
         .collect();
+    if lasts.len() <= MOST_DOMAINS {
+        return;
+    }
     lasts.sort_unstable();
-    let excess = heard.len() - PRUNED_TO;
+    let excess = lasts.len() - PRUNED_TO;
     if let Some(&cut) = lasts.get(excess.saturating_sub(1)) {
         heard.retain(|_, s| s.wrote || s.last() > cut);
     }
@@ -560,9 +634,12 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
     let from_org = org_of(&from);
     let personal = from_org.as_deref().is_some_and(is_personal);
     let trusted = senders.trusts(&from, from_org.as_deref());
-    let wrote_to = message.answered
-        || senders.wrote_to.contains(&from)
-        || senders.wrote_personal.contains(&from);
+    // Not one they reported since.
+    let reported = senders.reported.contains(&entry_of(&from));
+    let wrote_to = !reported
+        && (message.answered
+            || senders.wrote_to.contains(&from)
+            || senders.wrote_personal.contains(&from));
     let familiar_mailbox = personal
         && senders.mailboxes.get(&from).is_some_and(Seen::known)
         && !senders.reported.contains(&from);
@@ -574,7 +651,7 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
         Some(org) if !personal => {
             wrote_to
                 || senders.own.iter().any(|o| o == org)
-                || senders.domains.get(org).is_some_and(|seen| seen.wrote)
+                || senders.seen(org).is_some_and(|seen| seen.wrote)
         }
         Some(_) => wrote_to,
         None => false,
@@ -586,10 +663,7 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
         Some(_) => !trusted && !wrote_to && !familiar_mailbox,
         None => false,
     };
-    // Failed the checks on where it came from, and not passed on by a service the user gets
-    // mail from (a mailing list or forwarding, which break those checks and sign it anew).
-    let forged = message.authenticity == Authenticity::Fail
-        && !message.signers.iter().any(|s| senders.known(s));
+    let forged = forged(message, senders);
     // What a disagreement between a name, an address and a link weighs: honest senders have
     // one every day, but not in mail that isn't shown to be theirs.
     let disagreement = if forged { QUIET } else { WEAK };
@@ -612,7 +686,8 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
         let name = file.name.clone();
         signs.push((Sign::RiskyFile { name }, weight));
     }
-    if trusted {
+    // Trust is in the sender, not in whoever writes in their name.
+    if trusted && !(forged && message.enforced) {
         return verdict(signs);
     }
     let listed = message.unsubscribe.is_some();
@@ -723,6 +798,7 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
     }
     opened.sort();
     opened.dedup();
+    opened.truncate(MOST_SITES);
 
     // Who the message says it is: a company it links to or shows pictures from, named by the
     // sender; or a company the user knows, when the name is that company and no one else
@@ -840,7 +916,11 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
                 && opened.iter().all(|site| *site == company.org)
         };
         let found = known()
-            .filter(|company| company.org != *org && !proven(&company.org))
+            .filter(|company| {
+                company.org != *org
+                    && !proven(&company.org)
+                    && !senders.known_before(org, &company.org)
+            })
             .filter_map(|company| {
                 let sign = domain.resembles(company)?;
                 let shown = name_words.contains(&company.name) || pictured.contains(&company.org);
@@ -909,6 +989,16 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
     verdict(signs)
 }
 
+/// Whether a message failed the checks on where it came from, and was not passed on by a
+/// service the user gets mail from (a mailing list or forwarding, which break those checks
+/// and sign it anew). One kept before its checks were read whole (`Proof::Unread`, which a
+/// failed one never is) isn't said to be: who signed it isn't known.
+fn forged(message: &Input, senders: &Senders) -> bool {
+    message.authenticity == Authenticity::Fail
+        && message.proof != Proof::Unread
+        && !message.signers.iter().any(|s| senders.known(s))
+}
+
 /// For a reply to a message: the address its replies go to (Reply-To), when that is
 /// somewhere new, so the composer can say so and offer the sender's own address. Not for
 /// list mail, an address the user wrote to or trusts, or a company's domain they know.
@@ -949,7 +1039,8 @@ pub fn link_allowances(message: &Input, senders: &Senders) -> Option<Vec<String>
         return None;
     }
     let from = message.from.address.trim().to_lowercase();
-    if senders.trusts(&from, org_of(&from).as_deref()) {
+    let forged = message.enforced && forged(message, senders);
+    if !forged && senders.trusts(&from, org_of(&from).as_deref()) {
         return None;
     }
     Some(allowances(message))
@@ -1022,7 +1113,7 @@ pub fn teaches(address: &str, authenticity: Authenticity) -> bool {
 /// What the mail kept on a device tells of the people in it (`kept`).
 #[derive(Debug, Default)]
 pub struct Kept {
-    /// The senders whose mail counts (`teaches`), each with when it came.
+    /// The senders whose mail counts (`teaches`), each with when the server took it in.
     pub heard: Vec<(String, i64)>,
     /// Everyone the user wrote to, each once, in lowercase.
     pub wrote: Vec<String>,
@@ -1051,7 +1142,8 @@ pub fn kept(
             taken += page.rows.len();
             for row in &page.rows {
                 if !sent && teaches(&row.sender_address, row.authenticity) {
-                    heard.push((row.sender_address.clone(), row.timestamp_ms));
+                    // When the server took it in: the message's own date is the sender's.
+                    heard.extend(row.arrived_ms.map(|at| (row.sender_address.clone(), at)));
                 }
                 if sent || row.labels.iter().any(|l| l == "SENT") {
                     let to = row.cast.recipients.iter();
@@ -1195,6 +1287,9 @@ fn verdict(mut signs: Vec<(Sign, Weight)>) -> Option<Verdict> {
     let level = signs.first()?.1?;
     let mut told: Vec<Sign> = Vec::with_capacity(signs.len());
     for (sign, _) in signs {
+        if told.len() >= MOST_SIGNS {
+            break;
+        }
         if !told.contains(&sign) {
             told.push(sign);
         }
@@ -1236,6 +1331,9 @@ impl<'a> Named<'a> {
         if self.label == known.label {
             return sign(|domain, like| Sign::OtherEnding { domain, like });
         }
+        if own_words(&self.label, &known.label) {
+            return None;
+        }
         let length = known.length;
         let close = match length {
             n if n >= 10 => 2,
@@ -1267,7 +1365,7 @@ impl<'a> Named<'a> {
     /// one name or another by chance.
     fn disguised(&self, company: &Company) -> bool {
         if self.name == company.name {
-            return self.label != company.label;
+            return self.label != company.label && !own_words(&self.label, &company.label);
         }
         self.name.contains(&company.name)
             && matches!(self.resembles(company), Some(Sign::NameInDomain { .. }))
@@ -1300,6 +1398,22 @@ impl Company {
             }
         })
     }
+}
+
+/// Whether two short names are only words of their own that `skeleton` can't tell apart:
+/// plain letters, with `i` in one where the other has `l` (`mail`, `mall`).
+fn own_words(one: &str, other: &str) -> bool {
+    one != other
+        && one.len() < SHORTEST_SWAP
+        && one.len() == other.len()
+        && one
+            .bytes()
+            .chain(other.bytes())
+            .all(|b| b.is_ascii_alphabetic())
+        && one
+            .bytes()
+            .zip(other.bytes())
+            .all(|(a, b)| a == b || matches!((a, b), (b'i', b'l') | (b'l', b'i')))
 }
 
 /// What a domain adds to the company's name it holds.
@@ -1389,7 +1503,7 @@ fn lure(name: &str, company: &str) -> Lure {
             })
     };
     // An order's confirmation is no request to confirm.
-    if has(ASKS) && !rest.contains("confirmation") {
+    if has(ASKS) && !rest.contains(&skeleton("confirmation")) {
         Lure::Asks
     } else if has(OFFICIAL) {
         Lure::Official
@@ -1478,7 +1592,7 @@ fn links(message: &Input) -> Vec<Link> {
         .flat_map(|b| {
             b.spans.iter().filter_map(|s| {
                 let href = s.link.as_ref()?;
-                (href.starts_with("http://") || href.starts_with("https://")).then(|| Link {
+                on_web(href).then(|| Link {
                     text: b
                         .text
                         .get(s.range.clone())
@@ -1492,9 +1606,14 @@ fn links(message: &Input) -> Vec<Link> {
         .collect()
 }
 
+/// Whether an address is a web page's, however its scheme is written (`HTTPS://`).
+fn on_web(href: &str) -> bool {
+    url::Url::parse(href.trim()).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
 fn images<'a>(message: &'a Input) -> impl Iterator<Item = String> + 'a {
     message.blocks.iter().filter_map(|b| match &b.kind {
-        Kind::Image { src, .. } if src.starts_with("http") => Some(src.clone()),
+        Kind::Image { src, .. } if on_web(src) => Some(src.clone()),
         _ => None,
     })
 }
@@ -1521,7 +1640,7 @@ fn unwrapped(href: &str) -> Option<String> {
     url.query_pairs()
         .find(|(k, _)| k == param)
         .map(|(_, v)| v.into_owned())
-        .filter(|v| v.starts_with("http"))
+        .filter(|v| on_web(v))
         .or_else(|| Some(href.to_string()))
 }
 
@@ -1612,7 +1731,7 @@ fn skeleton(text: &str) -> String {
             'с' | 'ϲ' => 'c',
             'х' | 'χ' => 'x',
             'у' => 'y',
-            'і' | 'ı' | 'ι' | '1' | 'l' | '|' => 'l',
+            'i' | 'і' | 'ı' | 'ι' | '1' | 'l' | '|' => 'l',
             'ѕ' => 's',
             'ј' => 'j',
             'ԁ' => 'd',

@@ -103,7 +103,11 @@ impl Mail {
                 authenticity: self.authenticity,
                 signers: &self.signers,
                 enforced: self.enforced,
-                proof: self.proof,
+                // One that failed its checks had them read.
+                proof: match (self.proof, self.authenticity) {
+                    (Proof::Unread, Authenticity::Fail) => Proof::Nothing,
+                    (proof, _) => proof,
+                },
                 on_list: self.on_list,
                 subject: &self.subject,
                 html: self.html.as_deref(),
@@ -1310,4 +1314,142 @@ fn kept_mail_is_learnt_from_once_until_it_is_cleared() {
     again.learn_kept(&kept_mail);
     assert!(again == kept);
     assert!(!senders.forget().learnt_kept());
+}
+
+#[test]
+fn a_reported_sender_is_a_stranger_even_when_written_to() {
+    let mut senders = knowing(&["service@paypal.com"]);
+    senders.wrote("u@paypa1.com");
+    let mail = Mail::from("PayPal", "service@paypa1.com");
+    assert_eq!(mail.check(&senders), None);
+    senders.report("service@paypa1.com");
+    assert_eq!(level(mail.check(&senders)), Some(Level::Strong));
+}
+
+#[test]
+fn a_look_alike_never_makes_the_company_it_copies_look_like_one() {
+    let mut senders = knowing(&["service@paypal.com"]);
+    for day in [30, 40, 50] {
+        senders.heard("service@paypa1.com", day * DAY);
+    }
+    assert_eq!(
+        Mail::from("PayPal", "service@paypal.com").check(&senders),
+        None
+    );
+    let copy = Mail::from("PayPal", "service@paypa1.com").check(&senders);
+    assert_eq!(level(copy), Some(Level::Strong));
+}
+
+#[test]
+fn trust_in_a_sender_is_not_trust_in_who_forges_them() {
+    let mut senders = Senders::default();
+    senders.trust("alerts@mybank.com");
+    let mut mail = Mail::from("My Bank", "alerts@mybank.com");
+    assert_eq!(mail.check(&senders), None);
+    mail.authenticity = Authenticity::Fail;
+    assert_eq!(mail.check(&senders), None, "p=none says little");
+    mail.enforced = true;
+    assert_eq!(level(mail.check(&senders)), Some(Level::Strong));
+}
+
+#[test]
+fn a_sender_without_an_address_is_never_trusted_or_reported() {
+    let mut senders = knowing(&["service@paypal.com"]);
+    let before = senders.clone();
+    senders.trust("");
+    senders.report(" ");
+    assert!(senders == before);
+    let mail = Mail::from("PayPal", "");
+    assert_eq!(level(mail.check(&senders)), Some(Level::Strong));
+}
+
+#[test]
+fn mail_kept_before_its_checks_were_read_is_not_called_forged() {
+    let senders = knowing(&["store@shopify.com"]);
+    let mail = Mail::from("Shopify", "billing@random-mailer.net");
+    let old = Header {
+        from: mail.from.clone(),
+        authenticity: Authenticity::Fail,
+        ..Header::default()
+    };
+    assert_eq!(check(&Input::of_header(&old, &[]), &senders), None);
+}
+
+#[test]
+fn a_links_scheme_is_read_however_it_is_written() {
+    let senders = knowing(&["service@paypal.com"]);
+    for href in ["https://paypa1.com/x", "HTTPS://paypa1.com/x"] {
+        let mail = Mail::from("Service", "x@new-shop.com").link("Continue", href);
+        assert_eq!(level(mail.check(&senders)), Some(Level::Strong), "{href}");
+    }
+}
+
+#[test]
+fn an_i_written_as_another_letter_is_a_disguise() {
+    let senders = knowing(&["x@microsoft.com", "x@mail.ru"]);
+    for domain in ["m1crosoft.com", "mlcrosoft.com", "xn--mcrosoft-thh.com"] {
+        let mail = Mail::from("Account Team", &format!("x@{domain}"));
+        assert_eq!(level(mail.check(&senders)), Some(Level::Strong), "{domain}");
+    }
+    // Two short words, each a company's own name.
+    assert_eq!(Mail::from("Mall", "hi@mall.cz").check(&senders), None);
+}
+
+#[test]
+fn clearing_kept_mail_forgets_who_was_written_to() {
+    let mut senders = knowing(&["x@acme.com"]);
+    senders.wrote("pal@gmail.com");
+    senders.wrote("ana@globex.com");
+    senders.trust("x@trusted.com");
+    senders.report("x@reported.com");
+    let mut kept = Senders::default();
+    kept.trust("x@trusted.com");
+    kept.report("x@reported.com");
+    assert!(senders.forget() == kept);
+}
+
+#[test]
+fn what_was_learnt_before_the_store_opened_joins_what_it_kept() {
+    let mut kept = knowing(&["x@acme.com"]);
+    kept.report("x@initech.com");
+    let mut early = Senders::default();
+    assert!(early.is_empty());
+    early.heard("x@acme.com", 30 * DAY);
+    early.wrote("ana@globex.com");
+    early.wrote("pal@gmail.com");
+    early.trust("x@initech.com");
+    assert!(!early.is_empty());
+    kept.merge(&early);
+    assert_eq!(kept.domains["acme.com"].count, 4);
+    assert!(kept.known("acme.com") && kept.known("globex.com"));
+    assert!(kept.wrote_personal.contains("pal@gmail.com"));
+    assert!(kept.trusts("x@initech.com", Some("initech.com")) && kept.reported.is_empty());
+    let once = kept.clone();
+    kept.merge(&early);
+    assert!(kept == once, "the same again changes nothing");
+}
+
+/// A sheet of made-up properties on every element once took minutes.
+#[test]
+fn a_crafted_page_is_read_in_no_time() {
+    let made_up: String = (0..30_000).map(|n| format!("a{n}:1;")).collect();
+    let html = format!(
+        "<style>p{{color:red;{made_up}}}</style>{}",
+        "<p>x".repeat(60_000)
+    );
+    let started = std::time::Instant::now();
+    super::page::read(&html);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
+
+#[test]
+fn a_message_of_endless_sites_tells_a_few() {
+    let mut mail = Mail::from("Service", "x@new-shop.com").file("invoice.pdf.exe");
+    for n in 0..20_000 {
+        mail = mail.link("www.acme.com", &format!("https://site{n}.com/"));
+    }
+    let started = std::time::Instant::now();
+    let verdict = mail.check(&knowing(&["x@globex.com"])).unwrap();
+    assert!(verdict.signs.len() <= MOST_SIGNS);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }

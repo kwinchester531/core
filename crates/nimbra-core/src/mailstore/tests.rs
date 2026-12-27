@@ -544,6 +544,7 @@ fn kept_mail_tells_who_wrote_and_who_was_written_to() {
         };
         thread.sender_address = from.into();
         thread.authenticity = authenticity;
+        thread.arrived_ms = Some(thread.timestamp_ms);
         thread.people = vec![mail::Met {
             from: person(from),
             to: vec![person(to)],

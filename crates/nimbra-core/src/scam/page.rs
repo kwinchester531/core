@@ -3,8 +3,11 @@
 //! and only the styles that hide text are read (`rich` draws the message, from less).
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use scraper::{ElementRef, Html, Node};
+
+use super::on_web;
 
 /// The most HTML read, and the most elements, style sheets and rules in it.
 const MOST_BYTES: usize = 1_000_000;
@@ -52,7 +55,34 @@ struct Look {
     paper: Option<Rgb>,
 }
 
-type Styles = HashMap<String, String>;
+/// The properties read here: the rest is left out, so that what a sheet sets on every
+/// element stays small however much the sender wrote in it.
+const PROPERTIES: &[&str] = &[
+    "background",
+    "background-color",
+    "background-image",
+    "border-radius",
+    "color",
+    "display",
+    "font-size",
+    "height",
+    "left",
+    "max-height",
+    "max-width",
+    "mso-hide",
+    "opacity",
+    "overflow",
+    "padding",
+    "position",
+    "text-indent",
+    "top",
+    "visibility",
+    "width",
+];
+/// The most of a property's value kept.
+const MOST_VALUE_BYTES: usize = 200;
+
+type Styles = HashMap<&'static str, Rc<str>>;
 
 enum Step<'a> {
     Text(&'a str, bool),
@@ -169,11 +199,6 @@ fn clickable(link: &PageLink) -> bool {
     link.pictured || !link.text.trim().is_empty()
 }
 
-fn on_web(address: &str) -> bool {
-    let address = address.trim().to_ascii_lowercase();
-    address.starts_with("https://") || address.starts_with("http://")
-}
-
 /// The words of three letters and more, in lowercase.
 fn long_words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric())
@@ -193,7 +218,7 @@ fn unreadable(look: &Look) -> bool {
 
 fn look(element: ElementRef, styles: &Styles, outer: &Look) -> Look {
     let value = element.value();
-    let style = |key: &str| styles.get(key).map(String::as_str);
+    let style = |key: &str| styles.get(key).map(|value| &**value);
     let mut look = outer.clone();
     let clipped = style("overflow") == Some("hidden") || style("mso-hide") == Some("all");
     let far = |key: &str| {
@@ -319,8 +344,14 @@ fn declared(css: &str, into: &mut Styles) {
         let Some((key, value)) = part.split_once(':') else {
             continue;
         };
-        let value = value.to_ascii_lowercase().replace("!important", "");
-        into.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
+        let key = key.trim();
+        let Some(key) = PROPERTIES.iter().find(|p| p.eq_ignore_ascii_case(key)) else {
+            continue;
+        };
+        let value = crate::mail::prefix(value.trim(), MOST_VALUE_BYTES)
+            .to_ascii_lowercase()
+            .replace("!important", "");
+        into.insert(key, value.trim().into());
     }
 }
 
@@ -337,7 +368,7 @@ fn styles(element: ElementRef, sheet: &HashMap<String, Styles>) -> Styles {
         let id = value.id().map(|id| format!("#{}", id.to_ascii_lowercase()));
         for key in std::iter::once(name.to_string()).chain(classes).chain(id) {
             if let Some(styles) = sheet.get(&key) {
-                found.extend(styles.iter().map(|(k, v)| (k.clone(), v.clone())));
+                found.extend(styles.iter().map(|(k, v)| (*k, v.clone())));
             }
         }
     }
@@ -383,6 +414,8 @@ fn sheet(document: &Html) -> HashMap<String, Styles> {
             if selectors.starts_with('@') || !READ.iter().any(|key| body.contains(key)) {
                 continue;
             }
+            let mut set = Styles::new();
+            declared(body, &mut set);
             for selector in selectors.split(',').map(str::trim) {
                 let simple = !selector.is_empty()
                     && selector
@@ -390,10 +423,8 @@ fn sheet(document: &Html) -> HashMap<String, Styles> {
                         .all(|c| c.is_alphanumeric() || matches!(c, '.' | '#' | '-' | '_'));
                 if simple && rules < MOST_RULES {
                     rules += 1;
-                    declared(
-                        body,
-                        sheet.entry(selector.to_ascii_lowercase()).or_default(),
-                    );
+                    let styles = sheet.entry(selector.to_ascii_lowercase()).or_default();
+                    styles.extend(set.iter().map(|(k, v)| (*k, v.clone())));
                 }
             }
         }

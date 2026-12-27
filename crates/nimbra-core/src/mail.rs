@@ -3123,8 +3123,9 @@ pub trait Provider: Send + Sync {
     /// checks no longer warn about it: kept by `contacts::Learning`.
     fn trust_sender(&self, _address: &str) {}
     /// Notes a sender reported as phishing, so its domain never counts as familiar: kept by
-    /// `contacts::Learning`.
-    fn report_sender(&self, _address: &str) {}
+    /// `contacts::Learning`. Not when the message failed its checks (`authenticity`): the
+    /// domain it names is then the one it was forged for, not who sent it.
+    fn report_sender(&self, _address: &str, _authenticity: Authenticity) {}
     /// Takes that back, as their message was moved out of Spam: kept by
     /// `contacts::Learning`.
     fn unreport_sender(&self, _address: &str) {}
@@ -3592,6 +3593,16 @@ impl Receiver {
         }
     }
 
+    /// Whether this is Microsoft, the one provider that writes `compauth`.
+    fn is_microsoft(&self) -> bool {
+        match self {
+            Receiver::Imap(host) => {
+                organisation(host).is_some_and(|host| provider_ids(&host).without_id)
+            }
+            Receiver::Gmail | Receiver::Nobody => false,
+        }
+    }
+
     /// Whether this provider writes each result in a header of its own (`ProviderIds::split`).
     fn splits(&self) -> bool {
         match self {
@@ -3726,11 +3737,13 @@ fn methods(results: &str) -> impl Iterator<Item = &str> {
     let skip = usize::from(authserv_id(results).is_some() || !results.contains('='));
     let mut methods = Vec::new();
     let mut start = 0;
-    for (at, _) in results.match_indices(';') {
+    let mut ends = results.match_indices(';').map(|(at, _)| at).peekable();
+    while let Some(at) = ends.next() {
         // A comment may hold a `;` of its own (`dkim=pass (2048-bit key; unprotected)`):
         // one ends a method only when another follows. Told by that rather than by the
         // parentheses, which a sender can put in an address the provider repeats.
-        if verdict(&results[at + 1..]).is_some() {
+        let next = ends.peek().copied().unwrap_or(results.len());
+        if verdict(&results[at + 1..next]).is_some() {
             methods.push(&results[start..at]);
             start = at + 1;
         }
@@ -3762,7 +3775,7 @@ pub fn authenticity(results: &str, from_address: &str, receiver: &Receiver) -> A
         }
         header_from(&method).is_none_or(|domain| same_sender(&domain, &from))
     });
-    if failed && !vouched(results) {
+    if failed && !vouched(results, receiver) {
         Authenticity::Fail
     } else {
         Authenticity::Unknown
@@ -3886,9 +3899,11 @@ fn same_sender(named: &str, from: &str) -> bool {
 }
 
 /// Whether Microsoft's own verdict on the sender, over all the checks, is that it is
-/// genuine (`compauth=pass`): it says so of honest mail whose DMARC forwarding broke.
-fn vouched(results: &str) -> bool {
-    methods(results).any(|method| verdict(method).as_deref() == Some("compauth=pass"))
+/// genuine (`compauth=pass`): it says so of honest mail whose DMARC forwarding broke. From
+/// any other provider it says nothing: it could only be the sender's own words, repeated.
+fn vouched(results: &str, receiver: &Receiver) -> bool {
+    receiver.is_microsoft()
+        && methods(results).any(|method| verdict(method).as_deref() == Some("compauth=pass"))
 }
 
 /// How far the user's provider proves where a message came from.
@@ -3946,7 +3961,8 @@ pub fn proof(results: &str, from_address: &str, receiver: &Receiver) -> Proof {
             .any(|name| Some(name) == customer.as_deref())
     };
     let (mut checked, mut passed) = (false, false);
-    let mut theirs = vouched(results) || dmarc_domain(results, from_address, receiver).is_some();
+    let mut theirs =
+        vouched(results, receiver) || dmarc_domain(results, from_address, receiver).is_some();
     for method in methods(results) {
         let Some(result) = verdict(method) else {
             continue;
@@ -3992,9 +4008,13 @@ pub fn signers(results: &str, receiver: &Receiver) -> Vec<String> {
         .filter_map(|method| {
             method
                 .split_whitespace()
-                .find_map(|word| word.strip_prefix("header.d="))
+                // Gmail names the signer by its identity alone (`header.i=@shop.com`).
+                .find_map(|word| {
+                    word.strip_prefix("header.d=")
+                        .or(word.strip_prefix("header.i="))
+                })
                 .map(|domain| domain.trim_matches(|c| c == '"' || c == ';'))
-                .and_then(organisation)
+                .and_then(|domain| organisation(domain.rsplit('@').next().unwrap_or(domain)))
         })
         .collect();
     found.sort();
@@ -4635,6 +4655,38 @@ mod tests {
             Authenticity::Fail
         );
         assert_eq!(proof(&forged, "hi@shop.com", office), Proof::Nothing);
+    }
+
+    #[test]
+    fn microsofts_verdict_counts_only_from_microsoft() {
+        // The sender's own address, which the provider repeats.
+        let results = r#"mx.google.com; spf=pass smtp.mailfrom=";compauth=pass("@evil.com; dmarc=fail (p=REJECT dis=REJECT) header.from=shop.com"#;
+        let gmail = &Receiver::Gmail;
+        assert_eq!(
+            authenticity(results, "hi@shop.com", gmail),
+            Authenticity::Fail
+        );
+        assert_ne!(proof(results, "hi@shop.com", gmail), Proof::Sender);
+    }
+
+    #[test]
+    fn gmail_names_who_signed_by_their_identity() {
+        let results = "mx.google.com; dkim=pass header.i=@mail.shop.com header.s=a header.b=x; dkim=pass header.i=@amazonses.com header.s=b; dkim=fail header.i=@evil.com; spf=pass smtp.mailfrom=b@shop.com";
+        assert_eq!(
+            signers(results, &Receiver::Gmail),
+            ["amazonses.com", "shop.com"]
+        );
+    }
+
+    #[test]
+    fn a_wall_of_semicolons_is_read_in_no_time() {
+        let results = format!("mx.google.com; {}", ";".repeat(400_000));
+        let started = std::time::Instant::now();
+        assert_eq!(
+            proof(&results, "hi@shop.com", &Receiver::Gmail),
+            Proof::Unread
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

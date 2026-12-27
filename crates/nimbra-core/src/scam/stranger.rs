@@ -69,7 +69,7 @@ impl<'a> Facts<'a> {
             .links
             .iter()
             .filter_map(|link| unwrapped(&link.href))
-            .filter(|href| href.starts_with("http"))
+            .filter(|href| super::on_web(href))
             .collect();
         hrefs.sort();
         hrefs.dedup();
