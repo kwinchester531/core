@@ -1055,7 +1055,8 @@ impl Engine {
     /// read) is put away. `SyncResult::notify` is false for an account muted on its own
     /// (`mute_account`) or in a muted Space, and for one turned off. For an account that
     /// notifies only about important mail (`set_important_only`), only that is named and
-    /// counted. With `Preferences::deduplicate_mail` on, an email that another account's
+    /// counted. Mail with a muted label (`Settings::muted_labels`) is neither, in the inbox
+    /// too. With `Preferences::deduplicate_mail` on, an email that another account's
     /// notification named, or that was read there, is not named again. Mail that waits in the
     /// Screener (`set_screener`) is not named nor counted. Network.
     pub fn check_for_changes(
@@ -1066,9 +1067,12 @@ impl Engine {
         let open = self.connect(&account_id)?;
         let preferences = self.preferences();
         // As the Mac: silent for a muted account or Space, and for one turned off.
-        let notify = {
+        let (notify, muted) = {
             let settings = locked(&self.settings);
-            settings.notifies_account(&account_id) && !settings.is_off(&account_id)
+            (
+                settings.notifies_account(&account_id) && !settings.is_off(&account_id),
+                settings.muted_labels_of(&account_id),
+            )
         };
         let notify_filed = notify && preferences.notify_all_folders;
         let only = self.notifies_only(&account_id);
@@ -1108,12 +1112,18 @@ impl Engine {
                 };
                 let news = if notify_filed {
                     let all = inbox.iter().chain(&filed).cloned().collect();
-                    new_important_mail(&*open.client, Some(&open.store), all, only)
+                    new_important_mail(&*open.client, Some(&open.store), all, only, &muted)
                 } else {
                     if !filed.is_empty() {
                         blocking::screen(&*open.client, &open.store, filed);
                     }
-                    new_important_mail(&*open.client, Some(&open.store), inbox.clone(), only)
+                    new_important_mail(
+                        &*open.client,
+                        Some(&open.store),
+                        inbox.clone(),
+                        only,
+                        &muted,
+                    )
                 };
                 let news = if notify {
                     self.told_once(&account_id, news)
