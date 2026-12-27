@@ -1200,9 +1200,9 @@ pub struct Kept {
 
 /// What the account's history of senders learns from mail already on the device
 /// (`Senders::learn_kept`): from the conversations `db` keeps in `views`, who genuine mail
-/// came from, and who those the user wrote in went to (one of `own` among their senders, so
-/// the recipients are those of the user's latest message); from Sent, who it went to. At
-/// most `most` conversations a view, each view read once. Blocking (disk).
+/// came from, and who the user's latest message in each went to (one in Sent: anyone can
+/// write the user's address in From); from Sent, who it went to. At most `most`
+/// conversations a view, each view read once. Blocking (disk).
 pub fn kept(
     db: &crate::mailstore::MailStore,
     own: &[String],
@@ -1223,7 +1223,7 @@ pub fn kept(
                 if !sent && teaches(&row.sender_address, row.authenticity) {
                     heard.push((row.sender_address.clone(), row.timestamp_ms));
                 }
-                if sent || row.cast.senders.iter().any(|p| mine(&p.address)) {
+                if sent || row.labels.iter().any(|l| l == "SENT") {
                     let to = row.cast.recipients.iter();
                     wrote.extend(to.map(|p| p.address.trim().to_lowercase()));
                 }
