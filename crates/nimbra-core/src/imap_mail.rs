@@ -19786,6 +19786,100 @@ mod live {
         assert!(c.people_page(true, Some("not a uid")).is_err());
     }
 
+    /// Clean up lists a newsletter, and neither a shop's receipts, a friend's newsletter
+    /// (written to in Sent), a person, nor a one-off; a list's mail is a notification.
+    #[test]
+    #[ignore]
+    fn live_cleanup_lists_bulk_senders_and_keeps_the_rest() {
+        struct Nobody;
+        impl crate::sorting::Knows for Nobody {
+            fn is_me(&self, _: &str) -> bool {
+                false
+            }
+            fn wrote_to(&self, _: &str) -> bool {
+                false
+            }
+            fn chosen(&self, _: &str) -> Option<crate::sorting::Category> {
+                None
+            }
+        }
+        let user = format!("cl{}@example.org", std::process::id());
+        let c = client(&user);
+        let from = |from: &str, id: &str, subject: &str, extra: &str| {
+            format!(
+                "From: {from}\r\nTo: {user}\r\nSubject: {subject}\r\n\
+                 Date: Mon, 23 Nov 2026 10:00:00 +0000\r\nMessage-ID: <{id}@x>\r\n{extra}\
+                 MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nHi\r\n"
+            )
+        };
+        let bulk = "List-Unsubscribe: <https://shop.example/u>\r\n\
+                    List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n";
+        for i in 0..3 {
+            let raw = from(
+                "Bramble <news@bramble-outdoor.com>",
+                &format!("n{i}"),
+                "40% off",
+                bulk,
+            );
+            put(&c, "INBOX", &raw, i == 0);
+        }
+        for i in 0..2 {
+            let raw = from(
+                "Bramble <orders@bramble-outdoor.com>",
+                &format!("o{i}"),
+                "Your order has shipped",
+                "",
+            );
+            put(&c, "INBOX", &raw, true);
+            let raw = from(
+                "Kim <kim@friend-news.com>",
+                &format!("f{i}"),
+                "My weekly letter",
+                bulk,
+            );
+            put(&c, "INBOX", &raw, false);
+            let raw = from("Pat <pat@work-place.com>", &format!("p{i}"), "Lunch?", "");
+            put(&c, "INBOX", &raw, false);
+            let raw = from(
+                "Repo <notifications@code-host.com>",
+                &format!("g{i}"),
+                "[repo] Issue",
+                "List-Id: repo <repo.code-host.com>\r\nList-Unsubscribe: <https://code-host.com/u>\r\n",
+            );
+            put(&c, "INBOX", &raw, false);
+        }
+        put(
+            &c,
+            "INBOX",
+            &from("Once <once@one-off.com>", "x", "Sale", bulk),
+            false,
+        );
+        let sent = format!(
+            "From: {user}\r\nTo: Kim <kim@friend-news.com>\r\nSubject: Re: letter\r\n\
+             Date: Mon, 23 Nov 2026 11:00:00 +0000\r\nMessage-ID: <s1@x>\r\n\r\nThanks\r\n"
+        );
+        put(&c, "Sent", &sent, true);
+
+        let now = 1_800_000_000_000;
+        let report = crate::cleanup::scan(&c, &Nobody, now, &|_| {}).unwrap();
+        let find = |name: &str| report.senders.iter().find(|s| s.name == name).unwrap();
+        let bramble = find("Bramble");
+        assert_eq!(bramble.addresses.len(), 2);
+        assert_eq!(bramble.group, Some(crate::cleanup::Group::SometimesRead));
+        assert_eq!(bramble.leave, crate::cleanup::Leave::OneClick);
+        assert_eq!(bramble.threads.len(), 3);
+        assert_eq!(bramble.protected, 2);
+        assert_eq!(find("Kim").skipped, Some(crate::cleanup::Skipped::WroteTo));
+        assert_eq!(find("Pat").skipped, Some(crate::cleanup::Skipped::NotBulk));
+        assert_eq!(find("Once").skipped, Some(crate::cleanup::Skipped::Few));
+        assert_eq!(
+            find("Repo").group,
+            Some(crate::cleanup::Group::Notifications)
+        );
+        assert_eq!(report.written_to, 1);
+        assert_eq!(report.inbox, 12);
+    }
+
     /// A message opens while the connection is busy (a look at every folder can hold it
     /// for seconds): on the reader connection, without waiting.
     #[test]
