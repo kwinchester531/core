@@ -1388,16 +1388,19 @@ fn a_company_is_known_as_soon_as_it_is_learnt_and_no_longer_once_reported() {
 fn kept_mail_is_learnt_from_once_until_it_is_cleared() {
     let mut senders = Senders::default();
     assert!(!senders.learnt_kept());
-    let heard: Vec<_> = [0, 10, 20]
-        .map(|day| ("mail@acme.com".to_string(), day * DAY))
-        .into();
-    senders.learn_kept(&heard, &["ana@globex.com".to_string()]);
+    let kept_mail = Kept {
+        heard: [0, 10, 20]
+            .map(|day| ("mail@acme.com".to_string(), day * DAY))
+            .into(),
+        wrote: vec!["ana@globex.com".to_string()],
+    };
+    senders.learn_kept(&kept_mail);
     assert!(senders.known("acme.com") && senders.known("globex.com"));
     let kept: Senders = serde_json::from_str(&serde_json::to_string(&senders).unwrap()).unwrap();
     assert!(kept.learnt_kept() && kept == senders);
     // Learnt already: the same again changes nothing.
     let mut again = kept.clone();
-    again.learn_kept(&heard, &[]);
+    again.learn_kept(&kept_mail);
     assert!(again == kept);
     assert!(!senders.forget().learnt_kept());
 }

@@ -318,14 +318,13 @@ impl Senders {
         changed
     }
 
-    /// Learns from the mail kept on the device before senders were: genuine mail heard from
-    /// each address, at its time (`kept_senders`), and who the user wrote to
-    /// (`kept_recipients`). Mail kept from then on is learnt from as it comes.
-    pub fn learn_kept(&mut self, heard: &[(String, i64)], wrote: &[String]) {
-        for (address, at) in heard {
+    /// Learns from the mail kept on the device before senders were (`kept`). Mail kept from
+    /// then on is learnt from as it comes.
+    pub fn learn_kept(&mut self, kept: &Kept) {
+        for (address, at) in &kept.heard {
             self.heard(address, *at);
         }
-        for address in wrote {
+        for address in &kept.wrote {
             self.wrote(address);
         }
         self.learnt_kept = true;
@@ -1190,48 +1189,29 @@ pub fn teaches(address: &str, authenticity: Authenticity) -> bool {
     }
 }
 
-/// The senders of the conversations `db` keeps in `views` whose mail counts (`teaches`), with
-/// when: what the account's history of genuine senders learns from mail already on the
-/// device (`Senders::heard`). At most `most` conversations of each view. Blocking (disk).
-pub fn kept_senders(
-    db: &crate::mailstore::MailStore,
-    views: &[crate::mail::View],
-    most: usize,
-) -> anyhow::Result<Vec<(String, i64)>> {
-    let mut found = Vec::new();
-    for view in views {
-        let mut cursor: Option<String> = None;
-        let mut taken = 0;
-        loop {
-            let page = db.page(*view, None, cursor.as_deref(), 500)?;
-            taken += page.rows.len();
-            found.extend(
-                page.rows
-                    .iter()
-                    .filter(|r| teaches(&r.sender_address, r.authenticity))
-                    .map(|r| (r.sender_address.clone(), r.timestamp_ms)),
-            );
-            cursor = page.cursor;
-            if cursor.is_none() || page.at_edge || page.rows.is_empty() || taken >= most {
-                break;
-            }
-        }
-    }
-    Ok(found)
+/// What the mail kept on a device tells of the people in it (`kept`).
+#[derive(Debug, Default)]
+pub struct Kept {
+    /// The senders whose mail counts (`teaches`), each with when it came.
+    pub heard: Vec<(String, i64)>,
+    /// Everyone the user wrote to, each once, in lowercase.
+    pub wrote: Vec<String>,
 }
 
-/// Everyone the user wrote to, learnt from mail already on the device (`Senders::wrote`):
-/// who the conversations `db` keeps in Sent went to, and in `views` those of conversations
-/// the user wrote in (one of `own` among their senders, so the recipients are those of the
-/// user's latest message). At most `most` conversations a view. Blocking (disk).
-pub fn kept_recipients(
+/// What the account's history of senders learns from mail already on the device
+/// (`Senders::learn_kept`): from the conversations `db` keeps in `views`, who genuine mail
+/// came from, and who those the user wrote in went to (one of `own` among their senders, so
+/// the recipients are those of the user's latest message); from Sent, who it went to. At
+/// most `most` conversations a view, each view read once. Blocking (disk).
+pub fn kept(
     db: &crate::mailstore::MailStore,
     own: &[String],
     views: &[crate::mail::View],
     most: usize,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<Kept> {
     let mine = |address: &str| own.iter().any(|o| o.eq_ignore_ascii_case(address.trim()));
-    let mut found = Vec::new();
+    let mut heard = Vec::new();
+    let mut wrote = HashSet::new();
     for view in std::iter::once(&crate::mail::View::Sent).chain(views) {
         let sent = *view == crate::mail::View::Sent;
         let mut cursor: Option<String> = None;
@@ -1240,13 +1220,12 @@ pub fn kept_recipients(
             let page = db.page(*view, None, cursor.as_deref(), 500)?;
             taken += page.rows.len();
             for row in &page.rows {
+                if !sent && teaches(&row.sender_address, row.authenticity) {
+                    heard.push((row.sender_address.clone(), row.timestamp_ms));
+                }
                 if sent || row.cast.senders.iter().any(|p| mine(&p.address)) {
-                    found.extend(
-                        row.cast
-                            .recipients
-                            .iter()
-                            .map(|p| p.address.trim().to_lowercase()),
-                    );
+                    let to = row.cast.recipients.iter();
+                    wrote.extend(to.map(|p| p.address.trim().to_lowercase()));
                 }
             }
             cursor = page.cursor;
@@ -1255,10 +1234,12 @@ pub fn kept_recipients(
             }
         }
     }
-    found.sort();
-    found.dedup();
-    found.retain(|a| a.contains('@') && !mine(a));
-    Ok(found)
+    let mut wrote: Vec<_> = wrote
+        .into_iter()
+        .filter(|a| a.contains('@') && !mine(a))
+        .collect();
+    wrote.sort();
+    Ok(Kept { heard, wrote })
 }
 
 /// Whether a sender's name (`words`, as `plain_words` gives them) is a company's, `name` (a

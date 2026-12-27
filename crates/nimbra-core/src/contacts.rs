@@ -658,9 +658,9 @@ impl Contacts {
     }
 
     /// Learns from mail kept before senders were (`scam::Senders::learn_kept`).
-    pub fn learn_kept(&self, heard: &[(String, i64)], wrote: &[String]) {
+    pub fn learn_kept(&self, kept: &crate::scam::Kept) {
         let mut state = self.state.lock().unwrap();
-        state.book.senders.learn_kept(heard, wrote);
+        state.book.senders.learn_kept(kept);
         Self::save(&mut state);
     }
 
@@ -914,8 +914,8 @@ impl<P: Provider> Provider for Learning<P> {
     fn report_sender(&self, address: &str) {
         self.contacts.report_sender(address);
     }
-    fn learn_kept(&self, heard: &[(String, i64)], wrote: &[String]) {
-        self.contacts.learn_kept(heard, wrote);
+    fn learn_kept(&self, kept: &crate::scam::Kept) {
+        self.contacts.learn_kept(kept);
     }
     fn choose_category(&self, address: &str, category: Option<crate::sorting::Category>) {
         self.contacts.choose(address, category);
