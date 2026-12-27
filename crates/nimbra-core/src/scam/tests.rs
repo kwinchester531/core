@@ -1360,3 +1360,44 @@ fn a_look_alike_link_in_an_older_quoted_message_is_not_the_senders() {
     reply.blocks[0].quote = 1;
     assert_eq!(reply.check(&Senders::default()), None);
 }
+
+#[test]
+fn a_company_is_known_as_soon_as_it_is_learnt_and_no_longer_once_reported() {
+    let mut senders = Senders::default();
+    let orgs = |senders: &Senders| {
+        let mut orgs: Vec<_> = senders.companies().iter().map(|c| c.org.clone()).collect();
+        orgs.sort();
+        orgs
+    };
+    assert!(orgs(&senders).is_empty());
+    for day in [0, 10, 20] {
+        senders.heard("mail@acme.com", day * DAY);
+    }
+    assert_eq!(orgs(&senders), ["acme.com"]);
+    senders.wrote("ana@globex.com");
+    senders.set_own(&["me@initech.com".into()]);
+    assert_eq!(orgs(&senders), ["acme.com", "globex.com", "initech.com"]);
+    let was = senders.estrange("mail@acme.com");
+    assert_eq!(orgs(&senders), ["globex.com", "initech.com"]);
+    senders.restore(was);
+    senders.report("mail@acme.com");
+    assert_eq!(orgs(&senders), ["globex.com", "initech.com"]);
+}
+
+#[test]
+fn kept_mail_is_learnt_from_once_until_it_is_cleared() {
+    let mut senders = Senders::default();
+    assert!(!senders.learnt_kept());
+    let heard: Vec<_> = [0, 10, 20]
+        .map(|day| ("mail@acme.com".to_string(), day * DAY))
+        .into();
+    senders.learn_kept(&heard, &["ana@globex.com".to_string()]);
+    assert!(senders.known("acme.com") && senders.known("globex.com"));
+    let kept: Senders = serde_json::from_str(&serde_json::to_string(&senders).unwrap()).unwrap();
+    assert!(kept.learnt_kept() && kept == senders);
+    // Learnt already: the same again changes nothing.
+    let mut again = kept.clone();
+    again.learn_kept(&heard, &[]);
+    assert!(again == kept);
+    assert!(!senders.forget().learnt_kept());
+}

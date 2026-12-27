@@ -18,6 +18,7 @@ mod page;
 mod stranger;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -142,7 +143,7 @@ pub struct Verdict {
 }
 
 /// What the user's own mail says of a domain.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Seen {
     /// The latest days (since the epoch) genuine mail came from it, newest first: enough to
     /// count each day once.
@@ -218,6 +219,9 @@ pub struct Senders {
     /// address, not the domain, is who writes.
     #[serde(default)]
     mailboxes: HashMap<String, Seen>,
+    /// The mail kept before senders were has been learnt from (`learn_kept`).
+    #[serde(default)]
+    learnt_kept: bool,
     /// The user's own organisational domains (not personal providers).
     #[serde(default, skip)]
     own: Vec<String>,
@@ -234,6 +238,10 @@ pub struct Senders {
     /// Every address the user wrote to.
     #[serde(default, skip)]
     wrote_to: HashSet<String>,
+    /// `companies`, once asked for: thousands, which every row of a list is checked against.
+    /// Emptied (`changed`) when the domains they come from change.
+    #[serde(skip)]
+    companies: OnceLock<Vec<Company>>,
 }
 
 /// What `Senders::estrange` took.
@@ -246,12 +254,29 @@ struct Estranged {
     people: Vec<(String, String)>,
 }
 
+/// Whether they know the same, so that a check says the same with either.
+impl PartialEq for Senders {
+    fn eq(&self, other: &Self) -> bool {
+        self.domains == other.domains
+            && self.trusted == other.trusted
+            && self.reported == other.reported
+            && self.wrote_personal == other.wrote_personal
+            && self.mailboxes == other.mailboxes
+            && self.own == other.own
+            && self.addresses == other.addresses
+            && self.provider == other.provider
+            && self.people == other.people
+            && self.wrote_to == other.wrote_to
+    }
+}
+
 impl Senders {
     /// Notes genuine mail from `address` (DMARC passed for its domain) at `at_ms`.
     pub fn heard(&mut self, address: &str, at_ms: i64) -> bool {
         let Some(org) = org_of(address) else {
             return false;
         };
+        self.changed();
         let day = at_ms.div_euclid(DAY_MS);
         if is_personal(&org) {
             // At a personal provider the address is the sender, not the domain.
@@ -286,10 +311,29 @@ impl Senders {
             return self.wrote_personal.len() < MOST_DOMAINS
                 && self.wrote_personal.insert(address.trim().to_lowercase());
         }
+        self.changed();
         let seen = self.domains.entry(org).or_default();
         let changed = !seen.wrote;
         seen.wrote = true;
         changed
+    }
+
+    /// Learns from the mail kept on the device before senders were: genuine mail heard from
+    /// each address, at its time (`kept_senders`), and who the user wrote to
+    /// (`kept_recipients`). Mail kept from then on is learnt from as it comes.
+    pub fn learn_kept(&mut self, heard: &[(String, i64)], wrote: &[String]) {
+        for (address, at) in heard {
+            self.heard(address, *at);
+        }
+        for address in wrote {
+            self.wrote(address);
+        }
+        self.learnt_kept = true;
+    }
+
+    /// Whether `learn_kept` was done: going through the mail kept again would teach nothing.
+    pub fn learnt_kept(&self) -> bool {
+        self.learnt_kept
     }
 
     /// Trusts `address`'s domain, or the address itself at a personal mail provider.
@@ -316,6 +360,7 @@ impl Senders {
             if self.domains.get(&org).is_some_and(|seen| seen.wrote) {
                 return;
             }
+            self.changed();
             self.domains.remove(&org);
             if !self.reported.contains(&org) {
                 self.reported.push(org);
@@ -342,6 +387,7 @@ impl Senders {
             .map(|address| address.trim().to_lowercase())
             .filter(|address| address.contains('@'))
             .collect();
+        self.changed();
         let orgs: Vec<String> = addresses.iter().filter_map(|a| org_of(a)).collect();
         (self.provider, self.own) = orgs.into_iter().partition(|org| is_personal(org));
     }
@@ -387,6 +433,7 @@ impl Senders {
     /// Forgets all that `address` and its domain have earned, giving it back for `restore`:
     /// what the checks would say were this the first the user heard of them (`report`).
     fn estrange(&mut self, address: &str) -> Estranged {
+        self.changed();
         let address = address.trim().to_lowercase();
         let org = org_of(&address).filter(|org| !is_personal(org));
         let mine = |entry: &String| *entry == address || Some(entry) == org.as_ref();
@@ -409,6 +456,7 @@ impl Senders {
     }
 
     fn restore(&mut self, was: Estranged) {
+        self.changed();
         self.domains.extend(was.domain);
         self.mailboxes.extend(was.mailbox);
         self.wrote_personal.extend(was.wrote_personal);
@@ -418,18 +466,22 @@ impl Senders {
     }
 
     /// The companies a sender may pass for: the user's own, their mail provider's, and the
-    /// domains they know.
-    fn known_orgs(&self) -> impl Iterator<Item = &str> {
-        self.own
-            .iter()
-            .chain(&self.provider)
-            .map(String::as_str)
-            .chain(
-                self.domains
-                    .iter()
-                    .filter(|(_, seen)| seen.known())
-                    .map(|(org, _)| org.as_str()),
-            )
+    /// domains they know. Worked out the first time after a change.
+    fn companies(&self) -> &[Company] {
+        self.companies.get_or_init(|| {
+            let known = self.domains.iter().filter(|(_, seen)| seen.known());
+            self.own
+                .iter()
+                .chain(&self.provider)
+                .chain(known.map(|(org, _)| org))
+                .filter_map(|org| Company::of(org))
+                .collect()
+        })
+    }
+
+    /// The domains, or the user's own, are about to change.
+    fn changed(&mut self) {
+        self.companies = OnceLock::new();
     }
 }
 
@@ -709,12 +761,8 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
             && !is_personal(org)
             && opened.iter().chain(&pictured).any(|l| l == org)
     };
-    // Worked out once, as the user may know thousands; empty for a sender they write to,
-    // who passes for no one.
-    let mut known: Vec<Company> = Vec::new();
-    if !cleared {
-        known.extend(senders.known_orgs().filter_map(Company::of));
-    }
+    // None for a sender they write to, who passes for no one.
+    let known: &[Company] = if cleared { &[] } else { senders.companies() };
     let name_words = words(name);
     let sender_words = plain_words(name);
     let named = |org: &str| name_words.iter().any(|w| *w == skeleton(&label(org)));
@@ -727,8 +775,8 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
         .then(|| {
             known
                 .iter()
-                .find(|c| names_company(&sender_words, &c.name) && claimable(c.org))
-                .map(|c| c.org)
+                .find(|c| names_company(&sender_words, &c.name) && claimable(&c.org))
+                .map(|c| c.org.as_str())
                 .or_else(|| {
                     opened
                         .iter()
@@ -740,7 +788,7 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
         })
         .flatten();
     if let Some(site) = &claimed {
-        let known = known.iter().any(|c| c.org == site);
+        let known = known.iter().any(|c| c.org == *site);
         let (name, site) = (name.to_string(), site.clone());
         match &from_org {
             None => signs.push((Sign::UnreadableSender { name, site }, STRONG)),
@@ -800,11 +848,11 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
     // The domain itself, against the companies the user knows. The same name in look-alike
     // letters needs nothing more; anything looser needs the message to pass for that company,
     // by its name or its pictures.
-    if let Some(site) = &claimed
-        && !known.iter().any(|c| c.org == site)
-    {
-        known.extend(Company::of(site));
-    }
+    let unknown = claimed
+        .as_deref()
+        .filter(|site| !known.iter().any(|c| c.org == *site))
+        .and_then(Company::of);
+    let known = || known.iter().chain(&unknown);
     if let (false, false, Some(org)) = (
         cleared || official(from_org.as_deref()),
         personal,
@@ -817,15 +865,13 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
             message.proof == Proof::Sender
                 && listed
                 && !opened.is_empty()
-                && opened.iter().all(|site| site == company.org)
+                && opened.iter().all(|site| *site == company.org)
         };
-        let found = known
-            .iter()
-            .filter(|company| company.org != org && !proven(company.org))
+        let found = known()
+            .filter(|company| company.org != *org && !proven(&company.org))
             .filter_map(|company| {
                 let sign = domain.resembles(company)?;
-                let shown =
-                    name_words.contains(&company.name) || pictured.iter().any(|p| p == company.org);
+                let shown = name_words.contains(&company.name) || pictured.contains(&company.org);
                 let weight = match &sign {
                     Sign::LookAlike { .. } if sends_home(company) => return None,
                     Sign::LookAlike { .. } if domain.name == company.name => STRONG,
@@ -859,9 +905,8 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
                 continue;
             }
             let site = Named::of(org);
-            if let Some(company) = known
-                .iter()
-                .find(|company| company.org != org && site.disguised(company))
+            if let Some(company) =
+                known().find(|company| company.org != *org && site.disguised(company))
             {
                 signs.push((
                     Sign::OpensLookAlike {
@@ -1357,6 +1402,7 @@ struct Named<'a> {
     label: String,
     name: String,
     length: usize,
+    letters: u64,
 }
 
 impl<'a> Named<'a> {
@@ -1366,6 +1412,7 @@ impl<'a> Named<'a> {
         Named {
             org,
             length: name.chars().count(),
+            letters: letters(&name),
             label,
             name,
         }
@@ -1378,7 +1425,7 @@ impl<'a> Named<'a> {
         if self.label == known.label {
             return sign(|domain, like| Sign::OtherEnding { domain, like });
         }
-        let length = known.name.chars().count();
+        let length = known.length;
         let close = match length {
             n if n >= 10 => 2,
             n if n >= 5 => 1,
@@ -1387,6 +1434,9 @@ impl<'a> Named<'a> {
         if self.name == known.name
             || close > 0
                 && self.length.abs_diff(length) <= close
+                // Each letter changed takes one kind out at most, and puts one in: most
+                // names are told apart so, without going through their letters.
+                && (self.letters ^ known.letters).count_ones() as usize <= 2 * close
                 && distance(&self.name, &known.name) <= close
         {
             return sign(|domain, like| Sign::LookAlike { domain, like });
@@ -1415,20 +1465,28 @@ impl<'a> Named<'a> {
 }
 
 /// A company a message may pass for, with its domain's name (`label`) and that name as
-/// `skeleton` gives it, worked out once a message: a user knows thousands.
-struct Company<'a> {
-    org: &'a str,
+/// `skeleton` gives it.
+#[derive(Clone, Debug)]
+struct Company {
+    org: String,
     label: String,
     name: String,
+    length: usize,
+    letters: u64,
 }
 
-impl<'a> Company<'a> {
-    fn of(org: &'a str) -> Option<Self> {
+impl Company {
+    fn of(org: &str) -> Option<Self> {
         let label = label(org);
-        (label.chars().count() >= SHORTEST_NAME).then(|| Company {
-            org,
-            name: skeleton(&label),
-            label,
+        (label.chars().count() >= SHORTEST_NAME).then(|| {
+            let name = skeleton(&label);
+            Company {
+                org: org.to_string(),
+                length: name.chars().count(),
+                letters: letters(&name),
+                name,
+                label,
+            }
         })
     }
 }
@@ -1818,6 +1876,12 @@ fn is_program(name: &str) -> bool {
 
 fn is_page(name: &str) -> bool {
     extension(name).is_some_and(|ext| PAGES.contains(&ext.as_str()))
+}
+
+/// The kinds of letters in `name`, a bit each (some share one).
+fn letters(name: &str) -> u64 {
+    name.chars()
+        .fold(0, |kinds, c| kinds | 1 << (c as u32 % 64))
 }
 
 /// Edit distance, by characters.

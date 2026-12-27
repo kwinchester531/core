@@ -657,16 +657,11 @@ impl Contacts {
         Self::save(&mut state);
     }
 
-    /// Notes addresses the user wrote to (`scam::Senders::wrote`), from mail kept in Sent.
-    pub fn wrote_to_all(&self, addresses: &[String]) {
+    /// Learns from mail kept before senders were (`scam::Senders::learn_kept`).
+    pub fn learn_kept(&self, heard: &[(String, i64)], wrote: &[String]) {
         let mut state = self.state.lock().unwrap();
-        let mut changed = false;
-        for address in addresses {
-            changed |= state.book.senders.wrote(address);
-        }
-        if changed {
-            Self::save(&mut state);
-        }
+        state.book.senders.learn_kept(heard, wrote);
+        Self::save(&mut state);
     }
 
     /// Notes a sender reported as phishing (`scam::Senders::report`).
@@ -919,12 +914,8 @@ impl<P: Provider> Provider for Learning<P> {
     fn report_sender(&self, address: &str) {
         self.contacts.report_sender(address);
     }
-    fn wrote_to(&self, addresses: &[String]) {
-        self.contacts.wrote_to_all(addresses);
-    }
-    fn hear_senders(&self, heard: &[(String, i64)]) {
-        self.contacts
-            .heard(heard.iter().map(|(address, at)| (address.as_str(), *at)));
+    fn learn_kept(&self, heard: &[(String, i64)], wrote: &[String]) {
+        self.contacts.learn_kept(heard, wrote);
     }
     fn choose_category(&self, address: &str, category: Option<crate::sorting::Category>) {
         self.contacts.choose(address, category);

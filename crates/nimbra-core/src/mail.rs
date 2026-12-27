@@ -3104,12 +3104,10 @@ pub trait Provider: Send + Sync {
     /// Notes a sender reported as phishing, so its domain never counts as familiar: kept by
     /// `contacts::Learning`.
     fn report_sender(&self, _address: &str) {}
-    /// Notes genuine mail (DMARC passed) from these senders at these times, as from mail
-    /// already kept on the device (`scam::kept_senders`): kept by `contacts::Learning`.
-    fn hear_senders(&self, _heard: &[(String, i64)]) {}
-    /// Notes addresses the user wrote to, as from mail already kept in Sent
-    /// (`scam::kept_recipients`): kept by `contacts::Learning`.
-    fn wrote_to(&self, _addresses: &[String]) {}
+    /// Learns, once (`scam::Senders::learnt_kept`), from the mail kept on the device before
+    /// senders were: who genuine mail came from, and when (`scam::kept_senders`), and who the
+    /// user wrote to (`scam::kept_recipients`). Kept by `contacts::Learning`.
+    fn learn_kept(&self, _heard: &[(String, i64)], _wrote: &[String]) {}
     /// Takes up the rows kept in the account's store, and keeps them there from now on.
     fn keep_rows_in(&self, store: &std::sync::Arc<crate::store::Store>);
     /// Looks in the account's mail store for the rows of threads that have not moved since
