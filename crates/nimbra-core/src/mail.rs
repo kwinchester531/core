@@ -2792,6 +2792,14 @@ pub struct Message {
     pub html: Option<String>,
     /// Whether its sender is vouched for (`authenticity`).
     pub authenticity: Authenticity,
+    /// The organisational domains whose DKIM signatures passed (`signers`).
+    pub signers: Vec<String>,
+    /// DMARC failed under a policy that refuses or quarantines (`enforced`).
+    pub enforced: bool,
+    /// How far the checks on where it came from prove its sender (`proof`).
+    pub proof: Proof,
+    /// Sent through a mailing list (`on_list`).
+    pub on_list: bool,
     /// The account's own copy of what the user wrote: Gmail labels it `SENT` or `DRAFT`,
     /// or over IMAP a copy of it is in the Sent or Drafts mailbox. Mail that arrived, mail
     /// to self as received, and anything not known is false, so the account's picture shows
@@ -3106,6 +3114,23 @@ pub trait Provider: Send + Sync {
     /// (`None`): kept by `contacts::Learning`, and the provider has their threads sorted
     /// again (the change feed tells of them).
     fn choose_category(&self, _address: &str, _category: Option<crate::sorting::Category>) {}
+    /// What the account's mail says of its senders, for the scam checks (`scam::check`):
+    /// kept by `contacts::Learning`. The default knows no one.
+    fn senders(&self) -> crate::scam::Senders {
+        crate::scam::Senders::default()
+    }
+    /// Trusts a sender's domain (or address at a personal provider) from now on, so the scam
+    /// checks no longer warn about it: kept by `contacts::Learning`.
+    fn trust_sender(&self, _address: &str) {}
+    /// Notes a sender reported as phishing, so its domain never counts as familiar: kept by
+    /// `contacts::Learning`.
+    fn report_sender(&self, _address: &str) {}
+    /// Takes that back, as their message was moved out of Spam: kept by
+    /// `contacts::Learning`.
+    fn unreport_sender(&self, _address: &str) {}
+    /// Learns, once (`scam::Senders::learnt_kept`), from the mail kept on the device before
+    /// senders were (`scam::kept`). Kept by `contacts::Learning`.
+    fn learn_kept(&self, _kept: &crate::scam::Kept) {}
     /// Takes up the rows kept in the account's store, and keeps them there from now on.
     fn keep_rows_in(&self, store: &std::sync::Arc<crate::store::Store>);
     /// Looks in the account's mail store for the rows of threads that have not moved since
@@ -3699,7 +3724,19 @@ fn authserv_id(results: &str) -> Option<String> {
 /// (all of them when it has none, as Microsoft's).
 fn methods(results: &str) -> impl Iterator<Item = &str> {
     let skip = usize::from(authserv_id(results).is_some() || !results.contains('='));
-    results.split(';').skip(skip)
+    let mut methods = Vec::new();
+    let mut start = 0;
+    for (at, _) in results.match_indices(';') {
+        // A comment may hold a `;` of its own (`dkim=pass (2048-bit key; unprotected)`):
+        // one ends a method only when another follows. Told by that rather than by the
+        // parentheses, which a sender can put in an address the provider repeats.
+        if verdict(&results[at + 1..]).is_some() {
+            methods.push(&results[start..at]);
+            start = at + 1;
+        }
+    }
+    methods.push(&results[start..]);
+    methods.into_iter().skip(skip)
 }
 
 /// How far the user's provider (`receiver`) vouches for the From address (`Authenticity`),
@@ -3723,13 +3760,54 @@ pub fn authenticity(results: &str, from_address: &str, receiver: &Receiver) -> A
         if result != "dmarc=fail" && result != "compauth=fail" {
             return false;
         }
-        header_from(&method).is_none_or(|domain| domain == from)
+        header_from(&method).is_none_or(|domain| same_sender(&domain, &from))
     });
-    if failed {
+    if failed && !vouched(results) {
         Authenticity::Fail
     } else {
         Authenticity::Unknown
     }
+}
+
+/// Whether DMARC failed for the From address (`authenticity`) and the domain's published
+/// policy asks for the mail to be refused or quarantined, as the provider's result says
+/// (`p=reject`, Microsoft's `action=quarantine`, `policy.published-domain-policy=reject`),
+/// unless the provider says it overrode it (`dis=none`).
+/// A domain that publishes `p=none` is still testing DMARC, so its failures say little:
+/// mailing lists and forwarding break them every day.
+pub fn enforced(results: &str, from_address: &str, receiver: &Receiver) -> bool {
+    if authenticity(results, from_address, receiver) != Authenticity::Fail {
+        return false;
+    }
+    let from = from_domain(from_address);
+    methods(results).any(|method| {
+        let method = method.to_ascii_lowercase();
+        if verdict(&method).as_deref() != Some("dmarc=fail") {
+            return false;
+        }
+        if let (Some(domain), Some(from)) = (header_from(&method), &from)
+            && !same_sender(&domain, from)
+        {
+            return false;
+        }
+        let words = || {
+            method
+                .split(|c: char| c.is_whitespace() || "();".contains(c))
+                .filter_map(|word| word.split_once('='))
+        };
+        let strict = |value: &str| matches!(value, "reject" | "quarantine");
+        // What the provider did about it, when it says, over what the domain asked for: one
+        // that let the mail through all the same knew it for a list's or a forwarder's.
+        let done = words().find(|(key, _)| matches!(*key, "dis" | "policy.applied-disposition"));
+        match done {
+            Some((_, disposition)) => strict(disposition),
+            None => words().any(|(key, value)| match key {
+                "p" | "policy.published-domain-policy" => strict(value),
+                "action" => strict(value) || matches!(value, "oreject" | "pct.quarantine"),
+                _ => false,
+            }),
+        }
+    })
 }
 
 /// The domain a method was checked for (`header.from=`), as `ascii_domain` writes it.
@@ -3781,7 +3859,7 @@ pub fn ascii_domain(domain: &str) -> Option<String> {
 /// DMARC for it. Only the topmost `Authentication-Results` (`results`) counts, and only
 /// when `receiver` added it (`Receiver::added`): it is the provider's own, added last,
 /// while any below it came with the message and could say anything. The domain DMARC
-/// passed for (`header.from`) must be the From address's.
+/// passed for (`header.from`) must be the From address's (`same_sender`).
 pub fn dmarc_domain(results: &str, from_address: &str, receiver: &Receiver) -> Option<String> {
     let from = from_domain(from_address)?;
     if !receiver.added(results) {
@@ -3791,8 +3869,137 @@ pub fn dmarc_domain(results: &str, from_address: &str, receiver: &Receiver) -> O
         if verdict(method)? != "dmarc=pass" {
             return None;
         }
-        (header_from(method)? == from).then_some(from.clone())
+        same_sender(&header_from(method)?, &from).then_some(from.clone())
     })
+}
+
+/// Whether the domain a DMARC result names (`header.from`) speaks for the From address's:
+/// that one, or the one above it whose policy it falls under, as Gmail writes it for mail
+/// from a subdomain (`shop.com` for `news.shop.com`).
+fn same_sender(named: &str, from: &str) -> bool {
+    named == from
+        || from
+            .strip_suffix(named)
+            .is_some_and(|rest| rest.ends_with('.'))
+            && organisation(named) == organisation(from)
+            && organisation(from).is_some()
+}
+
+/// Whether Microsoft's own verdict on the sender, over all the checks, is that it is
+/// genuine (`compauth=pass`): it says so of honest mail whose DMARC forwarding broke.
+fn vouched(results: &str) -> bool {
+    methods(results).any(|method| verdict(method).as_deref() == Some("compauth=pass"))
+}
+
+/// How far the user's provider proves where a message came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Proof {
+    /// The provider wrote down no checks, or the message was kept before they were read.
+    #[default]
+    Unread,
+    /// Checked, and nothing passed.
+    Nothing,
+    /// Something passed, for another domain than the From address's: a mail service's.
+    Elsewhere,
+    /// The From address's own organisation.
+    Sender,
+}
+
+impl Proof {
+    pub fn is_unread(&self) -> bool {
+        *self == Proof::Unread
+    }
+}
+
+/// How far `results` (the topmost `Authentication-Results`) prove the From address, when
+/// `receiver` added them.
+pub fn proof(results: &str, from_address: &str, receiver: &Receiver) -> Proof {
+    if !receiver.added(results) {
+        return Proof::Unread;
+    }
+    let named = |method: &str, keys: &[&str]| -> Option<String> {
+        method.split_whitespace().find_map(|word| {
+            let value = keys.iter().find_map(|key| word.strip_prefix(key))?;
+            let value = value.trim_matches(|c| "\"';<>".contains(c));
+            organisation(value.rsplit('@').next().unwrap_or(value))
+        })
+    };
+    let host = from_domain(from_address);
+    let from = host.as_deref().and_then(organisation);
+    // Google signs a customer's mail with a key of its own until they set up theirs, under
+    // their domain's name (`shop-com.20230601.gappssmtp.com`).
+    let customer = host.as_ref().map(|host| host.replace('.', "-"));
+    let googles = |method: &str| {
+        method
+            .split_whitespace()
+            .filter_map(|word| {
+                word.strip_prefix("header.d=")
+                    .or(word.strip_prefix("header.i="))
+            })
+            .filter_map(|domain| {
+                domain
+                    .trim_matches(|c| "\"';@".contains(c))
+                    .strip_suffix(".gappssmtp.com")
+            })
+            .filter_map(|key| key.split('.').next())
+            .any(|name| Some(name) == customer.as_deref())
+    };
+    let (mut checked, mut passed) = (false, false);
+    let mut theirs = vouched(results) || dmarc_domain(results, from_address, receiver).is_some();
+    for method in methods(results) {
+        let Some(result) = verdict(method) else {
+            continue;
+        };
+        let domain = match result.split_once('=') {
+            Some(("spf", _)) => named(method, &["smtp.mailfrom=", "smtp.mail="]),
+            Some(("dkim", _)) => named(method, &["header.d=", "header.i="]),
+            Some(("dmarc", _)) => None,
+            _ => continue,
+        };
+        checked = true;
+        if result == "spf=pass" || result == "dkim=pass" {
+            passed = true;
+            theirs |= domain.is_some() && domain == from || googles(method);
+        }
+    }
+    match (theirs, passed, checked) {
+        (true, ..) => Proof::Sender,
+        (_, true, _) => Proof::Elsewhere,
+        (_, _, true) => Proof::Nothing,
+        _ => Proof::Unread,
+    }
+}
+
+/// Whether a message came through a mailing list, by its `List-Id` or `List-Post`: a post to
+/// everyone there, not a letter to the user.
+pub fn on_list(list_id: Option<&str>, list_post: Option<&str>) -> bool {
+    [list_id, list_post]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.trim().is_empty())
+}
+
+/// The organisational domains whose DKIM signatures the user's provider (`receiver`) says
+/// passed, from its own `Authentication-Results` (`results`) alone: proof that mail from a
+/// second domain comes from the company that signed it (`scam`).
+pub fn signers(results: &str, receiver: &Receiver) -> Vec<String> {
+    if !receiver.added(results) {
+        return Vec::new();
+    }
+    let mut found: Vec<String> = methods(results)
+        .filter(|method| verdict(method).as_deref() == Some("dkim=pass"))
+        .filter_map(|method| {
+            method
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("header.d="))
+                .map(|domain| domain.trim_matches(|c| c == '"' || c == ';'))
+                .and_then(organisation)
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 #[cfg(test)]
@@ -4381,6 +4588,99 @@ mod tests {
         );
         assert_eq!(dmarc_domain("", "noreply@github.com", gmail), None);
         assert_eq!(dmarc_domain(google, "not an address", gmail), None);
+    }
+
+    #[test]
+    fn a_policy_above_a_subdomain_speaks_for_it() {
+        let gmail = &Receiver::Gmail;
+        let judge = |named: &str, from: &str| {
+            let results = format!("mx.google.com; dmarc=pass (p=REJECT) header.from={named}");
+            dmarc_domain(&results, from, gmail)
+        };
+        // As Gmail writes it for a subdomain without a policy of its own.
+        assert_eq!(
+            judge("shop.com", "hi@news.shop.com"),
+            Some("news.shop.com".into())
+        );
+        // Not the other way round, nor for a name that only ends alike, nor across a suffix.
+        assert_eq!(judge("news.shop.com", "hi@shop.com"), None);
+        assert_eq!(judge("shop.com", "hi@myshop.com"), None);
+        assert_eq!(judge("co.uk", "hi@shop.co.uk"), None);
+        assert_eq!(judge("github.io", "hi@ana.github.io"), None);
+        let fail = "mx.google.com; dmarc=fail (p=REJECT dis=REJECT) header.from=shop.com";
+        assert_eq!(
+            authenticity(fail, "hi@news.shop.com", gmail),
+            Authenticity::Fail
+        );
+        assert!(enforced(fail, "hi@news.shop.com", gmail));
+    }
+
+    #[test]
+    fn microsofts_own_verdict_stands_over_the_checks_it_weighed() {
+        let office = &Receiver::Imap("outlook.office365.com".into());
+        let says = |compauth: &str| {
+            format!(
+                "spf=fail smtp.mailfrom=shop.com; dkim=fail header.d=shop.com;dmarc=fail action=oreject header.from=shop.com;compauth={compauth}"
+            )
+        };
+        let forwarded = says("pass reason=130");
+        assert_eq!(
+            authenticity(&forwarded, "hi@shop.com", office),
+            Authenticity::Unknown
+        );
+        assert_eq!(proof(&forwarded, "hi@shop.com", office), Proof::Sender);
+        let forged = says("fail reason=000");
+        assert_eq!(
+            authenticity(&forged, "hi@shop.com", office),
+            Authenticity::Fail
+        );
+        assert_eq!(proof(&forged, "hi@shop.com", office), Proof::Nothing);
+    }
+
+    #[test]
+    fn proof_tells_whose_checks_passed() {
+        let gmail = &Receiver::Gmail;
+        for (results, expected) in [
+            ("spf=pass smtp.mailfrom=b@mail.shop.com", Proof::Sender),
+            ("dkim=pass header.i=@shop.com header.s=a", Proof::Sender),
+            ("dkim=pass header.d=mailer.net", Proof::Elsewhere),
+            (
+                "dkim=pass header.i=@shop-com.20230601.gappssmtp.com",
+                Proof::Sender,
+            ),
+            (
+                "dkim=pass header.i=@other-com.20230601.gappssmtp.com",
+                Proof::Elsewhere,
+            ),
+            // A comment with a `;` in it is one method still.
+            (
+                "dkim=pass (2048-bit key; unprotected) header.d=shop.com",
+                Proof::Sender,
+            ),
+            (
+                "dkim=fail header.d=shop.com; spf=softfail smtp.mailfrom=shop.com",
+                Proof::Nothing,
+            ),
+            ("dmarc=none header.from=shop.com", Proof::Nothing),
+            ("arc=none", Proof::Unread),
+        ] {
+            let results = format!("mx.google.com; {results}");
+            assert_eq!(proof(&results, "hi@shop.com", gmail), expected, "{results}");
+        }
+        assert_eq!(proof("", "hi@shop.com", gmail), Proof::Unread);
+        let others = "mx.evil.example; dkim=pass header.d=shop.com";
+        assert_eq!(proof(others, "hi@shop.com", gmail), Proof::Unread);
+    }
+
+    #[test]
+    fn an_address_cant_hide_a_failed_check() {
+        // Parentheses in the sender's own address, which the provider repeats.
+        let results = r#"mx.google.com; spf=pass smtp.mailfrom="b) ("@evil.com; dmarc=fail (p=REJECT dis=REJECT) header.from=shop.com"#;
+        assert_eq!(
+            authenticity(results, "hi@shop.com", &Receiver::Gmail),
+            Authenticity::Fail
+        );
+        assert!(enforced(results, "hi@shop.com", &Receiver::Gmail));
     }
 
     #[test]
