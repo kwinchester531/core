@@ -1138,8 +1138,8 @@ impl Backup {
             }
             if let Some(labels) = &account.muted_labels {
                 settings.muted_labels.remove(id);
-                for label in labels {
-                    settings.mute_label(id, label, true);
+                for label in names(labels, MAX_LABELS) {
+                    settings.mute_label(id, &label, true);
                 }
             }
             if let Some(only) = account.important_only {
