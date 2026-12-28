@@ -4,6 +4,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+
+- **Inbox mail kept before 0.1.134 is checked for scams in full.** It was kept without the checks on where it came from (`Header::proof` and `on_list`), so `scam::check` could weigh it only by half. Once everything else is kept, the fill reads those inbox conversations again, once, newest first. What is kept stays until its new copy is here, so nothing is missing offline meanwhile. Other mailboxes are left as they are. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.136] - 2026-12-28
+
 ### Added
 
 - `MailStore::subscriptions`: the senders of the newsletters and offers kept, with how many of their messages were opened (`note_opened_soon`, for the messages shown in full, counted from `opens_since`), how to leave them, and what is still in the inbox. `is_list_suspect` says whether the message that tells how is one the reader warns about. Mail kept before is put in its index by the background fill (`settle_lists`). Thanks, [corentinclichy](https://github.com/corentinclichy).
