@@ -879,6 +879,11 @@ fn run(client: &mail::Client, db: &MailStore, pace: Pace, shared: &Shared, manne
         limit: pace.daily_bytes,
         counted: client.downloaded(),
     };
+    // Before anything is fetched: the inbox's mail kept without its sender checks, to be
+    // read again with the rest (`MailStore::let_go_inbox_without_proof`).
+    if let Err(error) = db.let_go_inbox_without_proof(|| locked(&shared.control).stop) {
+        eprintln!("nimbra: older mail: the inbox's older mail not let go: {error:#}");
+    }
     let mut teller = {
         let progress = locked(&shared.control).progress.clone();
         say(&progress);
