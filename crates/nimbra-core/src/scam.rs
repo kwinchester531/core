@@ -66,12 +66,21 @@ pub enum Sign {
     LookAlike { domain: String, like: String },
     /// A known company's name inside a new domain (`verify-shopify.com`).
     NameInDomain { domain: String, like: String },
-    /// A known domain's name under another ending (`shopify.co`): most often the same
-    /// company in another country.
+    /// A known domain's name under another ending (`shopify.co`), or with a hyphen put in or
+    /// left out (`example-shop.ch` for `exampleshop.com`): most often the same company in
+    /// another country, or its other domain.
     OtherEnding { domain: String, like: String },
     /// The sender's name is a company the user knows, and the mail came from a new domain of
     /// another company: how every booking, receipt and newsletter service writes.
     ClaimsCompany {
+        name: String,
+        domain: String,
+        site: String,
+    },
+    /// The sender's name is the company that runs the user's own mailbox (`Senders::hosts`,
+    /// or their personal mail provider), and the mail came from a new domain of someone
+    /// else: such a company writes to its own customers from its own domain.
+    YourProvider {
         name: String,
         domain: String,
         site: String,
@@ -248,6 +257,10 @@ pub struct Senders {
     /// against as a known company is, never a known sender.
     #[serde(default, skip)]
     provider: Vec<String>,
+    /// The organisational domains of the servers the user's mailbox is on (`set_hosts`), when
+    /// not their own: the company that runs it, compared against as their provider is.
+    #[serde(default, skip)]
+    hosts: Vec<String>,
     /// The people the user wrote to: each one's name, as `name_key` gives it, and address.
     #[serde(default, skip)]
     people: Vec<(String, String)>,
@@ -271,6 +284,7 @@ impl PartialEq for Senders {
             && self.own == other.own
             && self.addresses == other.addresses
             && self.provider == other.provider
+            && self.hosts == other.hosts
             && self.people == other.people
             && self.wrote_to == other.wrote_to
     }
@@ -443,6 +457,31 @@ impl Senders {
         (self.provider, self.own) = orgs.into_iter().partition(|org| is_personal(org));
     }
 
+    /// The servers the user's mailbox is on (host names, as `mail::Provider::mailbox_hosts`
+    /// gives them), so that mail passing for whoever runs it is told. After `set_own`: the
+    /// user's own domain runs nothing they could be fooled by.
+    pub fn set_hosts(&mut self, hosts: &[String]) {
+        self.changed();
+        self.hosts.clear();
+        for org in hosts
+            .iter()
+            .filter_map(|host| crate::mail::organisation(host))
+        {
+            if !self.own.contains(&org)
+                && !self.provider.contains(&org)
+                && !self.hosts.contains(&org)
+            {
+                self.hosts.push(org);
+            }
+        }
+    }
+
+    /// Whether `org` runs the user's mailbox: their personal mail provider, or the company
+    /// whose servers it is on.
+    fn runs_mailbox(&self, org: &str) -> bool {
+        self.provider.iter().chain(&self.hosts).any(|p| p == org)
+    }
+
     /// The people the user wrote to, by name and address (from their contacts).
     pub fn set_people<'a>(&mut self, people: impl IntoIterator<Item = (&'a str, &'a str)>) {
         self.people.clear();
@@ -480,7 +519,7 @@ impl Senders {
     /// name from a personal mailbox is out of character: a domain the user only wrote to, or
     /// their own, says nothing of that.
     fn writes_often(&self, org: &str) -> bool {
-        self.provider.iter().any(|p| p == org)
+        self.runs_mailbox(org)
             || self.seen(org).is_some_and(|seen| {
                 Seen {
                     wrote: false,
@@ -498,8 +537,7 @@ impl Senders {
             let oldest = *seen.days.last()?;
             Some(seen.first.map_or(oldest, |first| first.min(oldest)))
         };
-        let settled =
-            |org: &str| self.own.iter().any(|o| o == org) || self.provider.iter().any(|p| p == org);
+        let settled = |org: &str| self.own.iter().any(|o| o == org) || self.runs_mailbox(org);
         self.writes_often(org)
             && !settled(other)
             && !self.seen(other).is_some_and(|seen| seen.wrote)
@@ -509,14 +547,15 @@ impl Senders {
             }
     }
 
-    /// The companies a sender may pass for: the user's own, their mail provider's, and the
-    /// domains they know. Worked out the first time after a change.
+    /// The companies a sender may pass for: the user's own, the ones that run their mailbox,
+    /// and the domains they know. Worked out the first time after a change.
     fn companies(&self) -> &[Company] {
         self.companies.get_or_init(|| {
             let known = self.domains.keys().filter(|org| self.known(org));
             self.own
                 .iter()
                 .chain(&self.provider)
+                .chain(&self.hosts)
                 .chain(known)
                 .filter_map(|org| Company::of(org))
                 .collect()
@@ -859,6 +898,20 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
                     weight,
                 ));
             }
+            // Whoever runs the user's mailbox writes from its own domain: its name from a new,
+            // unrelated one is someone passing for it, however proven that domain is. Not on a
+            // mailing list, which is written to everyone on it.
+            Some(org)
+                if new
+                    && senders.runs_mailbox(&site)
+                    && !message.on_list
+                    && !official(Some(org))
+                    && !skeleton(&unhyphenated(&label(org)))
+                        .contains(&skeleton(&unhyphenated(&label(&site)))) =>
+            {
+                let domain = org.clone();
+                signs.push((Sign::YourProvider { name, domain, site }, QUIET));
+            }
             Some(org) if new && known && !official(Some(org)) => {
                 let domain = org.clone();
                 // Quiet once the mail asks about an account, or was checked and isn't shown
@@ -923,7 +976,10 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
             })
             .filter_map(|company| {
                 let sign = domain.resembles(company)?;
-                let shown = name_words.contains(&company.name) || pictured.contains(&company.org);
+                // Names are told as words, so a hyphenated one ("example-shop") by its
+                // letters run together.
+                let shown = name_words.contains(&unhyphenated(&company.name))
+                    || pictured.contains(&company.org);
                 let weight = match &sign {
                     Sign::LookAlike { .. } if sends_home(company) => return None,
                     Sign::LookAlike { .. } if domain.name == company.name => STRONG,
@@ -1195,7 +1251,8 @@ fn plain_words(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Words a company's mail goes by beside its name. Only ever narrows `names_company`.
+/// Words a company's mail goes by beside its name, and the forms of company after it ("AG",
+/// "GmbH"). Only ever narrows `names_company`.
 const SERVICE_WORDS: &[&str] = &[
     "account",
     "accounts",
@@ -1218,11 +1275,13 @@ const SERVICE_WORDS: &[&str] = &[
     "desk",
     "express",
     "from",
+    "gmbh",
     "help",
     "helpdesk",
     "id",
     "inc",
     "info",
+    "limited",
     "llc",
     "ltd",
     "mail",
@@ -1242,9 +1301,11 @@ const SERVICE_WORDS: &[&str] = &[
     "pay",
     "payment",
     "payments",
+    "plc",
     "premium",
     "reply",
     "rewards",
+    "sarl",
     "secure",
     "security",
     "service",
@@ -1256,8 +1317,8 @@ const SERVICE_WORDS: &[&str] = &[
     "the",
     "update",
     "updates",
-    "verify",
     "verification",
+    "verify",
     "via",
     "wallet",
 ];
@@ -1328,7 +1389,9 @@ impl<'a> Named<'a> {
         let sign = |make: fn(String, String) -> Sign| {
             Some(make(self.org.to_string(), known.org.to_string()))
         };
-        if self.label == known.label {
+        // The same letters, but for hyphens: how a company writes its name in a second
+        // domain, never a disguise (each letter is the same one, in the same place).
+        if self.label == known.label || unhyphenated(&self.label) == unhyphenated(&known.label) {
             return sign(|domain, like| Sign::OtherEnding { domain, like });
         }
         if own_words(&self.label, &known.label) {
@@ -1398,6 +1461,11 @@ impl Company {
             }
         })
     }
+}
+
+/// A domain's name without its hyphens (`exampleshop` for `example-shop`).
+fn unhyphenated(label: &str) -> String {
+    label.replace('-', "")
 }
 
 /// Whether two short names are only words of their own that `skeleton` can't tell apart:

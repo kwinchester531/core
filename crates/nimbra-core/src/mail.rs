@@ -3114,6 +3114,11 @@ pub trait Provider: Send + Sync {
     /// (`None`): kept by `contacts::Learning`, and the provider has their threads sorted
     /// again (the change feed tells of them).
     fn choose_category(&self, _address: &str, _category: Option<crate::sorting::Category>) {}
+    /// The host names of the servers the account's mailbox is on, so that the scam checks
+    /// know who runs it (`scam::Senders::set_hosts`). The default names none.
+    fn mailbox_hosts(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// What the account's mail says of its senders, for the scam checks (`scam::check`):
     /// kept by `contacts::Learning`. The default knows no one.
     fn senders(&self) -> crate::scam::Senders {

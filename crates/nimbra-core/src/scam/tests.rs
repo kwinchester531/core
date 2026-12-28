@@ -1453,3 +1453,120 @@ fn a_message_of_endless_sites_tells_a_few() {
     assert!(verdict.signs.len() <= MOST_SIGNS);
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }
+
+#[test]
+fn a_companys_name_with_a_hyphen_put_in_or_left_out_is_its_other_domain() {
+    // A shop writes from both; each is known, and neither is a look-alike of the other.
+    let mut senders = knowing(&["news@exampleshop.com"]);
+    for (name, address) in [
+        ("Example Shop", "news@example-shop.ch"),
+        ("Example-Shop", "news@example-shop.com"),
+    ] {
+        let verdict = Mail::from(name, address).check(&senders);
+        assert_eq!(level(verdict.clone()), None, "{address}");
+    }
+    for day in [30, 40, 50] {
+        senders.heard("news@example-shop.ch", day * DAY);
+    }
+    assert_eq!(
+        Mail::from("Example Shop", "news@example-shop.ch").check(&senders),
+        None
+    );
+    // The other way round: the known one has the hyphen.
+    let senders = knowing(&["news@example-shop.ch"]);
+    assert_eq!(
+        Mail::from("Example Shop", "news@exampleshop.com").check(&senders),
+        None
+    );
+    // A letter changed as well is still a disguise.
+    let verdict = Mail::from("Example Shop", "news@examp1e-shop.ch").check(&senders);
+    assert_eq!(level(verdict), Some(Level::Strong));
+    // And one that failed its checks has lost the benefit of the doubt.
+    let mut forged = Mail::from("Example Shop", "news@exampleshop.com");
+    forged.authenticity = Authenticity::Fail;
+    assert!(level(forged.check(&senders)).is_some());
+}
+
+#[test]
+fn a_hyphen_in_a_known_companys_name_that_asks_about_an_account_is_quiet() {
+    let senders = knowing(&["service@paypal.com"]);
+    let verdict = Mail::from("PayPal", "service@pay-pal.com")
+        .subject("Verify your account")
+        .check(&senders);
+    assert_eq!(level(verdict.clone()), Some(Level::Quiet));
+    assert!(has(&verdict, |s| matches!(s, Sign::ClaimsCompany { .. })));
+}
+
+/// The user's own domain, on a hosting company's mail servers.
+fn hosted() -> Senders {
+    let mut senders = Senders::default();
+    senders.set_own(&["me@myco.ch".into()]);
+    senders.set_hosts(&[
+        "imap.examplehosting.ch".into(),
+        "smtp.examplehosting.ch".into(),
+    ]);
+    senders
+}
+
+#[test]
+fn the_company_that_runs_your_mailbox_from_an_unrelated_domain_is_told() {
+    let senders = hosted();
+    // Proven for the domain that sent it, links to a third one, nothing asked in so many
+    // words: only the name gives it away.
+    let fake = Mail::from("Example Hosting AG", "info@garden-club.ch")
+        .subject("PHP 8.9 verfügbar: halten Sie Ihre Website aktuell")
+        .link("Jetzt aktualisieren", "https://bike-shop.ch/update")
+        .proven(Proof::Sender);
+    let verdict = fake.check(&senders);
+    assert_eq!(level(verdict.clone()), Some(Level::Quiet));
+    assert!(has(&verdict, |s| matches!(
+        s,
+        Sign::YourProvider { site, domain, .. }
+            if site == "examplehosting.ch" && domain == "garden-club.ch"
+    )));
+    // Without knowing who runs the mailbox, nothing gives it away.
+    let mut unknown = Senders::default();
+    unknown.set_own(&["me@myco.ch".into()]);
+    assert_eq!(fake.check(&unknown), None);
+}
+
+#[test]
+fn the_company_that_runs_your_mailbox_writing_as_itself_is_not_told() {
+    let senders = hosted();
+    for (name, address) in [
+        ("Example Hosting AG", "support@examplehosting.ch"),
+        ("Example Hosting", "news@examplehosting-news.com"),
+        ("Example Hosting GmbH", "info@example-hosting.de"),
+        // Someone who only shares a word of it.
+        ("Hosting Weekly", "hi@hostingweekly.com"),
+    ] {
+        let mail = Mail::from(name, address).link("More", "https://examplehosting.ch/news");
+        assert_eq!(mail.check(&senders), None, "{address}");
+    }
+    // Signed by the company itself: its own mail, sent through another domain.
+    let mut signed = Mail::from("Example Hosting AG", "info@mailer-one.com");
+    signed.signers = vec!["examplehosting.ch".into()];
+    assert_eq!(signed.check(&senders), None);
+    // Posted to a mailing list, it is written to everyone on it.
+    let mut listed = Mail::from("Example Hosting AG", "info@garden-club.ch");
+    listed.on_list = true;
+    assert_eq!(listed.check(&senders), None);
+}
+
+#[test]
+fn a_mailbox_on_the_users_own_domain_has_no_one_else_running_it() {
+    let mut senders = Senders::default();
+    senders.set_own(&["me@myco.ch".into()]);
+    senders.set_hosts(&["mail.myco.ch".into()]);
+    assert!(senders.hosts.is_empty());
+    // A personal provider is passed for as before.
+    let mut senders = Senders::default();
+    senders.set_own(&["me@gmail.com".into()]);
+    senders.set_hosts(&["imap.gmail.com".into()]);
+    assert!(senders.hosts.is_empty());
+    let verdict = Mail::from("Gmail", "team@garden-club.ch")
+        .link("Open", "https://bike-shop.ch/")
+        .proven(Proof::Sender)
+        .check(&senders);
+    assert!(has(&verdict, |s| matches!(s, Sign::YourProvider { .. })));
+}

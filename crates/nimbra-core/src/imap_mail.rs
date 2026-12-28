@@ -8748,6 +8748,13 @@ impl Client {
 }
 
 impl Provider for Client {
+    /// Its IMAP server, and its SMTP server unless that signs in apart (another service's).
+    fn mailbox_hosts(&self) -> Vec<String> {
+        let smtp = (!self.servers.smtp_has_own_login()).then(|| self.servers.smtp.host.clone());
+        std::iter::once(self.servers.imap.host.clone())
+            .chain(smtp)
+            .collect()
+    }
     fn profile(&self) -> Result<(String, String)> {
         self.with(true, |connection| {
             self.folders(connection)?;

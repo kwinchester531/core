@@ -1350,6 +1350,13 @@ impl Client {
 /// an id, label or mailbox of a shared account's goes to its client, and what that gives
 /// back is made the account's (`shared::Scoped`).
 impl Provider for Client {
+    fn mailbox_hosts(&self) -> Vec<String> {
+        url::Url::parse(&self.server.session_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .into_iter()
+            .collect()
+    }
     fn profile(&self) -> Result<(String, String)> {
         Ok((self.email.clone(), self.point_now()?))
     }

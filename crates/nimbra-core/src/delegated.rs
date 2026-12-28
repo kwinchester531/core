@@ -408,6 +408,9 @@ fn skipped(error: &anyhow::Error) {
 }
 
 impl Provider for Delegated {
+    fn mailbox_hosts(&self) -> Vec<String> {
+        self.own.mailbox_hosts()
+    }
     fn profile(&self) -> Result<(String, String)> {
         self.point_now()
     }

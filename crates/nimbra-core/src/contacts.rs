@@ -913,8 +913,13 @@ impl<P: Provider> Provider for Learning<P> {
     fn chosen_category(&self, address: &str) -> Option<crate::sorting::Category> {
         crate::sorting::Knows::chosen(&*self.contacts, address)
     }
+    fn mailbox_hosts(&self) -> Vec<String> {
+        self.inner.mailbox_hosts()
+    }
     fn senders(&self) -> crate::scam::Senders {
-        self.contacts.senders()
+        let mut senders = self.contacts.senders();
+        senders.set_hosts(&self.inner.mailbox_hosts());
+        senders
     }
     fn trust_sender(&self, address: &str) {
         self.contacts.trust_sender(address);

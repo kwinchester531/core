@@ -3330,6 +3330,9 @@ fn send_as_aliases(listing: SendAsListing) -> Vec<Alias> {
 
 /// The app reaches Gmail through the provider interface; each call is the method above.
 impl Provider for Client {
+    fn mailbox_hosts(&self) -> Vec<String> {
+        vec!["google.com".into()]
+    }
     fn profile(&self) -> Result<(String, String)> {
         Client::profile(self)
     }
