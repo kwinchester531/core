@@ -474,7 +474,9 @@ fn is_html_document(text: &str) -> bool {
 /// text version spells out each link's address, where its HTML version shows only words.
 /// Lines drawn with characters (`-----`, `=====`, `* *`) are no words either.
 fn plain_preview(text: &str, text_version: bool) -> String {
-    let text = without_tags(&without_hidden(without_stray_headers(text)));
+    let text = without_tags(&without_hidden(before_signature(without_stray_headers(
+        text,
+    ))));
     let text = if text_version {
         without_links(&text)
     } else {
@@ -488,6 +490,20 @@ fn plain_preview(text: &str, text_version: bool) -> String {
         .filter(|word| !is_rule(word))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// `text` up to its signature, which starts at the line `-- ` (RFC 3676; `--` too, as some
+/// servers drop the space), when there are words before it.
+fn before_signature(text: &str) -> &str {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let before = text.get(..at).unwrap_or_default();
+        if line.trim_end() == "--" && !before.trim().is_empty() {
+            return before;
+        }
+        at += line.len();
+    }
+    text
 }
 
 /// A word that is part of a line drawn with characters: three or more of `-=_*~#`, or
@@ -827,9 +843,12 @@ pub(crate) fn blocks_text(blocks: &[crate::rich::Block]) -> String {
         .join("\n")
 }
 
-/// About 200 characters of text on one line, without invisible padding.
+/// About 200 characters of text on one line, up to its signature, without invisible padding.
 fn preview(text: &str) -> String {
-    let start: String = text.chars().take(MAX_BODY_CHARS).collect();
+    let start: String = before_signature(text)
+        .chars()
+        .take(MAX_BODY_CHARS)
+        .collect();
     crate::mail::one_line(&start)
         .chars()
         .take(SNIPPET_CHARS)
@@ -1719,6 +1738,33 @@ mod tests {
         assert_eq!(snippet(b"From: a@example.com\r\nSubj"), "");
         let long = format!("Subject: x\r\n\r\n{}", "word ".repeat(500));
         assert_eq!(snippet(long.as_bytes()).chars().count(), SNIPPET_CHARS - 1);
+    }
+
+    #[test]
+    fn snippet_stops_at_the_signature() {
+        let plain = |body: &str| snippet(&crlf(&format!("Subject: x\n\n{body}")));
+        assert_eq!(
+            plain("Okay, thanks for the update.\n\n-- \nAna Lee\nAcme Health\nP: 555 0100"),
+            "Okay, thanks for the update."
+        );
+        // Without the space, as some servers keep it.
+        assert_eq!(plain("See you then.\n--\nAna"), "See you then.");
+        // A dash in a sentence, a quoted signature, or a signature alone is kept.
+        assert_eq!(plain("Fine -- see you.\n"), "Fine -- see you.");
+        assert_eq!(plain("Yes.\n> --\n> Ana"), "Yes. > -- > Ana");
+        assert_eq!(plain("-- \nAna Lee"), "-- Ana Lee");
+        // An HTML part, as Gmail marks its signature.
+        let html = crlf(
+            "Content-Type: text/html; charset=utf-8\n\n\
+             <div>Okay, thanks.</div><br><span class=\"gmail_signature_prefix\">-- </span><br>\
+             <div class=\"gmail_signature\">Ana Lee<br>Acme Health</div>",
+        );
+        assert_eq!(snippet(&html), "Okay, thanks.");
+        // A whole message, as read.
+        let raw = crlf("Subject: x\nFrom: a@example.com\n\nSee you then.\n-- \nAna");
+        let receiver = crate::mail::Receiver::Imap("imap.example.net".into());
+        let read = message(&raw, "k", &receiver, &crate::smime::Keys::none()).unwrap();
+        assert_eq!(read.snippet, "See you then.");
     }
 
     #[test]
