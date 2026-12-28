@@ -893,6 +893,57 @@ fn messages_kept_under_the_old_html_limits_are_fetched_again_once() {
 }
 
 #[test]
+fn inbox_mail_kept_before_its_sender_proof_is_fetched_again_once() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[
+        ("old", &["INBOX"], 1_000),
+        ("proven", &["INBOX"], 2_000),
+        ("filed", &["Receipts"], 3_000),
+    ]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    page(&*fake, &db, View::AllMail, None, None, 10).unwrap();
+    let keep_proven = |db: &MailStore, id: &str, proof: crate::mail::Proof| {
+        let mut messages = fake.thread(id).unwrap();
+        for m in &mut messages {
+            m.proof = proof;
+        }
+        assert!(db.keep_thread(id, messages).unwrap());
+    };
+    keep_with(&db, &fake, "old", None);
+    keep_proven(&db, "proven", crate::mail::Proof::Sender);
+    keep_with(&db, &fake, "filed", None);
+    // Kept before the mark: as a store from before 0.1.136 is.
+    db.write(|tx| {
+        tx.execute(
+            "DELETE FROM state WHERE key = ?1",
+            params![INBOX_PROOF_READ],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let path = db.path().to_path_buf();
+    db.close();
+    drop(db);
+    let reopen = || MailStore::open_at(&path, DbKey::from_bytes([3; 32])).unwrap();
+    let db = reopen();
+    let loaded = |db: &MailStore, id: &str| db.thread(id).unwrap().unwrap().loaded;
+    // The inbox's mail kept without it is read again; what proves its sender stays, and so
+    // does mail filed away.
+    assert!(!loaded(&db, "old"));
+    assert!(loaded(&db, "proven"));
+    assert!(loaded(&db, "filed"));
+    // The fill reads it again first: it is the one wanted.
+    assert_eq!(db.wanted(10).unwrap(), ["old"]);
+    // Once only: kept again, even with no checks written down, it stays kept.
+    keep_with(&db, &fake, "old", None);
+    db.close();
+    drop(db);
+    let db = reopen();
+    assert!(loaded(&db, "old"));
+    remove_db(&db);
+}
+
+#[test]
 fn pgp_mail_kept_before_it_was_told_from_s_mime_is_fetched_again_once() {
     let db = MailStore::temp();
     let fake = fake_with(&[

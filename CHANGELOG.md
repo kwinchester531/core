@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+
+- **Inbox mail kept before 0.1.134 is checked for scams in full.** It was kept without the checks on where it came from (`Header::proof` and `on_list`), so `scam::check` could weigh it only by half. The store lets go of those inbox conversations once, and the fill reads them again, newest first. Other mailboxes are left as they are. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.135] - 2026-12-28
 
 ### Breaking

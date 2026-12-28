@@ -279,6 +279,7 @@ impl MailStore {
         refetch_smime(&mut connection)?;
         refetch_openpgp_misread(&mut connection)?;
         refetch_signed_sender(&mut connection)?;
+        refetch_inbox_without_proof(&mut connection)?;
         tidy(&mut connection)?;
         set_automerge(&connection)?;
         for file in files_of(path) {
@@ -1039,13 +1040,14 @@ impl MailStore {
 
 /// The state keys set once what an earlier version kept is put right (`tidy`, `once`): true
 /// of an empty store too.
-const ONCE: [&str; 8] = [
+const ONCE: [&str; 9] = [
     LEFT_SPAM_AND_TRASH,
     MESSAGE_IDS_FILLED,
     HTML_LIMITS_RAISED,
     SMIME_READ,
     OPENPGP_MISREAD,
     SIGNED_SENDER,
+    INBOX_PROOF_READ,
     DECRYPTED_KEPT,
     QUOTES_INDEXED,
 ];
@@ -1759,6 +1761,25 @@ fn refetch_signed_sender(connection: &mut Connection) -> Result<()> {
         "DELETE FROM contents
          WHERE CAST(data AS TEXT) LIKE '%\"verdict\":%'
             OR CAST(data AS TEXT) LIKE '%\"encryption\":%'",
+    )
+}
+
+/// Set once the inbox's threads kept before the checks on where mail came from were kept
+/// with it (`Header::proof` and `on_list`, core 0.1.134) are let go: the scam checks
+/// (`scam::check`) can't weigh a sender they don't know to be proven or not, so the inbox's
+/// older mail was checked by half. They are read again by the fill, newest first. The
+/// inbox only, where mail waits to be acted on: the rest of what is kept is read again only
+/// as it changes or is opened. A thread none of whose messages has `proof` was kept before,
+/// or its provider wrote no checks down: read again once either way.
+const INBOX_PROOF_READ: &str = "refetch_inbox_without_proof";
+
+fn refetch_inbox_without_proof(connection: &mut Connection) -> Result<()> {
+    once(
+        connection,
+        INBOX_PROOF_READ,
+        "DELETE FROM contents
+         WHERE thread IN (SELECT rowid FROM threads WHERE labels LIKE '%\"INBOX\"%')
+           AND CAST(data AS TEXT) NOT LIKE '%\"proof\":%'",
     )
 }
 
