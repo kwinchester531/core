@@ -117,10 +117,7 @@ pub fn message(
             .unwrap_or_default(),
         references: crate::mail::capped_references(ids(parsed.headers().value("References"))),
         // HTML is read through the blocks: the text converter marks up bold and links.
-        snippet: match first_plain(&parsed) {
-            Some(text) => preview(&text),
-            None => preview(&blocks_text(&blocks)),
-        },
+        snippet: message_snippet(&parsed, &blocks),
         timestamp_ms: timestamp_ms(&parsed),
         blocks,
         html,
@@ -364,6 +361,25 @@ fn own_parts<'a>(parsed: &'a Parsed) -> impl Iterator<Item = MessagePart<'a>> {
     parsed.root().parts()
 }
 
+/// Whether the message has the same text in more than one form: beside an HTML version, the
+/// plain one is a text version of it.
+fn has_text_version(parsed: &Parsed) -> bool {
+    own_parts(parsed).any(|p| p.is_content_type("multipart", "alternative"))
+}
+
+/// The preview of a whole message, up to its signature as `snippet` finds it, so that
+/// reading a message doesn't bring the signature back to its row.
+fn message_snippet(parsed: &Parsed, blocks: &[crate::rich::Block]) -> String {
+    let plain = first_plain(parsed);
+    let before = first_html(parsed)
+        .filter(|_| plain.is_none() || has_text_version(parsed))
+        .and_then(|html| html_text_before_signature(prefix(&html, MAX_READ_HTML_BYTES)));
+    match before.or(plain) {
+        Some(text) => preview(&text),
+        None => preview(&blocks_text(blocks)),
+    }
+}
+
 /// A short preview from the start of a message, which may be cut off anywhere.
 pub fn snippet(partial_raw: &[u8]) -> String {
     let Some(parsed) = parse(partial_raw) else {
@@ -398,20 +414,17 @@ pub fn snippet(partial_raw: &[u8]) -> String {
             _ => html,
         }
     });
-    let html_preview = |html: &str| preview(&blocks_text(&crate::rich::from_html(html)));
-    // Beside an HTML version, the plain one is a text version of it, where the signature
-    // often has no "-- " line: the HTML's mark, when fetched, says where it starts.
-    let text_version = own_parts(&parsed).any(|p| p.is_content_type("multipart", "alternative"));
-    match (plain, html) {
-        (Some(plain), html) => match html
-            .filter(|_| text_version)
-            .and_then(html_before_signature)
-        {
-            Some(before) => html_preview(before),
-            None => preview(&plain_preview(&plain, text_version)),
-        },
-        (None, Some(html)) => html_preview(html_before_signature(html).unwrap_or(html)),
-        (None, None) => String::new(),
+    // A text version often has no "-- " line: the HTML's mark, when fetched, says where the
+    // signature starts.
+    let text_version = has_text_version(&parsed);
+    let before = html
+        .filter(|_| plain.is_none() || text_version)
+        .and_then(html_text_before_signature);
+    match (before, plain, html) {
+        (Some(before), ..) => preview(&before),
+        (None, Some(plain), _) => preview(&plain_preview(&plain, text_version)),
+        (None, None, Some(html)) => preview(&blocks_text(&crate::rich::from_html(html))),
+        (None, None, None) => String::new(),
     }
 }
 
@@ -516,9 +529,10 @@ fn before_signature(text: &str) -> &str {
     text
 }
 
-/// `html` up to the element that holds its signature, as mail apps mark it (Nimbra's,
-/// Gmail's, Thunderbird's, Outlook's, Zoho's), when it has one with words before it.
-fn html_before_signature(html: &str) -> Option<&str> {
+/// The text of `html` up to the element that holds its signature, as mail apps mark it
+/// (Nimbra's, Gmail's, Thunderbird's, Outlook's, Zoho's), when it has one with words before
+/// it. One inside a quote is the quoted message's, and what follows it may be the reply.
+fn html_text_before_signature(html: &str) -> Option<String> {
     const MARKS: [&str; 5] = [
         "nimbra-signature",
         "gmail_signature",
@@ -526,20 +540,27 @@ fn html_before_signature(html: &str) -> Option<&str> {
         "id=\"Signature\"",
         "Zm-_Id_-Sgn",
     ];
-    let tag_start = |mark: usize| {
-        let open = html.get(..mark)?.rfind('<')?;
-        (!html.get(open..mark)?.contains('>')).then_some(open)
+    let starts = |tag: &str, name: &str| {
+        tag.get(..name.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(name))
     };
-    MARKS
-        .iter()
-        .filter_map(|mark| tag_start(html.find(mark)?))
-        .min()
-        .map(|at| html.get(..at).unwrap_or_default())
-        .filter(|before| {
-            !blocks_text(&crate::rich::from_html(before))
-                .trim()
-                .is_empty()
-        })
+    // One pass over the tags, however many marks a message has.
+    let mut pieces = html.split('<');
+    let mut at = pieces.next()?.len();
+    let mut quotes = 0_usize;
+    for piece in pieces {
+        let tag = piece.split_once('>').map_or(piece, |(tag, _)| tag);
+        if starts(tag, "blockquote") {
+            quotes += 1;
+        } else if starts(tag, "/blockquote") {
+            quotes = quotes.saturating_sub(1);
+        } else if quotes == 0 && MARKS.iter().any(|mark| tag.contains(mark)) {
+            let before = blocks_text(&crate::rich::from_html(html.get(..at)?));
+            return (!before.trim().is_empty()).then_some(before);
+        }
+        at += piece.len() + 1;
+    }
+    None
 }
 
 /// A word that is part of a line drawn with characters: three or more of `-=_*~#`, or
@@ -1827,6 +1848,53 @@ mod tests {
         let receiver = crate::mail::Receiver::Imap("imap.example.net".into());
         let read = message(&raw, "k", &receiver, &crate::smime::Keys::none()).unwrap();
         assert_eq!(read.snippet, "See you then.");
+    }
+
+    #[test]
+    fn reading_a_message_keeps_its_preview_without_the_signature() {
+        let receiver = crate::mail::Receiver::Imap("imap.example.net".into());
+        let html = "<div dir=\"ltr\">See you then.<br><div class=\"gmail_signature\">Ana Lee<br>\
+                    Acme</div></div>";
+        let both = format!(
+            "Subject: x\nFrom: a@example.com\nMIME-Version: 1.0\n\
+             Content-Type: multipart/alternative; boundary=\"b\"\n\n\
+             --b\nContent-Type: text/plain; charset=utf-8\n\nSee you then.\nAna Lee\nAcme\n\n\
+             --b\nContent-Type: text/html; charset=utf-8\n\n{html}\n\n--b--\n"
+        );
+        let only_html = format!(
+            "Subject: x\nFrom: a@example.com\nMIME-Version: 1.0\n\
+             Content-Type: text/html; charset=utf-8\n\n{html}\n"
+        );
+        for raw in [both, only_html] {
+            let raw = crlf(&raw);
+            let read = message(&raw, "k", &receiver, &crate::smime::Keys::none()).unwrap();
+            assert_eq!(read.snippet, "See you then.");
+            assert_eq!(snippet(&raw), read.snippet);
+        }
+    }
+
+    #[test]
+    fn snippet_keeps_a_reply_below_a_quoted_signature() {
+        let html = |body: &str| {
+            snippet(&crlf(&format!(
+                "Content-Type: text/html; charset=utf-8\n\n{body}"
+            )))
+        };
+        let quote = "<div>Ana wrote:</div><BLOCKQUOTE type=\"cite\"><div>Coming?</div>\
+                     <div class=\"gmail_signature\">Ana Lee</div></BLOCKQUOTE><div>Yes, at 5.</div>";
+        let shown = html(quote);
+        assert!(shown.ends_with("Yes, at 5."), "{shown}");
+        // The reply's own signature, below it, is still left out.
+        let signed = format!("{quote}<div class=\"moz-signature\">Bo Park</div>");
+        assert_eq!(html(&signed), shown);
+        // The mark's name in a style sheet marks nothing.
+        assert_eq!(
+            html(
+                "<style>.gmail_signature { color: red }</style><div>Hello.</div>\
+                 <div class=\"gmail_signature\">Ana</div>"
+            ),
+            "Hello."
+        );
     }
 
     #[test]
