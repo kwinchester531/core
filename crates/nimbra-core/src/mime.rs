@@ -371,7 +371,7 @@ pub fn snippet(partial_raw: &[u8]) -> String {
     };
     // The parser leaves a part it never saw the end of undecoded, and out of its body
     // lists, so the parts are walked here: the first plain text, else the first HTML.
-    let mut html = None;
+    let (mut plain, mut html) = (None, None);
     for part in own_parts(&parsed) {
         if is_attachment(&parsed, &part) {
             continue;
@@ -385,26 +385,34 @@ pub fn snippet(partial_raw: &[u8]) -> String {
         {
             html.get_or_insert(text);
         } else if part.content_type().is_none() || part.is_content_type("text", "plain") {
-            // Beside an HTML version, the plain one is a text version of it.
-            let text_version =
-                own_parts(&parsed).any(|p| p.is_content_type("multipart", "alternative"));
-            return preview(&plain_preview(&text, text_version));
+            plain.get_or_insert(text);
         }
     }
-    html.map(|html| {
-        // A tag cut in half would show as text.
-        let html = prefix(&html, MAX_READ_HTML_BYTES);
-        let html = match html.rfind('<') {
+    // A tag cut in half would show as text.
+    let html = html.as_deref().map(|html| {
+        let html = prefix(html, MAX_READ_HTML_BYTES);
+        match html.rfind('<') {
             Some(at) if !html.get(at..).unwrap_or_default().contains('>') => {
                 html.get(..at).unwrap_or_default()
             }
             _ => html,
-        };
-        preview(&blocks_text(&crate::rich::from_html(
-            html_before_signature(html),
-        )))
-    })
-    .unwrap_or_default()
+        }
+    });
+    let html_preview = |html: &str| preview(&blocks_text(&crate::rich::from_html(html)));
+    // Beside an HTML version, the plain one is a text version of it, where the signature
+    // often has no "-- " line: the HTML's mark, when fetched, says where it starts.
+    let text_version = own_parts(&parsed).any(|p| p.is_content_type("multipart", "alternative"));
+    match (plain, html) {
+        (Some(plain), html) => match html
+            .filter(|_| text_version)
+            .and_then(html_before_signature)
+        {
+            Some(before) => html_preview(before),
+            None => preview(&plain_preview(&plain, text_version)),
+        },
+        (None, Some(html)) => html_preview(html_before_signature(html).unwrap_or(html)),
+        (None, None) => String::new(),
+    }
 }
 
 /// A text part's text, decoding it here when the cut left it raw.
@@ -509,8 +517,8 @@ fn before_signature(text: &str) -> &str {
 }
 
 /// `html` up to the element that holds its signature, as mail apps mark it (Nimbra's,
-/// Gmail's, Thunderbird's, Outlook's, Zoho's), when there are words before it.
-fn html_before_signature(html: &str) -> &str {
+/// Gmail's, Thunderbird's, Outlook's, Zoho's), when it has one with words before it.
+fn html_before_signature(html: &str) -> Option<&str> {
     const MARKS: [&str; 5] = [
         "nimbra-signature",
         "gmail_signature",
@@ -532,7 +540,6 @@ fn html_before_signature(html: &str) -> &str {
                 .trim()
                 .is_empty()
         })
-        .unwrap_or(html)
 }
 
 /// A word that is part of a line drawn with characters: three or more of `-=_*~#`, or
@@ -1800,6 +1807,16 @@ mod tests {
             ));
             assert_eq!(snippet(&html), "That's insane.");
         }
+        // A text version without the "-- " line, beside HTML that marks it (Gmail's).
+        let both = crlf(
+            "Content-Type: multipart/alternative; boundary=\"b\"\n\n\
+             --b\nContent-Type: text/plain; charset=utf-8\n\n\
+             This is what I have so far.\n______\nAna Lee | Acme\nP: 555 0100\n\n\
+             --b\nContent-Type: text/html; charset=utf-8\n\n\
+             <div dir=\"ltr\">This is what I have so far.<br clear=\"all\"><div>\
+             <div dir=\"ltr\" class=\"gmail_signature\">______<br>Ana Lee | Acme<br>P: 555",
+        );
+        assert_eq!(snippet(&both), "This is what I have so far.");
         // A signature alone is kept.
         let alone = crlf(
             "Content-Type: text/html; charset=utf-8\n\n<div class=\"gmail_signature\">Ana Lee</div>",
