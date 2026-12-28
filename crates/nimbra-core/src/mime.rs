@@ -400,7 +400,9 @@ pub fn snippet(partial_raw: &[u8]) -> String {
             }
             _ => html,
         };
-        preview(&blocks_text(&crate::rich::from_html(html)))
+        preview(&blocks_text(&crate::rich::from_html(
+            html_before_signature(html),
+        )))
     })
     .unwrap_or_default()
 }
@@ -504,6 +506,33 @@ fn before_signature(text: &str) -> &str {
         at += line.len();
     }
     text
+}
+
+/// `html` up to the element that holds its signature, as mail apps mark it (Nimbra's,
+/// Gmail's, Thunderbird's, Outlook's, Zoho's), when there are words before it.
+fn html_before_signature(html: &str) -> &str {
+    const MARKS: [&str; 5] = [
+        "nimbra-signature",
+        "gmail_signature",
+        "moz-signature",
+        "id=\"Signature\"",
+        "Zm-_Id_-Sgn",
+    ];
+    let tag_start = |mark: usize| {
+        let open = html.get(..mark)?.rfind('<')?;
+        (!html.get(open..mark)?.contains('>')).then_some(open)
+    };
+    MARKS
+        .iter()
+        .filter_map(|mark| tag_start(html.find(mark)?))
+        .min()
+        .map(|at| html.get(..at).unwrap_or_default())
+        .filter(|before| {
+            !blocks_text(&crate::rich::from_html(before))
+                .trim()
+                .is_empty()
+        })
+        .unwrap_or(html)
 }
 
 /// A word that is part of a line drawn with characters: three or more of `-=_*~#`, or
@@ -1760,6 +1789,22 @@ mod tests {
              <div class=\"gmail_signature\">Ana Lee<br>Acme Health</div>",
         );
         assert_eq!(snippet(&html), "Okay, thanks.");
+        // Marked by the app that wrote it, with no "-- " line (Nimbra's, Zoho's).
+        for mark in [
+            r#"class="nimbra-signature""#,
+            r#"id="Zm-_Id_-Sgn" data-sigid="1""#,
+        ] {
+            let html = crlf(&format!(
+                "Content-Type: text/html; charset=utf-8\n\n\
+                 <div>That's insane.</div><div><br></div><div {mark}><b>Ana Lee</b><br>Acme</div>"
+            ));
+            assert_eq!(snippet(&html), "That's insane.");
+        }
+        // A signature alone is kept.
+        let alone = crlf(
+            "Content-Type: text/html; charset=utf-8\n\n<div class=\"gmail_signature\">Ana Lee</div>",
+        );
+        assert_eq!(snippet(&alone), "Ana Lee");
         // A whole message, as read.
         let raw = crlf("Subject: x\nFrom: a@example.com\n\nSee you then.\n-- \nAna");
         let receiver = crate::mail::Receiver::Imap("imap.example.net".into());
