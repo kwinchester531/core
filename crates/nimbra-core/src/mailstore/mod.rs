@@ -536,6 +536,7 @@ impl MailStore {
                 // Nothing is kept from before the indexes of files and lists.
                 files::mark_settled(tx)?;
                 lists::mark_settled(tx)?;
+                set_value(tx, INBOX_PROOF_READ, &1)?;
                 lists::forget_opens(tx)
             });
             if let Err(error) = cleared {
@@ -1771,69 +1772,17 @@ fn refetch_signed_sender(connection: &mut Connection) -> Result<()> {
 }
 
 /// Set once the inbox's threads kept before the checks on where mail came from were kept
-/// with it (`Header::proof` and `on_list`, core 0.1.134) are let go: the scam checks
+/// with it (`Header::proof` and `on_list`, core 0.1.134) are read again: the scam checks
 /// (`scam::check`) can't weigh a sender they don't know to be proven or not, so the inbox's
-/// older mail was checked by half. The fill lets them go (`let_go_inbox_without_proof`)
-/// and reads them again, newest first. The inbox only, where mail waits to be acted on: the
-/// rest of what is kept is read again only as it changes or is opened. A thread none of
-/// whose messages has `proof` was kept before, or its provider wrote no checks down: read
-/// again once either way. A new store has nothing kept from before (`migrate`).
-const INBOX_PROOF_READ: &str = "refetch_inbox_without_proof";
-/// How far `let_go_inbox_without_proof` is: the oldest thread it looked at, by its time and
-/// `rowid`.
-const INBOX_PROOF_AT: &str = "refetch_inbox_without_proof_at";
-/// The inbox threads `let_go_inbox_without_proof` looks at in one write: reading their
-/// messages takes a while, and the writer serves everything else.
-const INBOX_PROOF_STEP: i64 = 250;
-
-impl MailStore {
-    /// Lets go, once, of the inbox's threads kept without the checks on where they came
-    /// from (`INBOX_PROOF_READ`), a few at a time, newest first, until `stop`. Off the
-    /// window's way: the fill does it as it starts, and fetches them again. Blocking (disk).
-    pub fn let_go_inbox_without_proof(&self, stop: impl Fn() -> bool) -> Result<()> {
-        while !stop() {
-            let more = self.write(|tx| {
-                if get_value::<i32>(tx, INBOX_PROOF_READ)?.is_some() {
-                    return Ok(false);
-                }
-                let (at, rowid): (i64, i64) =
-                    get_value(tx, INBOX_PROOF_AT)?.unwrap_or((i64::MAX, i64::MAX));
-                let threads: Vec<(i64, i64)> = tx
-                    .prepare_cached(
-                        "SELECT timestamp_ms, rowid FROM threads
-                         WHERE (timestamp_ms, rowid) < (?1, ?2) AND labels LIKE '%\"INBOX\"%'
-                         ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?3",
-                    )?
-                    .query_map(params![at, rowid, INBOX_PROOF_STEP], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?
-                    .collect::<rusqlite::Result<_>>()?;
-                let mut forget = tx.prepare_cached(
-                    "DELETE FROM contents
-                     WHERE thread = ?1 AND CAST(data AS TEXT) NOT LIKE '%\"proof\":%'",
-                )?;
-                for (_, thread) in &threads {
-                    forget.execute(params![thread])?;
-                }
-                match threads.last() {
-                    Some(last) if threads.len() as i64 == INBOX_PROOF_STEP => {
-                        set_value(tx, INBOX_PROOF_AT, last)?;
-                        Ok(true)
-                    }
-                    _ => {
-                        tx.execute("DELETE FROM state WHERE key = ?1", params![INBOX_PROOF_AT])?;
-                        set_value(tx, INBOX_PROOF_READ, &1)?;
-                        Ok(false)
-                    }
-                }
-            })?;
-            if !more {
-                break;
-            }
-        }
-        Ok(())
-    }
-}
+/// older mail was checked by half. The fill does it last (`backfill::read_inbox_again`), and
+/// what is kept stays until its new copy is here, so nothing is missing offline meanwhile.
+/// The inbox only, where mail waits to be acted on: the rest of what is kept is read again
+/// only as it changes or is opened. A thread none of whose messages has `proof` was kept
+/// before, or its provider wrote no checks down: read again once either way. A new store has
+/// nothing kept from before (`migrate`).
+const INBOX_PROOF_READ: &str = "inbox_proof_read";
+/// How far that is: the oldest thread it looked at (`filling::Place`).
+const INBOX_PROOF_AT: &str = "inbox_proof_at";
 
 /// Set once `threads.decrypted` is filled in from the messages kept before it was: a thread
 /// that does not change is never kept again on its own, so a list would show its encrypted

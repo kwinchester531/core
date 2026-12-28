@@ -11,7 +11,6 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Fixed
 
 - A list preview built from the message itself (IMAP) stops before the sender's signature: at the `-- ` line in plain text, and at the element that Nimbra, Gmail, Thunderbird, Outlook and Zoho mark it with in HTML. A signature inside a quote cuts nothing, and a message that is only a signature still shows it. Thanks, [kwinchester531](https://github.com/kwinchester531).
-- **Inbox mail kept before 0.1.134 is checked for scams in full.** It was kept without the checks on where it came from (`Header::proof` and `on_list`), so `scam::check` could weigh it only by half. The fill lets go of those inbox conversations once as it starts, a few at a time and never while the store opens (`MailStore::let_go_inbox_without_proof`), then reads them again, newest first. Other mailboxes are left as they are. Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.135] - 2026-12-28
 
