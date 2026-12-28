@@ -1454,49 +1454,6 @@ fn a_message_of_endless_sites_tells_a_few() {
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }
 
-#[test]
-fn a_companys_name_with_a_hyphen_put_in_or_left_out_is_its_other_domain() {
-    // A shop writes from both; each is known, and neither is a look-alike of the other.
-    let mut senders = knowing(&["news@exampleshop.com"]);
-    for (name, address) in [
-        ("Example Shop", "news@example-shop.ch"),
-        ("Example-Shop", "news@example-shop.com"),
-    ] {
-        let verdict = Mail::from(name, address).check(&senders);
-        assert_eq!(level(verdict.clone()), None, "{address}");
-    }
-    for day in [30, 40, 50] {
-        senders.heard("news@example-shop.ch", day * DAY);
-    }
-    assert_eq!(
-        Mail::from("Example Shop", "news@example-shop.ch").check(&senders),
-        None
-    );
-    // The other way round: the known one has the hyphen.
-    let senders = knowing(&["news@example-shop.ch"]);
-    assert_eq!(
-        Mail::from("Example Shop", "news@exampleshop.com").check(&senders),
-        None
-    );
-    // A letter changed as well is still a disguise.
-    let verdict = Mail::from("Example Shop", "news@examp1e-shop.ch").check(&senders);
-    assert_eq!(level(verdict), Some(Level::Strong));
-    // And one that failed its checks has lost the benefit of the doubt.
-    let mut forged = Mail::from("Example Shop", "news@exampleshop.com");
-    forged.authenticity = Authenticity::Fail;
-    assert!(level(forged.check(&senders)).is_some());
-}
-
-#[test]
-fn a_hyphen_in_a_known_companys_name_that_asks_about_an_account_is_quiet() {
-    let senders = knowing(&["service@paypal.com"]);
-    let verdict = Mail::from("PayPal", "service@pay-pal.com")
-        .subject("Verify your account")
-        .check(&senders);
-    assert_eq!(level(verdict.clone()), Some(Level::Quiet));
-    assert!(has(&verdict, |s| matches!(s, Sign::ClaimsCompany { .. })));
-}
-
 /// The user's own domain, on a hosting company's mail servers.
 fn hosted() -> Senders {
     let mut senders = Senders::default();

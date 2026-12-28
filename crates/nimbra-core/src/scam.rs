@@ -66,9 +66,8 @@ pub enum Sign {
     LookAlike { domain: String, like: String },
     /// A known company's name inside a new domain (`verify-shopify.com`).
     NameInDomain { domain: String, like: String },
-    /// A known domain's name under another ending (`shopify.co`), or with a hyphen put in or
-    /// left out (`example-shop.ch` for `exampleshop.com`): most often the same company in
-    /// another country, or its other domain.
+    /// A known domain's name under another ending (`shopify.co`): most often the same
+    /// company in another country.
     OtherEnding { domain: String, like: String },
     /// The sender's name is a company the user knows, and the mail came from a new domain of
     /// another company: how every booking, receipt and newsletter service writes.
@@ -976,10 +975,7 @@ pub fn check(message: &Input, senders: &Senders) -> Option<Verdict> {
             })
             .filter_map(|company| {
                 let sign = domain.resembles(company)?;
-                // Names are told as words, so a hyphenated one ("example-shop") by its
-                // letters run together.
-                let shown = name_words.contains(&unhyphenated(&company.name))
-                    || pictured.contains(&company.org);
+                let shown = name_words.contains(&company.name) || pictured.contains(&company.org);
                 let weight = match &sign {
                     Sign::LookAlike { .. } if sends_home(company) => return None,
                     Sign::LookAlike { .. } if domain.name == company.name => STRONG,
@@ -1389,9 +1385,7 @@ impl<'a> Named<'a> {
         let sign = |make: fn(String, String) -> Sign| {
             Some(make(self.org.to_string(), known.org.to_string()))
         };
-        // The same letters, but for hyphens: how a company writes its name in a second
-        // domain, never a disguise (each letter is the same one, in the same place).
-        if self.label == known.label || unhyphenated(&self.label) == unhyphenated(&known.label) {
+        if self.label == known.label {
             return sign(|domain, like| Sign::OtherEnding { domain, like });
         }
         if own_words(&self.label, &known.label) {

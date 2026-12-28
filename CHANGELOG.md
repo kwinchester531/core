@@ -13,10 +13,6 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - **Mail in the name of whoever runs the user's mailbox, from a new domain of someone else, is told** (`scam::Sign::YourProvider`, the quiet line): the hosting company of an account on its own domain, or a personal provider such as Gmail. `mail::Provider::mailbox_hosts` names the servers an account is on (IMAP and SMTP, Gmail, JMAP), and `scam::Senders::set_hosts` takes them; `contacts::Learning` does it for every account. Forms of company after a name ("AG", "GmbH", "PLC", "SARL", "Limited") no longer keep a sender's name from being read as a company's. Thanks, [kwinchester531](https://github.com/kwinchester531).
 - `MailStore::subscriptions`: the senders of the newsletters and offers kept, with how many of their messages were opened (`note_opened_soon`, for the messages shown in full, counted from `opens_since`), how to leave them, and what is still in the inbox. `is_list_suspect` says whether the message that tells how is one the reader warns about. Mail kept before is put in its index by the background fill (`settle_lists`). Thanks, [corentinclichy](https://github.com/corentinclichy).
 
-### Fixed
-
-- **A company's other domain with a hyphen put in or left out (`example-shop.ch` beside `exampleshop.com`) is no longer a look-alike, and never red on its own.** It now counts as the same name under another ending (`scam::Sign::OtherEnding`): told only beside a sign that warns, or in mail that failed its checks, and not at all once the domain is familiar. A letter changed as well is still a look-alike. A hyphenated company name in a sender's name is now matched too. Thanks, [kwinchester531](https://github.com/kwinchester531).
-
 ## [0.1.135] - 2026-12-28
 
 ### Breaking
