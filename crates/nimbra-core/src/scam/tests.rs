@@ -1453,3 +1453,64 @@ fn a_message_of_endless_sites_tells_a_few() {
     assert!(verdict.signs.len() <= MOST_SIGNS);
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }
+
+/// Measurement only: every .eml under SCAM_DIR, checked with and without `Sign::Unbacked`,
+/// as lines of `file \t before \t after \t signs` in SCAM_OUT.
+#[test]
+#[ignore]
+fn measure_unbacked() {
+    if std::env::var("SCAM_ASKS").is_ok() {
+        UNBACKED_ASKS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    use std::io::Write;
+    let dir = std::env::var("SCAM_DIR").unwrap();
+    let out = std::env::var("SCAM_OUT").unwrap();
+    let mut out = std::io::BufWriter::new(std::fs::File::create(out).unwrap());
+    let keys = crate::smime::Keys::none();
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+    files.sort();
+    for path in files {
+        let Ok(raw) = std::fs::read(&path) else { continue };
+        let text = String::from_utf8_lossy(&raw[..raw.len().min(200_000)]).to_string();
+        // Judged as the topmost receiver judged it.
+        let head = text.split("\r\n\r\n").next().unwrap_or("").split("\n\n").next().unwrap_or("");
+        let unfolded = head.replace("\r\n", "\n").replace("\n ", " ").replace("\n\t", " ");
+        let id = unfolded
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("authentication-results:"))
+            .and_then(|l| l.split_once(':'))
+            .and_then(|(_, v)| v.split(';').next())
+            .and_then(|v| v.split_whitespace().next())
+            .map(|s| s.to_ascii_lowercase());
+        let receiver = match id.as_deref() {
+            Some("mx.google.com") => crate::mail::Receiver::Gmail,
+            Some(host) => crate::mail::Receiver::Imap(host.to_string()),
+            None => crate::mail::Receiver::Nobody,
+        };
+        let parsed = std::panic::catch_unwind(|| crate::mime::message(&raw, "k", &receiver, &keys));
+        let Ok(Some(m)) = parsed else { continue };
+        let subject = unfolded
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("subject:"))
+            .map(|l| l[8..].trim().to_string())
+            .unwrap_or_default();
+        let mut input = Input::of_message(&m);
+        input.subject = &subject;
+        let senders = Senders::default();
+        let lv = |v: &Option<Verdict>| match v.as_ref().map(|v| v.level) {
+            Some(Level::Strong) => "S",
+            Some(Level::Quiet) => "Q",
+            None => "-",
+        };
+        UNBACKED.store(false, std::sync::atomic::Ordering::Relaxed);
+        let before = std::panic::catch_unwind(|| check(&input, &senders)).ok().flatten();
+        UNBACKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let after = std::panic::catch_unwind(|| check(&input, &senders)).ok().flatten();
+        let signs: Vec<String> = after
+            .as_ref()
+            .map(|v| v.signs.iter().map(|s| format!("{s:?}").chars().take(160).collect()).collect())
+            .unwrap_or_default();
+        let name = path.file_name().unwrap().to_string_lossy();
+        writeln!(out, "{name}\t{}\t{}\t{}", lv(&before), lv(&after), signs.join(" | ").replace(['\t', '\n'], " ")).unwrap();
+    }
+}

@@ -17,6 +17,11 @@
 mod page;
 mod stranger;
 
+/// Experiment switch for `Sign::Unbacked` (measurement only).
+pub static UNBACKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Experiment: `Sign::Unbacked` only when the message also asks (sign-in, lock, renewal).
+pub static UNBACKED_ASKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -119,6 +124,14 @@ pub enum Sign {
     /// The message never shows who sent it: its links leave the sender's site, and neither
     /// that site nor the one they open is named in it (`stranger`).
     Nameless { domain: String, opens: String },
+    /// The sender goes by a name nothing in the message backs: not its address, not who
+    /// signed it, not a site it links to or shows pictures from; and its links send the
+    /// reader to a site that isn't the sender's.
+    Unbacked {
+        name: String,
+        domain: String,
+        opens: String,
+    },
     /// Thousands of letters in the message that no reader sees.
     HiddenText,
     /// A From address no mail can come from.

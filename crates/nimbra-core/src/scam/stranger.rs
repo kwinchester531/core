@@ -55,6 +55,9 @@ pub(super) fn signs(message: &Input, senders: &Senders) -> Vec<Sign> {
     add(facts.mailbox_notice(senders));
     add(facts.greets_by_address(senders));
     add(facts.only_picture());
+    if super::UNBACKED.load(std::sync::atomic::Ordering::Relaxed) {
+        add(facts.unbacked());
+    }
     found
 }
 
@@ -467,6 +470,96 @@ impl<'a> Facts<'a> {
         self.org
             .as_ref()
             .is_some_and(|org| senders.own.contains(org))
+    }
+
+    /// The name the sender goes by, backed by nothing in the message, while its links send
+    /// the reader away from the sender: an honest sender's name is on its address, its
+    /// signature, or the sites it links to, or its links go home.
+    fn unbacked(&self) -> Option<Sign> {
+        let message = self.message;
+        if message.on_list || self.for_someone() || self.name.contains('@') || self.is_person() {
+            return None;
+        }
+        let folded = fold(&self.name);
+        let words: Vec<String> = folded
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| {
+                w.chars().count() >= 4
+                    && !w.chars().all(|c| c.is_ascii_digit())
+                    && !super::SERVICE_WORDS.contains(w)
+            })
+            .map(str::to_string)
+            .collect();
+        if words.is_empty() {
+            return None;
+        }
+        let joined = run(&folded);
+        let initials: String = folded
+            .split(|c: char| !c.is_alphanumeric())
+            .filter_map(|w| w.chars().next())
+            .collect();
+        let backs = |org: &str| {
+            let short = run(&fold(&label(org)));
+            let length = short.chars().count();
+            words.iter().any(|w| short.contains(w.as_str()))
+                || length >= 4 && joined.contains(&short)
+                || (3..=6).contains(&length) && initials.chars().count() >= 3 && initials == short
+        };
+        let org = self.org.clone().unwrap_or_default();
+        let local = run(&fold(self.from.split('@').next().unwrap_or_default()));
+        if words.iter().any(|w| local.contains(w.as_str())) {
+            return None;
+        }
+        let homes: Vec<String> = std::iter::once(org.clone())
+            .filter(|o| !o.is_empty() && !is_personal(o))
+            .chain(
+                message
+                    .signers
+                    .iter()
+                    .filter(|s| !SENDING_SERVICES.contains(&s.as_str()))
+                    .cloned(),
+            )
+            .collect();
+        let reply = message.reply_to.and_then(|p| org_of(&p.address));
+        let pictured: Vec<String> = self.page.images.iter().filter_map(|src| site(src)).collect();
+        if homes
+            .iter()
+            .chain(&reply)
+            .chain(&self.opened)
+            .chain(&pictured)
+            .any(|o| backs(o))
+        {
+            return None;
+        }
+        // Links that go home show who sent it; a message passed on carries another's links.
+        if self
+            .opened
+            .iter()
+            .any(|site| homes.iter().any(|home| kin(site, home)))
+            || crate::quoted::carries_another_message(message.blocks)
+        {
+            return None;
+        }
+        // A person shares a link in plain words; a company's mail is designed.
+        let designed = self.is_page() || !self.page.images.is_empty() || self.page.tables > 0;
+        if !designed {
+            return None;
+        }
+        // Variant: a second, independent sign that it wants something.
+        if super::UNBACKED_ASKS.load(std::sync::atomic::Ordering::Relaxed)
+            && !(self.asks() || asks(start(&self.text, ASKING_CHARS)))
+        {
+            return None;
+        }
+        let opens = self
+            .opened
+            .iter()
+            .find(|site| !SENDING_SERVICES.contains(&site.as_str()))?;
+        Some(Sign::Unbacked {
+            name: self.name.clone(),
+            domain: if org.is_empty() { self.from.clone() } else { org },
+            opens: opens.clone(),
+        })
     }
 
     /// "Ana via DocuSign".
