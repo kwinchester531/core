@@ -3510,7 +3510,7 @@ fn kept_query(query: &Query) -> Option<(Found, Query)> {
             })?;
     let words = query
         .terms()
-        .any(|term| matches!(term.what, What::Text(_) | What::With(_)));
+        .any(|term| matches!(term.what, What::Text(_) | What::Word(_) | What::With(_)));
     (!words && query.groups.len() <= SEARCH_WORDS).then(|| {
         let mut rest = query.clone();
         rest.groups.remove(at);
@@ -3535,6 +3535,8 @@ fn fts_query(query: &Query) -> Option<(String, Query)> {
     let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
     let word = |term: &Term| match &term.what {
         What::Text(text) if !term.not => Some(format!("{}*", quoted(text))),
+        // That word whole: not one it starts.
+        What::Word(text) if !term.not => Some(quoted(text)),
         What::With(address) if !term.not => Some(format!("people : {}", quoted(address))),
         _ => None,
     };
@@ -3563,6 +3565,15 @@ fn fts_query(query: &Query) -> Option<(String, Query)> {
                 left_out.push(format!("{}*", quoted(text)));
                 continue;
             }
+            [
+                Term {
+                    not: true,
+                    what: What::Word(text),
+                },
+            ] => {
+                left_out.push(quoted(text));
+                continue;
+            }
             [Term { not: false, what }] => match what {
                 What::From(v) | What::To(v) | What::Cc(v) => {
                     all.push(format!("people : {}*", quoted(v)));
@@ -3570,7 +3581,13 @@ fn fts_query(query: &Query) -> Option<(String, Query)> {
                 What::Subject(v) => all.push(format!("subject : {}*", quoted(v))),
                 _ => {}
             },
-            terms if terms.iter().any(|t| matches!(t.what, What::Text(_))) => return None,
+            terms
+                if terms
+                    .iter()
+                    .any(|t| matches!(t.what, What::Text(_) | What::Word(_))) =>
+            {
+                return None;
+            }
             _ => {}
         }
         rest.groups.push(group.clone());

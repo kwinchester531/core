@@ -14523,12 +14523,26 @@ fn imap_criteria(
                 .map(|day| format!("{key} {}", day.format("%-d-%b-%Y")))
         };
         Ok(Some(match what {
-            What::Text(text) => format!("TEXT {}", search_text(text)?),
+            // A word whole is one the server finds anyway, with more.
+            What::Text(text) | What::Word(text) => format!("TEXT {}", search_text(text)?),
             What::From(v) => format!("FROM {}", search_text(v)?),
             What::To(v) => format!("TO {}", search_text(v)?),
             What::Cc(v) => format!("CC {}", search_text(v)?),
             What::Bcc(v) => format!("BCC {}", search_text(v)?),
             What::Subject(v) => format!("SUBJECT {}", search_text(v)?),
+            What::List(v) => {
+                let dotted = search_text(&v.replace('@', "."))?;
+                match search_text(v)? {
+                    typed if typed == dotted => format!("HEADER List-Id {typed}"),
+                    typed => format!("OR HEADER List-Id {typed} HEADER List-Id {dotted}"),
+                }
+            }
+            What::DeliveredTo(v) => {
+                let v = search_text(v)?;
+                format!("OR HEADER Delivered-To {v} HEADER X-Original-To {v}")
+            }
+            What::Larger(n) => format!("LARGER {n}"),
+            What::Smaller(n) => format!("SMALLER {n}"),
             // From, To or Cc: IMAP's OR takes two keys, so two of them nest.
             What::With(address) => {
                 let address = search_text(address)?;
@@ -14676,6 +14690,7 @@ fn with_word(what: &What, word: &str) -> Option<What> {
     let word = word.to_string();
     Some(match what {
         What::Text(_) => What::Text(word),
+        What::Word(_) => What::Word(word),
         What::From(_) => What::From(word),
         What::To(_) => What::To(word),
         What::Cc(_) => What::Cc(word),
@@ -14717,7 +14732,20 @@ fn entry_matches(
             What::To(word) => to(word),
             What::Cc(word) => cc(word),
             What::With(word) => from(word) || to(word) || cc(word),
+            What::Word(word) => {
+                let word = word.to_lowercase();
+                let has = |text: &str| crate::query::has_word(&text.to_lowercase(), &word);
+                let who = |p: &Person| has(&p.name) || has(&p.address);
+                has(&entry.subject)
+                    || has(&entry.snippet)
+                    || std::iter::once(&entry.from)
+                        .chain(&entry.to)
+                        .chain(&entry.cc)
+                        .any(who)
+            }
             What::Subject(word) => has(&entry.subject, word),
+            What::Larger(n) => entry.size.is_some_and(|size| u64::from(size) > *n),
+            What::Smaller(n) => entry.size.is_some_and(|size| u64::from(size) < *n),
             // Never known here.
             What::Bcc(_) | What::Filename(_) => false,
             What::Is(Flag::Unread) => !entry.seen,
@@ -14727,9 +14755,19 @@ fn entry_matches(
             What::Since(when) => day? >= when.day(today)?,
             What::Before(when) => day? < when.day(today)?,
             What::In(Place::Named(name)) => entry.keywords.contains(tags.get(name)?),
-            What::In(_) | What::Gmail(_) => return None,
+            // List and delivery: never reached (`unsure`).
+            What::In(_) | What::List(_) | What::DeliveredTo(_) | What::Gmail(_) => return None,
         })
     };
+    // What only the message's headers or a size not read yet tell: the server's to find.
+    let unsure = |what: &What| match what {
+        What::List(_) | What::DeliveredTo(_) => true,
+        What::Larger(_) | What::Smaller(_) => entry.size.is_none(),
+        _ => false,
+    };
+    if query.terms().any(|t| unsure(&t.what)) {
+        return false;
+    }
     query.groups.iter().all(|group| {
         let answers: Option<Vec<bool>> = group
             .0
@@ -15117,6 +15155,12 @@ mod tests {
                 &tags,
             )
         };
+        assert!(!matches("tesla list:news.example.com"));
+        assert!(!matches("tesla larger:1"));
+        let mut sized = mail.clone();
+        sized.size = Some(5000);
+        let query = Query::parse("tesla larger:1K smaller:5K").unwrap();
+        assert!(entry_matches(&query, &sized, crate::query::today(), &tags));
         for found in [
             "tesla",
             "召回",
@@ -16775,6 +16819,29 @@ mod tests {
         assert!(folder_of_label("INBOX").is_err());
         assert!(is_thread_id(&thread_id("<a@b.co>")));
         assert!(!is_thread_id("../../etc"));
+    }
+
+    #[test]
+    fn list_size_delivered_brackets_are_imap_criteria() {
+        let c = |t: &str| search_criteria(t).unwrap().unwrap();
+        assert_eq!(
+            c("list:news.example.com"),
+            "HEADER List-Id \"news.example.com\""
+        );
+        assert_eq!(
+            c("list:news@example.com"),
+            "OR HEADER List-Id \"news@example.com\" HEADER List-Id \"news.example.com\""
+        );
+        assert_eq!(
+            c("deliveredto:me@x.test"),
+            "OR HEADER Delivered-To \"me@x.test\" HEADER X-Original-To \"me@x.test\""
+        );
+        assert_eq!(c("larger:1M smaller:2M"), "LARGER 1048576 SMALLER 2097152");
+        assert_eq!(c("+cat"), "TEXT \"cat\"");
+        assert_eq!(
+            c("subject:(a b) {c d}"),
+            "SUBJECT \"a\" SUBJECT \"b\" OR TEXT \"c\" TEXT \"d\""
+        );
     }
 
     /// The criteria for what was typed (`imap_criteria`).
@@ -25017,6 +25084,46 @@ mod live {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].sender_address, user);
+    }
+
+    /// Gmail's list:, deliveredto:, larger:, smaller: and brackets, asked of any server.
+    #[test]
+    #[ignore]
+    fn live_list_delivery_size_and_brackets_are_found() {
+        let user = format!("words{}@example.org", std::process::id());
+        let c = client(&user);
+        let list = "List-Id: Weekly News <news.example.com>\r\n";
+        put(&c, "INBOX", &mail("<w1@x>", "News", list, "Hi"), true);
+        let delivered = "Delivered-To: me+shop@example.org\r\n";
+        put(&c, "INBOX", &mail("<w2@x>", "Order", delivered, "Hi"), true);
+        put(
+            &c,
+            "INBOX",
+            &mail("<w3@x>", "Big", "", &"x".repeat(5000)),
+            true,
+        );
+        put(
+            &c,
+            "INBOX",
+            &mail("<w4@x>", "Category", "", "a category"),
+            true,
+        );
+        c.threads_page(View::Inbox, None, 20, None).unwrap();
+        let found = |query: &str| {
+            let (rows, _) = c.threads_page(View::Search, Some(query), 20, None).unwrap();
+            let mut subjects: Vec<String> = rows.into_iter().map(|r| r.subject).collect();
+            subjects.sort();
+            subjects
+        };
+        assert_eq!(found("list:news@example.com"), ["News"]);
+        assert_eq!(found("deliveredto:me+shop@example.org"), ["Order"]);
+        assert_eq!(found("larger:4K"), ["Big"]);
+        assert_eq!(found("smaller:4K -subject:{news order}"), ["Category"]);
+        assert_eq!(found("subject:(big OR news)"), ["Big", "News"]);
+        assert_eq!(
+            found("{list:news.example.com deliveredto:shop}"),
+            ["News", "Order"]
+        );
     }
 
     /// `has:attachment` as the reader lists files, not as the server's guess at them
