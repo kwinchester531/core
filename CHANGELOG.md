@@ -4,6 +4,14 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+
+- `mail::Provider::done_is_archive` is now `done_label`, the one label Done is, where it is one, and `mail::View::takes_on` takes that label instead of a `bool`. The Swift and Kotlin APIs are unchanged.
+
+### Changed
+
+- **With a label chosen for Archive on Gmail, Done lists that label's mail alone**, as it does with a folder chosen on other servers, instead of every archived conversation. Mail archived without the label is still in All Mail. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.140] - 2026-12-29
 
 ### Breaking
