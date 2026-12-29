@@ -416,6 +416,10 @@ struct Entry {
     /// read are not taken up (`INDEX_FORMAT`).
     #[serde(default)]
     authenticity: crate::mail::Authenticity,
+    /// How far the provider proves its sender (`mail::proof`), for the history of senders.
+    /// `None` for one indexed before it was read, until `reprove` reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<crate::mail::Proof>,
     /// Whether files are attached (`has_attachment`). `None` for an entry indexed before
     /// they were looked at, until `recheck_attachments` does.
     #[serde(default)]
@@ -2196,6 +2200,65 @@ fn reshape(
     Ok(())
 }
 
+/// What `reprove` reads of a message: its header, and when the server took it in, which
+/// an index kept before 0.1.131 lacks (`Entry::arrived_ms`) and the history goes by.
+const PROOF_FETCH: &str = "(UID INTERNALDATE BODY.PEEK[HEADER])";
+
+/// Reads how far the provider proves the sender (`Entry::proof`) of up to `RECOUNT` of the
+/// newest messages indexed before it was read, from their header, so the history of
+/// senders learns from mail kept before (`scam::teaches`). A thread whose sender it proves
+/// goes into the feed, for its row to be learnt from again; nothing else shows it.
+fn reprove(
+    client: &Client,
+    connection: &mut Connection,
+    folder: &str,
+    known: &mut Indexed,
+    touched: &mut Vec<(String, bool)>,
+) -> Result<()> {
+    let uids: Vec<u32> = known
+        .messages
+        .iter()
+        .rev()
+        .filter(|(_, entry)| entry.proof.is_none())
+        .map(|(uid, _)| *uid)
+        .take(RECOUNT)
+        .collect();
+    let receiver = client.receiver();
+    client.fetch_readable(
+        connection,
+        folder,
+        &uids,
+        PROOF_FETCH,
+        None,
+        &[],
+        &mut |_, fetched| {
+            for fetch in fetched.iter() {
+                let Some(uid) = fetch.uid else { continue };
+                let Some(headers) = fetch.header().and_then(crate::mime::headers) else {
+                    continue;
+                };
+                let arrived_ms = fetch.internal_date().map(|d| d.timestamp_millis());
+                let results = crate::mail::provider_results(&headers.authentication, &receiver);
+                let proof = crate::mail::proof(&results, &headers.from.address, &receiver);
+                if let Some(entry) = known.messages.get_mut(&uid) {
+                    entry.proof = Some(proof);
+                    entry.arrived_ms = entry.arrived_ms.or(arrived_ms);
+                    if proof == crate::mail::Proof::Sender {
+                        touched.push((entry.thread.clone(), false));
+                    }
+                }
+            }
+        },
+    )?;
+    // One whose header could not be read (or that went meanwhile) is not asked again.
+    for uid in uids {
+        if let Some(entry) = known.messages.get_mut(&uid) {
+            entry.proof.get_or_insert_default();
+        }
+    }
+    Ok(())
+}
+
 /// Whether a message carries a calendar invitation, from its BODYSTRUCTURE: a part named
 /// `.ics`, or a nameless calendar (`text/calendar`, `application/ics`) as Outlook sends one
 /// beside the text (`mail::is_invite_file`).
@@ -2464,13 +2527,20 @@ fn unshaped(folder: &Folder, known: &Indexed) -> bool {
 }
 
 /// Whether a look at a folder can stop at what SELECT (or STATUS) said: numbered as indexed,
-/// every message's attachments looked at, and nothing moved (`unchanged`).
+/// every message's attachments and sender's proof looked at, and nothing moved
+/// (`unchanged`).
 fn stands(known: &Indexed, validity: u32, now: Seen) -> bool {
     known.uid_validity == validity
         && known.uid_next != 0
         && known.keywords_read
         && !known.messages.values().any(|entry| entry.unlooked())
+        && !unproven(known)
         && unchanged(known, now)
+}
+
+/// Indexed before its messages' proof was read (`reprove`): looked at though nothing moved.
+fn unproven(known: &Indexed) -> bool {
+    known.messages.values().any(|entry| entry.proof.is_none())
 }
 
 /// Every folder's STATUS `items` in one LIST-STATUS (RFC 5819), by folder name, where the
@@ -4773,6 +4843,7 @@ impl Client {
         }
         let fresh = known.uid_validity != validity || known.uid_next == 0;
         let uncounted = known.messages.values().any(|entry| entry.unlooked());
+        let unproven = unproven(&known);
         let mut touched: Vec<(String, bool)> = Vec::new();
         let mut removed = Vec::new();
         // A folder looked at for the first time: its messages are no change to anything
@@ -4948,6 +5019,9 @@ impl Client {
             }
             if unshaped {
                 reshape(self, connection, &folder.name, &mut known, &mut touched)?;
+            }
+            if unproven {
+                reprove(self, connection, &folder.name, &mut known, &mut touched)?;
             }
             if connection.validity != validity {
                 return Ok(None);
@@ -5514,6 +5588,7 @@ impl Client {
                     crate::mail::dmarc_domain(&results, &headers.from.address, &receiver);
                 let authenticity =
                     crate::mail::authenticity(&results, &headers.from.address, &receiver);
+                let proof = crate::mail::proof(&results, &headers.from.address, &receiver);
                 let root = thread_root_of(
                     &headers.references,
                     headers.in_reply_to.as_deref(),
@@ -5529,6 +5604,7 @@ impl Client {
                         message_id,
                         dmarc_domain,
                         authenticity,
+                        proof: Some(proof),
                         has_attachments: fetch.bodystructure().map(has_attachment),
                         invite: fetch.bodystructure().map(has_invite),
                         labels: fetch.gmail_labels().map(gmail_labels),
@@ -12797,6 +12873,10 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
     let authenticity = latest
         .filter(|_| !recipient)
         .map_or_else(Default::default, Entry::authenticity);
+    let proof = latest
+        .filter(|_| !recipient)
+        .and_then(|m| m.proof)
+        .unwrap_or_default();
     // Each message from whichever copy has been looked at: any with files is enough; none
     // only once every message has been looked at.
     let looked = |of: fn(&Entry) -> Option<bool>| {
@@ -12815,6 +12895,7 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
         sender_address,
         brand_domain,
         authenticity,
+        proof,
         subject: messages
             .first()
             .map(|m| m.subject.clone())
@@ -16336,6 +16417,7 @@ mod tests {
             flagged: false,
             dmarc_domain: None,
             authenticity: Default::default(),
+            proof: Some(Default::default()),
             has_attachments: None,
             invite: None,
             labels: None,
@@ -16448,6 +16530,7 @@ mod tests {
             flagged: false,
             dmarc_domain: None,
             authenticity: Default::default(),
+            proof: Some(Default::default()),
             has_attachments: None,
             invite: None,
             labels: None,
@@ -18371,6 +18454,10 @@ mod tests {
         let mut uncounted = known.clone();
         uncounted.messages.get_mut(&49).unwrap().has_attachments = None;
         assert!(!stands(&uncounted, 7, now));
+        // Indexed before its sender's proof was read: looked at once, for it (`reprove`).
+        let mut unproven = known.clone();
+        unproven.messages.get_mut(&49).unwrap().proof = None;
+        assert!(!stands(&unproven, 7, now));
         assert!(!stands(&known, 7, Seen { next: 51, ..now }));
     }
 
@@ -18932,6 +19019,7 @@ mod tests {
             flagged: false,
             dmarc_domain: None,
             authenticity: Default::default(),
+            proof: Some(Default::default()),
             has_attachments: Some(false),
             invite: Some(false),
             labels: None,
@@ -21140,6 +21228,27 @@ mod tests {
         reply.has_attachments = Some(false);
         let copies = [(&inbox, &a), (&work, &a_copy), (&inbox, &reply)];
         assert_eq!(summary("t", &copies, false).has_attachments, Some(false));
+    }
+
+    #[test]
+    fn a_rows_proof_is_its_latest_messages_and_never_a_recipients() {
+        use crate::mail::Proof;
+        let inbox = Folder {
+            name: "INBOX".into(),
+            role: Role::Inbox,
+            shared: None,
+        };
+        let mut first = entry("<a@x>", "t", 1, true);
+        first.proof = Some(Proof::Nothing);
+        let mut latest = entry("<b@x>", "t", 2, true);
+        latest.proof = Some(Proof::Sender);
+        let copies = [(&inbox, &first), (&inbox, &latest)];
+        assert_eq!(summary("t", &copies, false).proof, Proof::Sender);
+        assert_eq!(summary("t", &copies, true).proof, Proof::Unread);
+        // Indexed before it was read: not known until `reprove` reads it.
+        latest.proof = None;
+        let copies = [(&inbox, &first), (&inbox, &latest)];
+        assert_eq!(summary("t", &copies, false).proof, Proof::Unread);
     }
 
     /// Whether the parts' outline of one FETCH answer, as the server sends it, has files.
