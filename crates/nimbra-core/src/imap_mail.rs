@@ -17089,7 +17089,7 @@ mod tests {
         // Nothing IMAP can search for: no criteria at all, rather than every message.
         assert_eq!(criteria("category:promotions"), None);
         // A folder named: everything in it (`search_places`).
-        assert_eq!(criteria("label:a larger:5M").as_deref(), Some("ALL"));
+        assert_eq!(criteria("label:a category:social").as_deref(), Some("ALL"));
         // Other words with a colon are still words.
         assert_eq!(criteria("re:").as_deref(), Some("TEXT \"re:\""));
         assert_eq!(

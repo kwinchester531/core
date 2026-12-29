@@ -1039,7 +1039,7 @@ fn bytes(value: &str) -> Option<u64> {
 fn size(n: u64) -> String {
     [(1 << 30, "G"), (1 << 20, "M"), (1 << 10, "K")]
         .into_iter()
-        .find(|(unit, _)| n > 0 && n % unit == 0)
+        .find(|(unit, _)| n > 0 && n.is_multiple_of(*unit))
         .map_or(n.to_string(), |(unit, name)| format!("{}{name}", n / unit))
 }
 
