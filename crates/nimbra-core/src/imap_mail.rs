@@ -496,6 +496,23 @@ impl Entry {
         shown(self) != before
     }
 
+    /// Sets how far the provider proves its sender, and when it arrived where that was not
+    /// kept (`reprove`), and says whether the history of senders has something new to learn
+    /// from it (`scam::teaches`): mail that passed DMARC was learnt from already, unless when
+    /// it arrived was not known.
+    fn prove(&mut self, proof: crate::mail::Proof, arrived_ms: Option<i64>) -> bool {
+        use crate::mail::{Authenticity, Proof};
+        let undated = self.arrived_ms.is_none();
+        self.proof = Some(proof);
+        self.arrived_ms = self.arrived_ms.or(arrived_ms);
+        proof == Proof::Sender
+            && match self.authenticity() {
+                Authenticity::Pass => undated && self.arrived_ms.is_some(),
+                Authenticity::Unknown => true,
+                Authenticity::Fail => false,
+            }
+    }
+
     /// Whether files are attached, an invitation's calendar counting as one (as
     /// `has:attachment` finds it): `None` until its parts were looked at.
     fn files(&self) -> Option<bool> {
@@ -2204,10 +2221,14 @@ fn reshape(
 /// an index kept before 0.1.131 lacks (`Entry::arrived_ms`) and the history goes by.
 const PROOF_FETCH: &str = "(UID INTERNALDATE BODY.PEEK[HEADER])";
 
-/// Reads how far the provider proves the sender (`Entry::proof`) of up to `RECOUNT` of the
+/// How many messages one look reads the proof of (`reprove`): one FETCH, as each is a whole
+/// header, and a folder's new mail is kept only after it.
+const REPROVE: usize = 100;
+
+/// Reads how far the provider proves the sender (`Entry::proof`) of up to `REPROVE` of the
 /// newest messages indexed before it was read, from their header, so the history of
-/// senders learns from mail kept before (`scam::teaches`). A thread whose sender it proves
-/// goes into the feed, for its row to be learnt from again; nothing else shows it.
+/// senders learns from mail kept before (`scam::teaches`). A thread it has something new to
+/// learn from goes into the feed, for its row to be; nothing else shows it.
 fn reprove(
     client: &Client,
     connection: &mut Connection,
@@ -2221,7 +2242,7 @@ fn reprove(
         .rev()
         .filter(|(_, entry)| entry.proof.is_none())
         .map(|(uid, _)| *uid)
-        .take(RECOUNT)
+        .take(REPROVE)
         .collect();
     let receiver = client.receiver();
     client.fetch_readable(
@@ -2240,12 +2261,10 @@ fn reprove(
                 let arrived_ms = fetch.internal_date().map(|d| d.timestamp_millis());
                 let results = crate::mail::provider_results(&headers.authentication, &receiver);
                 let proof = crate::mail::proof(&results, &headers.from.address, &receiver);
-                if let Some(entry) = known.messages.get_mut(&uid) {
-                    entry.proof = Some(proof);
-                    entry.arrived_ms = entry.arrived_ms.or(arrived_ms);
-                    if proof == crate::mail::Proof::Sender {
-                        touched.push((entry.thread.clone(), false));
-                    }
+                if let Some(entry) = known.messages.get_mut(&uid)
+                    && entry.prove(proof, arrived_ms)
+                {
+                    touched.push((entry.thread.clone(), false));
                 }
             }
         },
@@ -2527,20 +2546,22 @@ fn unshaped(folder: &Folder, known: &Indexed) -> bool {
 }
 
 /// Whether a look at a folder can stop at what SELECT (or STATUS) said: numbered as indexed,
-/// every message's attachments and sender's proof looked at, and nothing moved
-/// (`unchanged`).
+/// every message's attachments looked at, and nothing moved (`unchanged`).
 fn stands(known: &Indexed, validity: u32, now: Seen) -> bool {
     known.uid_validity == validity
         && known.uid_next != 0
         && known.keywords_read
         && !known.messages.values().any(|entry| entry.unlooked())
-        && !unproven(known)
         && unchanged(known, now)
 }
 
 /// Indexed before its messages' proof was read (`reprove`): looked at though nothing moved.
-fn unproven(known: &Indexed) -> bool {
-    known.messages.values().any(|entry| entry.proof.is_none())
+/// Not the user's own mail, nor Trash and Junk: no sender is learnt from there.
+fn unproven(folder: &Folder, known: &Indexed) -> bool {
+    !matches!(
+        folder.role_in_place(),
+        Role::Sent | Role::Drafts | Role::Trash | Role::Junk
+    ) && known.messages.values().any(|entry| entry.proof.is_none())
 }
 
 /// Every folder's STATUS `items` in one LIST-STATUS (RFC 5819), by folder name, where the
@@ -4780,6 +4801,7 @@ impl Client {
                 stands(known, validity, now)
                     && !self.to_shape(folder, known)
                     && !self.to_number(known)
+                    && !unproven(folder, known)
             });
         if still {
             self.looked_at(&folder.name);
@@ -4837,13 +4859,13 @@ impl Client {
         let sweep = sweep && now.mod_seq.is_some();
         let unshaped = self.to_shape(folder, &known);
         let unnumbered = self.to_number(&known);
-        if !sweep && !unshaped && !unnumbered && stands(&known, validity, now) {
+        let unproven = unproven(folder, &known);
+        if !sweep && !unshaped && !unnumbered && !unproven && stands(&known, validity, now) {
             self.looked_at(&folder.name);
             return Ok(Some(false));
         }
         let fresh = known.uid_validity != validity || known.uid_next == 0;
         let uncounted = known.messages.values().any(|entry| entry.unlooked());
-        let unproven = unproven(&known);
         let mut touched: Vec<(String, bool)> = Vec::new();
         let mut removed = Vec::new();
         // A folder looked at for the first time: its messages are no change to anything
@@ -5020,8 +5042,13 @@ impl Client {
             if unshaped {
                 reshape(self, connection, &folder.name, &mut known, &mut touched)?;
             }
-            if unproven {
-                reprove(self, connection, &folder.name, &mut known, &mut touched)?;
+            // Cut short, it goes on at the next look, and what this one found is kept: new
+            // mail never waits for it. A broken connection fails the next command.
+            if unproven
+                && let Err(error) =
+                    reprove(self, connection, &folder.name, &mut known, &mut touched)
+            {
+                eprintln!("nimbra: older mail's senders were not all read ({error})");
             }
             if connection.validity != validity {
                 return Ok(None);
@@ -14987,6 +15014,9 @@ impl From<SignedOut> for MayHaveArrived {
 mod dove;
 
 #[cfg(test)]
+mod proof_tests;
+
+#[cfg(test)]
 mod exchange_tests;
 
 #[cfg(test)]
@@ -18454,10 +18484,6 @@ mod tests {
         let mut uncounted = known.clone();
         uncounted.messages.get_mut(&49).unwrap().has_attachments = None;
         assert!(!stands(&uncounted, 7, now));
-        // Indexed before its sender's proof was read: looked at once, for it (`reprove`).
-        let mut unproven = known.clone();
-        unproven.messages.get_mut(&49).unwrap().proof = None;
-        assert!(!stands(&unproven, 7, now));
         assert!(!stands(&known, 7, Seen { next: 51, ..now }));
     }
 
@@ -21228,6 +21254,27 @@ mod tests {
         reply.has_attachments = Some(false);
         let copies = [(&inbox, &a), (&work, &a_copy), (&inbox, &reply)];
         assert_eq!(summary("t", &copies, false).has_attachments, Some(false));
+    }
+
+    /// Mail indexed before its proof was read goes into the feed only when there is
+    /// something new to learn from it: not all that passed DMARC, learnt from before.
+    #[test]
+    fn older_mail_is_told_of_only_when_its_sender_is_newly_learnt() {
+        use crate::mail::{Authenticity, Proof};
+        let told = |authenticity, proof, arrived_ms| {
+            let mut entry = entry("<a@x>", "t", 1, true);
+            (entry.authenticity, entry.proof) = (authenticity, None);
+            entry.arrived_ms = arrived_ms;
+            let told = entry.prove(proof, Some(9));
+            assert_eq!(entry.proof, Some(proof));
+            assert_eq!(entry.arrived_ms, arrived_ms.or(Some(9)));
+            told
+        };
+        assert!(told(Authenticity::Unknown, Proof::Sender, Some(5)));
+        assert!(!told(Authenticity::Unknown, Proof::Elsewhere, Some(5)));
+        assert!(!told(Authenticity::Pass, Proof::Sender, Some(5)));
+        assert!(told(Authenticity::Pass, Proof::Sender, None));
+        assert!(!told(Authenticity::Fail, Proof::Sender, None));
     }
 
     #[test]

@@ -10,7 +10,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ### Fixed
 
-- **Senders become familiar where the provider writes no DMARC result.** The history of senders (`scam::teaches`) learnt only from mail that passed DMARC, so on a server that records DKIM and SPF but not DMARC, no sender was ever known, and a shop that had written for years still got "You don't usually get email from". Mail that didn't fail now also counts when the account's own provider says DKIM or SPF passed for the From address's organisation (`Proof::Sender`), as DMARC asks. It is not marked verified anywhere else. Over IMAP, mail indexed before is read again once, newest first, a few hundred messages a look ([#422](https://github.com/nimbra-mail/core/issues/422)). Thanks, [kwinchester531](https://github.com/kwinchester531).
+- **Senders become familiar where the provider writes no DMARC result.** The history of senders (`scam::teaches`) learnt only from mail that passed DMARC, so on a server that records DKIM and SPF but not DMARC, no sender was ever known, and a shop that had written for years still got "You don't usually get email from". Mail that didn't fail now also counts when the account's own provider says DKIM or SPF passed for the From address's organisation (`Proof::Sender`), as DMARC asks. It is not marked verified anywhere else. Over IMAP, mail indexed before is read again once, newest first, a hundred messages of a folder at a look, but not in Sent, Drafts, Trash and Junk ([#422](https://github.com/nimbra-mail/core/issues/422)). Thanks, [kwinchester531](https://github.com/kwinchester531).
 
 ## [0.1.138] - 2026-12-29
 
