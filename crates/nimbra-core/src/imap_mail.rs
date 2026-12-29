@@ -8504,12 +8504,12 @@ impl Client {
         if adding.is_empty() && removing.is_empty() {
             return Ok(());
         }
-        // A folder of a label added, to move a copy into where its own folder's label comes
-        // off (`gmail_copies`).
+        // A folder of a label added (the inbox, for Undo), to move a copy into where its own
+        // folder's label comes off (`gmail_copies`).
         let into = adding.iter().find_map(|(id, _)| {
             folders
                 .iter()
-                .find(|f| f.role == Role::Label && f.label() == *id)
+                .find(|f| matches!(f.role, Role::Label | Role::Inbox) && f.label() == *id)
         });
         let removed: Vec<String> = removing.iter().map(|(id, _)| id.clone()).collect();
         let list = |named: &[(String, String)], but: &str| {
@@ -21252,6 +21252,32 @@ mod tests {
         assert_eq!(
             picked(&shown, true),
             [("[Gmail]/All Mail".to_string(), false)]
+        );
+        // Undo: out of the label's folder, back into the inbox.
+        let client = Client::new(
+            String::new(),
+            String::new(),
+            crate::servers::gmail("ana@gmail.com"),
+            Credential::Password(String::new()),
+        );
+        let moves = |copy: (Folder, u32, Entry), add: &str, remove: &str| {
+            let mut held = Held::default();
+            let folders = [inbox.clone(), kept.clone()];
+            client
+                .gmail_relabel(&mut held, &folders, &[copy], &[add], &[remove])
+                .unwrap();
+            assert!(held.stores.is_empty(), "a move alone does it");
+            held.moves
+        };
+        let way = |from: &Folder, to: &Folder| (from.name.clone(), to.name.clone());
+        let label = kept.label();
+        assert_eq!(
+            moves(copy(&inbox, 1), &label, "INBOX"),
+            [(way(&inbox, &kept), vec![1])]
+        );
+        assert_eq!(
+            moves(copy(&kept, 2), "INBOX", &label),
+            [(way(&kept, &inbox), vec![2])]
         );
     }
 
