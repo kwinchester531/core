@@ -168,7 +168,7 @@ pub struct Fake {
     /// server answers the rest.
     pub busy: AtomicBool,
     /// Done is the Archive folder alone, as on an IMAP server that keeps mail in folders
-    /// (`Provider::done_is_archive`).
+    /// (`Provider::done_label`).
     pub done_is_archive: AtomicBool,
     /// Done is this label alone, as on Gmail with one chosen for Archive
     /// (`Provider::done_label`).

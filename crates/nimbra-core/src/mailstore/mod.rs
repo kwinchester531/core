@@ -2117,14 +2117,22 @@ impl Mailbox {
 /// The one label the account's Done is, where it is one (`Provider::done_label`), as the
 /// connection last said (`note_done`): its kept Done takes no mail filed elsewhere.
 const DONE_LABEL: &str = "done_label";
+/// What an older version kept instead: whether Done was the Archive folder alone.
+const DONE_IS_ARCHIVE: &str = "done_is_archive";
 
 fn done_label(db: &Connection) -> Result<Option<String>> {
-    Ok(get_value::<Option<String>>(db, DONE_LABEL)?.flatten())
+    if let Some(label) = get_value::<Option<String>>(db, DONE_LABEL)? {
+        return Ok(label);
+    }
+    let archive = get_value(db, DONE_IS_ARCHIVE)?.unwrap_or(false);
+    Ok(archive.then(|| "ARCHIVE".to_string()))
 }
 
 /// Keeps what the account's Done is (`Provider::done_label`), before anything is
 /// listed in it. When that is new, the kept Done is listed again from the threads kept: a
-/// store kept before took mail filed in any folder. Blocking (disk, only when new).
+/// store kept before took mail filed in any folder. How far down it goes, and the server's
+/// next page, were the other list's: the next `sync` lists it afresh (`RELIST_DUE`).
+/// Blocking (disk, only when new).
 pub(crate) fn note_done(client: &mail::Client, db: &MailStore) -> Result<()> {
     let now = client.done_label();
     if db.read(done_label)? == now {
@@ -2132,8 +2140,22 @@ pub(crate) fn note_done(client: &mail::Client, db: &MailStore) -> Result<()> {
     }
     db.write(move |tx| {
         set_value(tx, DONE_LABEL, &now)?;
+        let mut names = std::collections::BTreeSet::new();
         for kept in mailboxes(tx)?.iter().filter(|m| m.view == View::Done) {
             place_in(tx, kept, &kept_for(tx, kept, None)?)?;
+            set_edge(tx, &kept.name, kept.edge, None, false, false)?;
+            names.insert(kept.name.clone());
+        }
+        // Without a point in the feed, the next sync lists every mailbox again anyway.
+        if let (false, Some(point)) = (names.is_empty(), get_value(tx, HISTORY)?) {
+            let mut due = get_value::<network::RelistDue>(tx, RELIST_DUE)?.unwrap_or_else(|| {
+                network::RelistDue {
+                    point,
+                    names: Default::default(),
+                }
+            });
+            due.names.append(&mut names);
+            set_value(tx, RELIST_DUE, &due)?;
         }
         Ok(())
     })
