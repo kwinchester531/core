@@ -14684,8 +14684,9 @@ fn imap_criteria(
                 let v = search_text(v)?;
                 format!("OR HEADER Delivered-To {v} HEADER X-Original-To {v}")
             }
-            What::Larger(n) => format!("LARGER {n}"),
-            What::Smaller(n) => format!("SMALLER {n}"),
+            // IMAP's numbers go no higher than 32 bits.
+            What::Larger(n) => format!("LARGER {}", n.min(&u64::from(u32::MAX))),
+            What::Smaller(n) => format!("SMALLER {}", n.min(&u64::from(u32::MAX))),
             // From, To or Cc: IMAP's OR takes two keys, so two of them nest.
             What::With(address) => {
                 let address = search_text(address)?;
@@ -16988,6 +16989,7 @@ mod tests {
             "OR HEADER Delivered-To \"me@x.test\" HEADER X-Original-To \"me@x.test\""
         );
         assert_eq!(c("larger:1M smaller:2M"), "LARGER 1048576 SMALLER 2097152");
+        assert_eq!(c("larger:9G"), "LARGER 4294967295");
         assert_eq!(c("+cat"), "TEXT \"cat\"");
         assert_eq!(
             c("subject:(a b) {c d}"),

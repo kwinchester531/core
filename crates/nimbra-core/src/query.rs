@@ -374,7 +374,15 @@ fn tokens(text: &str) -> Vec<Token> {
         let mut word = None;
         // `key:(` or `key:{`: whether it is the brace.
         let mut bracket = None;
-        while j < chars.len() && !chars[j].is_whitespace() && !closes(chars[j], depth) {
+        // The word's own brackets, closed in it: "(a f(x))" has the word "f(x)".
+        let mut own = 0_usize;
+        while j < chars.len() && !chars[j].is_whitespace() && (own > 0 || !closes(chars[j], depth))
+        {
+            match chars[j] {
+                '(' | '{' => own += 1,
+                ')' | '}' => own = own.saturating_sub(1),
+                _ => {}
+            }
             if chars[j] == ':' && word.is_none() {
                 let key: String = chars[i..j].iter().collect::<String>().to_lowercase();
                 if is_key(&key) {
@@ -1063,7 +1071,7 @@ pub fn on_list(list: &str, asked: &str) -> bool {
 fn value(value: &str) -> String {
     let bare = !value.is_empty()
         && !value.contains(|c: char| c.is_whitespace() || c == '"')
-        && !value.starts_with('-')
+        && !value.starts_with(['-', '+', '(', '{'])
         && value != "OR"
         && value != "AND"
         && value
@@ -1103,7 +1111,8 @@ fn written(what: &What) -> String {
         What::Is(Flag::Starred) => "is:starred".to_string(),
         What::Attachment => "has:attachment".to_string(),
         What::Filename(v) => format!("filename:{}", value(v)),
-        What::Word(v) => format!("+{}", value(v)),
+        // As typed: quotes after the + would be part of the word.
+        What::Word(v) => format!("+{v}"),
         What::List(v) => format!("list:{}", value(v)),
         What::DeliveredTo(v) => format!("deliveredto:{}", value(v)),
         What::Larger(n) => format!("larger:{}", size(*n)),
@@ -1478,6 +1487,12 @@ mod tests {
         assert_eq!(read("() a"), "a");
         assert_eq!(read("(a b"), "a b");
         assert_eq!(read("f(x) a)"), "f(x) a)");
+        // A word's own brackets, inside others.
+        assert_eq!(read("subject:(f(x) y)"), "subject:f(x) subject:y");
+        // In quotes they are text, and stay in quotes to be read so again.
+        for typed in ["\"(a\"", "subject:\"{a\"", "\"+cat\""] {
+            assert_eq!(read(typed), typed);
+        }
         // Gmail's own words keep their key.
         assert_eq!(read("category:(promotions)"), "category:promotions");
         // What it writes reads the same again.
