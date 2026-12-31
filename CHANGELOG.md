@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+
+- **A tag stays listed when the last message loses it**, until it is deleted. A folder's FLAGS keep its keyword on most IMAP servers, but Zoho's list none, so the tag was gone and could not be put on again without making it anew. One deleted and then put on a message again counts as any other. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.147] - 2026-12-31
 
 ### Added
