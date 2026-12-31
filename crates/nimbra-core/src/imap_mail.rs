@@ -4277,7 +4277,10 @@ impl Client {
     /// indexed in its own folders, at most `TAGS_MOST`; and each one's name
     /// (`State::tag_shown`).
     fn known_tags(&self) -> BTreeMap<String, (String, String)> {
-        let state = self.state.lock().unwrap();
+        Self::known_tags_in(&self.state.lock().unwrap())
+    }
+
+    fn known_tags_in(state: &State) -> BTreeMap<String, (String, String)> {
         let mut tags: BTreeMap<String, String> = state
             .tags
             .iter()
@@ -10850,10 +10853,11 @@ impl Provider for Client {
             .map(|f| folder_label(f, &hierarchy, &namespaces, proton, &self.servers.imap.host))
             .collect();
         if self.keeps_tags() {
-            let tags = self.known_tags();
+            // Read and kept under one lock, so a tag deleted meanwhile is not put back.
+            let mut state = self.state.lock().unwrap();
+            let tags = Self::known_tags_in(&state);
             // Listed once, it stays when the last message loses it, until it is deleted:
             // a folder's FLAGS say so of it on most servers, but not on every one (Zoho).
-            let mut state = self.state.lock().unwrap();
             for (key, (spelling, _)) in &tags {
                 // Deleted here before, and on a message again since.
                 state.tags_gone.remove(key);
