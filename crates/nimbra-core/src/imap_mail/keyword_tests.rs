@@ -1147,6 +1147,40 @@ fn a_tag_no_message_has_any_more_stays_until_it_is_deleted() {
     assert!(listed());
 }
 
+/// Zoho's site lists keywords as they are: a space is `_` there. One made with `=20` before
+/// keeps its keyword, made again too, until it is renamed.
+#[test]
+fn a_space_in_a_tags_name_is_an_underscore_on_zoho() {
+    for (host, written) in [("imap.zoho.com", "tag_1"), ("imap.example.com", "tag=201")] {
+        let server = || crate::servers::Server::new(host, 993, Security::Tls);
+        let servers = Servers {
+            username: "ana@example.com".into(),
+            imap: server(),
+            smtp: server(),
+        };
+        let password = Credential::Password("pass".into());
+        let client = Client::new("a1".into(), "ana@example.com".into(), servers, password);
+        client.state.lock().unwrap().keywords_ok = Some(true);
+        let made = client.create_tag(" Tag 1 ").unwrap();
+        assert_eq!((made.name.as_str(), &made.id), ("Tag 1", &tag_id(written)));
+        assert_eq!(client.tag_named("tag 1").as_deref(), Some(written));
+        assert_eq!(client.create_tag("tag 1").unwrap().id, made.id);
+
+        let old = tag_id("two=20words");
+        client
+            .state
+            .lock()
+            .unwrap()
+            .tags
+            .insert("two=20words".into(), "two=20words".into());
+        assert_eq!(client.create_tag("Two words").unwrap().id, old, "{host}");
+        assert_eq!(client.known_tags().len(), 2, "{host}");
+        let renamed = client.keyword_named("Two words", Some("two=20words"));
+        let new = written.replace("tag", "two").replace('1', "words");
+        assert_eq!(renamed.unwrap(), new, "{host}");
+    }
+}
+
 /// Zoho's keywords are read, and an index kept before they were has every folder's flags
 /// read once more, on Zoho alone.
 #[test]

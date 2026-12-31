@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+
+- **A space in a tag's name is an underscore on Zoho.** IMAP keywords have no spaces, and Zoho's site showed a tag called "tag 1" here as `tag=201`: it is now `tag_1` there, and still "tag 1" in the app it was made in. One made before keeps its keyword until it is renamed. Other servers keep `=20`, as Thunderbird writes it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
 ## [0.1.148] - 2026-12-31
 
 ### Fixed

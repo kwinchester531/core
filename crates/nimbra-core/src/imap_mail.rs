@@ -4462,6 +4462,25 @@ impl Client {
         counts
     }
 
+    /// The keyword for a tag called `name` (`tag_keyword`). On Zoho a space is `_`: its site
+    /// lists a keyword as it is, so `tag 1` was `tag=201` there, and it takes none with a
+    /// space. A tag called so already, but for the one `renamed`, keeps its keyword: one made
+    /// with `=20` before is not made twice.
+    fn keyword_named(&self, name: &str, renamed: Option<&str>) -> Result<String> {
+        if !self.servers.imap.is_zoho() {
+            return tag_keyword(name);
+        }
+        let wanted = name.trim().to_lowercase();
+        let known = self
+            .known_tags()
+            .into_iter()
+            .find(|(key, (_, shown))| renamed != Some(key) && shown.to_lowercase() == wanted);
+        match known {
+            Some((_, (spelling, _))) => Ok(spelling),
+            None => tag_keyword(&name.trim().replace(' ', "_")),
+        }
+    }
+
     /// Renames the tag `key` to `name`: every message with it gets the new keyword and
     /// loses the old (`retag`). A new name with the same keyword in another case is only
     /// spelt so here: servers compare keywords in any case.
@@ -4469,7 +4488,7 @@ impl Client {
         if !self.keeps_tags() {
             bail!("This mail server does not keep tags.");
         }
-        let keyword = tag_keyword(name)?;
+        let keyword = self.keyword_named(name, Some(key))?;
         let new_key = keyword_key(&keyword);
         if new_key != key {
             self.retag(key, Some(&keyword))?;
@@ -10892,7 +10911,7 @@ impl Provider for Client {
         if !self.keeps_tags() {
             bail!("This mail server does not keep tags.");
         }
-        let keyword = tag_keyword(name)?;
+        let keyword = self.keyword_named(name, None)?;
         let key = keyword_key(&keyword);
         let shown = {
             let mut state = self.state.lock().unwrap();
