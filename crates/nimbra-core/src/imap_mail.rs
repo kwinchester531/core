@@ -10708,11 +10708,20 @@ impl Provider for Client {
             .map(|f| folder_label(f, &hierarchy, &namespaces, proton, &self.servers.imap.host))
             .collect();
         if self.keeps_tags() {
-            labels.extend(
-                self.known_tags()
-                    .into_iter()
-                    .map(|(key, (_, name))| Label::tag(tag_id(&key), name)),
-            );
+            let tags = self.known_tags();
+            // Listed once, it stays when the last message loses it, until it is deleted:
+            // a folder's FLAGS say so of it on most servers, but not on every one (Zoho).
+            let mut state = self.state.lock().unwrap();
+            for (key, (spelling, _)) in &tags {
+                // Deleted here before, and on a message again since.
+                state.tags_gone.remove(key);
+                if !state.tags.contains_key(key) {
+                    state.tags.insert(key.clone(), spelling.clone());
+                }
+            }
+            drop(state);
+            labels
+                .extend((tags.into_iter()).map(|(key, (_, name))| Label::tag(tag_id(&key), name)));
         }
         crate::listing::sort_labels(&mut labels);
         Ok(labels)
