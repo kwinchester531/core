@@ -405,6 +405,10 @@ pub struct AccountBackup {
     /// order): the importing device keeps its own.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sidebar_labels: Vec<String>,
+    /// Its labels hidden from the sidebar, by id. Read only with `sidebar_labels`: a file
+    /// without an order (a phone's) leaves this one's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sidebar_hidden_labels: Vec<String>,
     /// The Space it is in, by the file's id (`Backup::spaces`). None: the first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
@@ -655,6 +659,11 @@ fn labels_key(account: &str) -> String {
     format!("labels:{account}")
 }
 
+/// Where the desktop keeps the ids of an account's labels hidden from its sidebar.
+fn hidden_labels_key(account: &str) -> String {
+    format!("hidden:labels:{account}")
+}
+
 /// What an import does: which of the file's accounts are on this device, which it adds,
 /// and which it cannot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -869,6 +878,11 @@ pub fn export_with(
                 sidebar_labels: settings
                     .sidebar_order
                     .get(&labels_key(id))
+                    .cloned()
+                    .unwrap_or_default(),
+                sidebar_hidden_labels: settings
+                    .sidebar_order
+                    .get(&hidden_labels_key(id))
                     .cloned()
                     .unwrap_or_default(),
                 space: settings
@@ -1204,6 +1218,8 @@ impl Backup {
             // A file without an order (a phone's, which keeps none) leaves this one's.
             if !account.sidebar_labels.is_empty() {
                 set_order(settings, &labels_key(id), Some(&account.sidebar_labels));
+                let hidden = &account.sidebar_hidden_labels;
+                set_order(settings, &hidden_labels_key(id), Some(hidden));
             }
             if account.default {
                 settings.default_account = Some(id.clone());
@@ -1911,6 +1927,27 @@ mod tests {
             .insert("labels:p2".into(), vec!["Home".into(), "Travel".into()]);
         round_trip(&from, &mut into);
         assert_eq!(into.sidebar_order["labels:b1"], ["Home", "Travel"]);
+    }
+
+    #[test]
+    fn labels_hidden_from_the_sidebar_come_with_their_order() {
+        let mut into = set_up();
+        into.sidebar_order
+            .insert("hidden:labels:b1".into(), vec!["Work".into()]);
+        let mut from = Settings {
+            accounts: vec![account("p2", "bo@example.com")],
+            ..Settings::default()
+        };
+        from.sidebar_order
+            .insert("labels:p2".into(), vec!["Home".into(), "Notes".into()]);
+        from.sidebar_order
+            .insert("hidden:labels:p2".into(), vec!["Notes".into()]);
+        round_trip(&from, &mut into);
+        assert_eq!(into.sidebar_order["hidden:labels:b1"], ["Notes"]);
+        // A file with an order and none hidden shows them all here too.
+        from.sidebar_order.remove("hidden:labels:p2");
+        round_trip(&from, &mut into);
+        assert!(!into.sidebar_order.contains_key("hidden:labels:b1"));
     }
 
     #[test]

@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+
+- **Settings backups carry each account's labels hidden from the sidebar** (`hidden:labels:<account>` in `sidebar_order`), with its label order. A file without an order (a phone's) leaves this device's.
+
 ## [0.1.149] - 2027-01-01
 
 ### Fixed
