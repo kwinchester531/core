@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+
+- **A search with no words is answered from the kept mail.** `is:unread`, `is:starred`, `in:inbox`, `in:<label>`, `before:` and `after:`, alone or together, found nothing offline: `kept_query` needed a word to look up. Rows are now read newest first, narrowed in SQL where one part says it, and settled each by its own columns; the messages are never read for them. `can_search` and `answers_whole` say yes for them. `in:done`, `filename:` and the like still need a word.
+
 ## [0.1.148] - 2026-12-31
 
 ### Fixed
