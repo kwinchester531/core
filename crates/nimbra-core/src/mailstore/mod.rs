@@ -2710,16 +2710,22 @@ fn newest_found(
     );
     let (words, named) = match matching {
         Found::Words { words, named } => (words, named),
-        // Without words, the rows their own columns keep.
+        // Without words, the rows their own columns keep. Filters carry their own dates
+        // and labels in SQL, so only the unfiltered scan is cached.
         Found::Rows(only) => {
-            let only = only
+            let take = |stmt: &mut rusqlite::Statement<'_>| -> Result<Vec<i64>> {
+                Ok(stmt
+                    .query_map(params![mail::SHARED, past.0, past.1], |row| row.get(0))?
+                    .take(most)
+                    .collect::<rusqlite::Result<_>>()?)
+            };
+            if only.is_empty() {
+                return take(&mut db.prepare_cached(&newest_first_sql(&listed))?);
+            }
+            let filtered = only
                 .iter()
                 .fold(listed, |all, sql| format!("{sql} AND {all}"));
-            return Ok(db
-                .prepare_cached(&newest_first_sql(&only))?
-                .query_map(params![mail::SHARED, past.0, past.1], |row| row.get(0))?
-                .take(most)
-                .collect::<rusqlite::Result<_>>()?);
+            return take(&mut db.prepare(&newest_first_sql(&filtered))?);
         }
     };
     let mut found = db
@@ -3630,7 +3636,9 @@ pub fn answers_whole(query: &Query) -> bool {
             place,
             Place::Inbox | Place::Sent | Place::Drafts | Place::Named(_)
         ),
-        What::From(_)
+        What::Text(_)
+        | What::Word(_)
+        | What::From(_)
         | What::To(_)
         | What::Cc(_)
         | What::With(_)
@@ -3641,8 +3649,7 @@ pub fn answers_whole(query: &Query) -> bool {
         | What::Attachment => true,
         _ => false,
     };
-    kept_query(query)
-        .is_some_and(|(_, rest)| rest.groups.iter().all(|group| group.0.iter().all(settled)))
+    can_search(query) && query.terms().all(settled)
 }
 
 /// What the kept mail is asked for a search: its words as `fts_query` has them, and the

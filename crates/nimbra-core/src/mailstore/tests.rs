@@ -5182,6 +5182,17 @@ fn a_search_with_no_words_is_answered_by_the_kept_rows() {
     assert_eq!(ids(&db.search(&unread, 1, label).unwrap()), ["new"]);
     let next = db.search_after(&unread, 1, label, "new").unwrap();
     assert_eq!(ids(&next), ["old"]);
+    // Trash and Spam may not be kept, so kept rows do not answer them whole.
+    for text in [
+        "in:trash",
+        "in:spam",
+        "is:unread in:trash",
+        "has:attachment in:trash",
+    ] {
+        let query = Query::parse(text).unwrap();
+        assert!(can_search(&query), "{text}");
+        assert!(!answers_whole(&query), "{text}");
+    }
     // What a row alone does not settle still takes words.
     for text in [
         "in:done",
