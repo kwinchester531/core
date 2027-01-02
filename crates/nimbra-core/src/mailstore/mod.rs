@@ -2720,7 +2720,8 @@ fn newest_found(
                     .collect::<rusqlite::Result<_>>()?)
             };
             if only.is_empty() {
-                return take(&mut db.prepare_cached(&newest_first_sql(&listed))?);
+                let mut stmt = db.prepare_cached(&newest_first_sql(&listed))?;
+                return take(&mut stmt);
             }
             let filtered = only
                 .iter()
