@@ -4,9 +4,19 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Changed
+
+- **An IMAP change no longer waits for a whole look at the account.** A look for new mail held the account's connection until every folder due was read, and deleting, marking or moving mail reached the server only after it. The connection is now let go between two folders and given in the order it was asked for, so a change, or a message opened in a shared mailbox, waits for one folder at most. Thanks, [sb4m](https://github.com/sb4m).
+
 ### Fixed
 
-- **A search with no words is answered from the kept mail.** `is:unread`, `is:starred`, `in:inbox`, `in:<label>`, `before:` and `after:`, alone or together, found nothing offline: `kept_query` needed a word to look up. Rows are now read newest first, narrowed in SQL where one part says it, and settled each by its own columns; the messages are never read for them. `can_search` and `answers_whole` say yes for them. `in:done`, `filename:` and the like still need a word.
+- **A search with no words is answered from the kept mail.** `is:unread`, `is:starred`, `in:inbox`, `in:<label>`, `before:` and `after:`, alone or together, found nothing offline: `kept_query` needed a word to look up. Rows are now read newest first, narrowed in SQL where one part says it, and settled each by its own columns; the messages are never read for them. `can_search` and `answers_whole` say yes for them. `in:done`, `filename:` and the like still need a word. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+## [0.1.149] - 2027-01-01
+
+### Fixed
+
+- **A search can be up to 2000 characters long**, up from 500 (`query::MAX_LEN`). A smart mailbox with a dozen conditions was past the old limit. A search that is still too long now says so, where it said "Type something to search for." Reported by [NarsEsp](https://github.com/NarsEsp) in [desktop#1772](https://github.com/nimbra-mail/desktop/issues/1772). Thanks, [sb4m](https://github.com/sb4m).
 
 ## [0.1.148] - 2026-12-31
 
